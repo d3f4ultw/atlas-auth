@@ -1,0 +1,10 @@
+packages:
+  - "apps/web"
+
+# Keep pnpm's supply-chain trust checks enabled in every environment.
+trustPolicy: no-downgrade
+trustPolicyExclude:
+  # These versions are unavoidable transitives of the current auth and Nuxt toolchain.
+  # Keep the exclusions version-pinned and review them when those dependencies change.
+  - "jose@4.15.9"
+  - "semver@6.3.1"

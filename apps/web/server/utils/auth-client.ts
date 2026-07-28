@@ -1,0 +1,226 @@
+import { createError } from 'h3'
+import { buildAuthServerUrl } from './authserver'
+
+export enum AuthErrorCode {
+  INVALID_CREDENTIALS = 'INVALID_CREDENTIALS',
+  VALIDATION_ERROR = 'VALIDATION_ERROR',
+  ACCESS_TOKEN_EXPIRED = 'ACCESS_TOKEN_EXPIRED',
+  REFRESH_TOKEN_EXPIRED = 'REFRESH_TOKEN_EXPIRED',
+  REFRESH_REUSE_DETECTED = 'REFRESH_REUSE_DETECTED',
+  SESSION_REVOKED = 'SESSION_REVOKED',
+  CHALLENGE_INVALID = 'CHALLENGE_INVALID',
+  NETWORK_ERROR = 'NETWORK_ERROR',
+  RATE_LIMITED = 'RATE_LIMITED',
+  RESEND_COOLDOWN = 'RESEND_COOLDOWN',
+  RESEND_LIMIT_REACHED = 'RESEND_LIMIT_REACHED',
+  ACCOUNT_RESEND_LIMIT_REACHED = 'ACCOUNT_RESEND_LIMIT_REACHED',
+  SERVER_ERROR = 'SERVER_ERROR',
+}
+
+export interface AuthServerResponse<T> {
+  status?: 'ok'
+  data?: T
+  error?: {
+    code: string
+    message: string
+  }
+}
+
+type RuntimeValidator<T> = (value: unknown) => value is T
+
+interface BaseCallAuthServerOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH'
+  headers?: Record<string, string>
+  body?: unknown
+  token?: string
+  signal?: AbortSignal
+}
+
+type DataCallAuthServerOptions<T> = BaseCallAuthServerOptions & {
+  validate: RuntimeValidator<T>
+  expectNoData?: never
+}
+
+type NoDataCallAuthServerOptions = BaseCallAuthServerOptions & {
+  expectNoData: true
+  validate?: never
+}
+
+export type CallAuthServerOptions<T = never> =
+  | DataCallAuthServerOptions<T>
+  | NoDataCallAuthServerOptions
+
+export function validateAuthServerEnvelope(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false
+  const obj = value as Record<string, unknown>
+  const hasStatus = 'status' in obj
+  const hasError = 'error' in obj
+  if (hasStatus === hasError) return false
+  if (hasStatus) return obj.status === 'ok'
+  if (!obj.error || typeof obj.error !== 'object') return false
+  const error = obj.error as Record<string, unknown>
+  return typeof error.code === 'string' && typeof error.message === 'string'
+}
+
+export function extractErrorCode(response: AuthServerResponse<unknown> | null | undefined): AuthErrorCode {
+  const message = response?.error?.message?.toLowerCase().trim() ?? ''
+  const coarseCode = response?.error?.code
+
+  if (message.includes('invalid credentials')) {
+    return AuthErrorCode.INVALID_CREDENTIALS
+  }
+  if (message.includes('user not found')) {
+    return AuthErrorCode.INVALID_CREDENTIALS
+  }
+  if (message.includes('invalid refresh token')) {
+    return AuthErrorCode.REFRESH_TOKEN_EXPIRED
+  }
+  if (message.includes('invalid or expired access token')) {
+    return AuthErrorCode.ACCESS_TOKEN_EXPIRED
+  }
+  if (message.includes('missing or invalid authorization header')) {
+    return AuthErrorCode.ACCESS_TOKEN_EXPIRED
+  }
+  if (message.includes('invalid or expired session')) {
+    return AuthErrorCode.SESSION_REVOKED
+  }
+  if (message.includes('invalid totp or recovery code')) {
+    return AuthErrorCode.CHALLENGE_INVALID
+  }
+  if (message.includes('challenge not found, expired, or already used')) {
+    return AuthErrorCode.CHALLENGE_INVALID
+  }
+  if (message.includes('turnstile token required') || message.includes('turnstile verification failed')) {
+    return AuthErrorCode.VALIDATION_ERROR
+  }
+
+  if (coarseCode === 'validation') {
+    return AuthErrorCode.VALIDATION_ERROR
+  }
+  if (coarseCode === 'internal' || coarseCode === 'config') {
+    return AuthErrorCode.SERVER_ERROR
+  }
+  if (coarseCode === 'rate_limited') {
+    return AuthErrorCode.RATE_LIMITED
+  }
+  if (coarseCode === 'resend_cooldown') {
+    return AuthErrorCode.RESEND_COOLDOWN
+  }
+  if (coarseCode === 'resend_limit_reached') {
+    return AuthErrorCode.RESEND_LIMIT_REACHED
+  }
+  if (coarseCode === 'account_resend_limit_reached') {
+    return AuthErrorCode.ACCOUNT_RESEND_LIMIT_REACHED
+  }
+
+  return AuthErrorCode.SERVER_ERROR
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+export function extractAuthMessage(body: unknown): string | undefined {
+  if (!isRecord(body)) return undefined
+  const error = body.error
+  if (!isRecord(error)) return undefined
+  const message = error.message
+  if (typeof message !== 'string') return undefined
+  return message
+}
+
+export async function callAuthServer<T>(
+  path: string,
+  options: DataCallAuthServerOptions<T>,
+): Promise<T>
+export async function callAuthServer(
+  path: string,
+  options: NoDataCallAuthServerOptions,
+): Promise<void>
+export async function callAuthServer<T>(
+  path: string,
+  options: CallAuthServerOptions<T>,
+): Promise<T | void> {
+  const url = buildAuthServerUrl(path)
+  const headers = new Headers((options.headers as HeadersInit) ?? undefined)
+
+  headers.set('Accept', 'application/json')
+  if (options.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  if (options.token) {
+    headers.set('Authorization', `Bearer ${options.token}`)
+  }
+
+  const body =
+    options.body !== undefined && headers.get('Content-Type') === 'application/json'
+      ? JSON.stringify(options.body)
+      : (options.body as BodyInit | undefined)
+
+  try {
+    const response = await fetch(url, {
+      method: options.method ?? 'GET',
+      headers,
+      body,
+      signal: options.signal,
+    })
+
+    const parsed = await response.json().catch(() => undefined)
+
+    if (!validateAuthServerEnvelope(parsed)) {
+      throw createError({
+        statusCode: 502,
+        statusMessage: AuthErrorCode.SERVER_ERROR,
+      })
+    }
+    const data = parsed as AuthServerResponse<unknown>
+
+    if (!response.ok || data.error) {
+      const err = createError({
+        statusCode: response.status || 500,
+        statusMessage: extractErrorCode(data),
+      })
+      // Server-side-only upstream message: h3 serializes only known fields
+      // (data, statusCode, statusMessage, message, stack, url). A non-enumerable
+      // property never reaches the browser JSON response but remains readable
+      // by server-side consumers.
+      Object.defineProperty(err, 'authMessage', {
+        value: extractAuthMessage(parsed),
+        enumerable: false,
+      })
+      throw err
+    }
+
+    const payload = data.data
+
+    if (options.expectNoData === true) {
+      if (payload !== undefined) {
+        throw createError({ statusCode: 502, statusMessage: AuthErrorCode.SERVER_ERROR })
+      }
+      return
+    }
+
+    if (payload === undefined || !options.validate(payload)) {
+      throw createError({
+        statusCode: 502,
+        statusMessage: AuthErrorCode.SERVER_ERROR,
+      })
+    }
+
+    if (payload === undefined || !options.validate(payload)) {
+      throw createError({
+        statusCode: 502,
+        statusMessage: AuthErrorCode.SERVER_ERROR,
+      })
+    }
+    return payload
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw createError({
+        statusCode: 503,
+        statusMessage: AuthErrorCode.NETWORK_ERROR,
+      })
+    }
+    throw err
+  }
+}

@@ -1,0 +1,119 @@
+import tailwindcss from "@tailwindcss/vite"
+
+// https://nuxt.com/docs/api/configuration/nuxt-config
+export default defineNuxtConfig({
+  // Nuxt 4: keep Nuxt 3-style folder layout (srcDir at project root,
+  // app code under `app/`). See: https://nuxt.com/docs/4.x/getting-started/upgrade
+  srcDir: '.',
+
+  dir: {
+    app: 'app',
+  },
+
+  css: ['~/assets/css/main.css', '~/app/design-system/utilities.css'],
+  vite: {
+    plugins: [tailwindcss()],
+    optimizeDeps: {
+      include: ['qrcode'],
+    },
+  },
+
+  // Future-proof Nuxt compatibility date.
+  compatibilityDate: '2026-01-01',
+
+  i18n: {
+    strategy: 'no_prefix',
+    defaultLocale: 'en',
+    langDir: 'locales',
+    locales: [
+      { code: 'en', language: 'en-US', name: 'English', file: 'en.json' },
+      { code: 'es', language: 'es-MX', name: 'Español', file: 'es.json' },
+    ],
+    detectBrowserLanguage: {
+      useCookie: true,
+      cookieKey: 'i18n_locale',
+      redirectOn: 'no prefix',
+      fallbackLocale: 'en',
+    },
+    vueI18n: './i18n.config.ts',
+  },
+
+  devtools: {
+    enabled: true,
+  },
+
+  experimental: {
+    buildCache: true,
+  },
+
+  turnstile: {
+    siteKey: process.env.NUXT_PUBLIC_TURNSTILE_SITE_KEY || '',
+  },
+
+  auth: {
+    isEnabled: true,
+    disableServerSideAuth: false,
+    // `AUTH_ORIGIN` must include the `/api/auth` path (e.g.
+    // `http://localhost:3001/api/auth`) so that Sidebase's pathname extraction
+    // yields `/api/auth` rather than `/`. When the pathname is `/`, the session
+    // fetch route becomes `/session`; with `/api/auth` it correctly resolves to
+    // `/api/auth/session`.
+    originEnvKey: 'AUTH_ORIGIN',
+    baseURL: '/api/auth',
+    provider: {
+      type: 'authjs',
+      trustHost: true,
+    },
+    sessionRefresh: {
+      enablePeriodically: false,
+      enableOnWindowFocus: false,
+    },
+  },
+
+  runtimeConfig: {
+    // Server-only values are read from the environment.
+    apiBaseUrl: process.env.API_BASE_URL || '',
+    authServerBaseUrl: process.env.NUXT_AUTHSERVER_BASE_URL || '',
+    secret: process.env.NUXT_SECRET || '',
+    webDbUrl: process.env.WEB_DATABASE_URL || '',
+    // Public values are exposed to the browser.
+    public: {
+      appName: process.env.NUXT_PUBLIC_APP_NAME || 'AdvancedAuth',
+      appTagline: process.env.NUXT_PUBLIC_APP_TAGLINE || '',
+      webUrl: process.env.NUXT_PUBLIC_WEB_URL || 'http://localhost:3001',
+      turnstileSiteKey: process.env.NUXT_PUBLIC_TURNSTILE_SITE_KEY || '',
+    },
+  },
+
+  routeRules: {
+    '/**': {
+      headers: {
+        'Content-Security-Policy': "base-uri 'none'; default-src 'self'; frame-ancestors 'none'; frame-src 'self' https://challenges.cloudflare.com; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; img-src 'self' data: blob: https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; font-src 'self' data:; object-src 'none'",
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+      },
+    },
+  },
+
+  modules: [
+    '@nuxtjs/i18n',
+    '@nuxtjs/color-mode',
+    '@nuxt/eslint',
+    '@nuxt/image',
+    '@nuxt/ui',
+    '@sidebase/nuxt-auth',
+    '@nuxtjs/turnstile',
+    function disableVueRouterSfcRouteBlocksPlugin(_options, nuxt) {
+      nuxt.hook('modules:done', () => {
+        nuxt.hook('prepare:types', ({ tsConfig }) => {
+          tsConfig.vueCompilerOptions ??= {}
+          tsConfig.vueCompilerOptions.plugins = tsConfig.vueCompilerOptions.plugins?.filter(
+            plugin => plugin !== 'vue-router/volar/sfc-route-blocks'
+          ) ?? []
+        })
+      })
+    },
+  ],
+})

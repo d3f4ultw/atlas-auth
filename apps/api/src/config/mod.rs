@@ -1,0 +1,1097 @@
+//! Application configuration loader.
+//!
+//! `AppConfig` is a typed, immutable view of the environment. The boot
+//! sequence in `main.rs` loads it via [`AppConfig::from_env`] before the
+//! router is built, so every layer (tracing, CORS, bind address) sees
+//! the same source of truth.
+//!
+//! Values are read from `std::env` after `dotenvy` has populated the
+//! process environment. Missing keys fall back to the documented
+//! development defaults; malformed values (e.g. a non-numeric
+//! `APP_PORT`) bubble up as [`ConfigError`].
+
+use std::env;
+
+use serde::Deserialize;
+
+use crate::common::email::config::{EmailProvider, Sensitive, MAX_EMAIL_FROM_NAME_LEN};
+use crate::common::errors::AppError;
+
+/// Default bind host used when `APP_HOST` is not set.
+pub const DEFAULT_APP_HOST: &str = "127.0.0.1";
+/// Default bind port used when `APP_PORT` is not set.
+pub const DEFAULT_APP_PORT: u16 = 3000;
+/// Default runtime environment used when `APP_ENV` is not set.
+pub const DEFAULT_APP_ENV: &str = "development";
+/// Default CORS allow-list used when `CORS_ALLOWED_ORIGINS` is not set.
+pub const DEFAULT_CORS_ALLOWED_ORIGINS: &str = "http://localhost:3001";
+
+/// Default Postgres connection string used when `DATABASE_URL` is not set.
+///
+/// This is a development-only placeholder pointing at a local server
+/// with the conventional `postgres`/`postgres` credentials. Production
+/// deployments must override it via environment variables (or a real
+/// `.env` file). An empty string is also accepted; the `db::create_pool`
+/// call in `main.rs` will surface a clear `sqlx` error if the placeholder
+/// is unreachable.
+pub const DEFAULT_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/auth_db";
+
+/// Environment variable names consumed by [`AppConfig::from_env`].
+pub const ENV_APP_HOST: &str = "APP_HOST";
+pub const ENV_APP_PORT: &str = "APP_PORT";
+pub const ENV_APP_ENV: &str = "APP_ENV";
+pub const ENV_CORS_ALLOWED_ORIGINS: &str = "CORS_ALLOWED_ORIGINS";
+pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
+pub const ENV_JWT_ACCESS_SECRET: &str = "JWT_ACCESS_SECRET";
+pub const ENV_ACCESS_TOKEN_TTL_SECONDS: &str = "ACCESS_TOKEN_TTL_SECONDS";
+pub const ENV_REFRESH_TOKEN_TTL_DAYS: &str = "REFRESH_TOKEN_TTL_DAYS";
+pub const ENV_REDIS_ENABLED: &str = "REDIS_ENABLED";
+pub const ENV_REDIS_URL: &str = "REDIS_URL";
+pub const ENV_REDIS_CONNECT_TIMEOUT_MS: &str = "REDIS_CONNECT_TIMEOUT_MS";
+pub const ENV_PASSWORD_RESET_TOKEN_TTL_MINUTES: &str = "PASSWORD_RESET_TOKEN_TTL_MINUTES";
+
+pub const ENV_TURNSTILE_ENABLED: &str = "TURNSTILE_ENABLED";
+pub const ENV_TURNSTILE_SECRET_KEY: &str = "TURNSTILE_SECRET_KEY";
+pub const ENV_TURNSTILE_VERIFY_URL: &str = "TURNSTILE_VERIFY_URL";
+pub const ENV_GOOGLE_OAUTH_ENABLED: &str = "GOOGLE_OAUTH_ENABLED";
+pub const ENV_GOOGLE_CLIENT_ID: &str = "GOOGLE_CLIENT_ID";
+pub const ENV_GOOGLE_CLIENT_SECRET: &str = "GOOGLE_CLIENT_SECRET";
+pub const ENV_GOOGLE_OAUTH_REDIRECT_URL: &str = "GOOGLE_OAUTH_REDIRECT_URL";
+pub const ENV_TOTP_ENCRYPTION_KEY: &str = "TOTP_ENCRYPTION_KEY";
+pub const ENV_TOTP_CHALLENGE_TTL_SECONDS: &str = "TOTP_CHALLENGE_TTL_SECONDS";
+pub const ENV_TOTP_ISSUER: &str = "TOTP_ISSUER";
+pub const ENV_OPENAPI_ENABLED: &str = "OPENAPI_ENABLED";
+pub const ENV_OPENAPI_SWAGGER_UI_ENABLED: &str = "OPENAPI_SWAGGER_UI_ENABLED";
+pub const ENV_EMAIL_PROVIDER: &str = "EMAIL_PROVIDER";
+pub const ENV_EMAIL_FROM: &str = "EMAIL_FROM";
+pub const ENV_EMAIL_FROM_NAME: &str = "EMAIL_FROM_NAME";
+pub const ENV_SMTP_HOST: &str = "SMTP_HOST";
+pub const ENV_SMTP_PORT: &str = "SMTP_PORT";
+pub const ENV_SMTP_USER: &str = "SMTP_USER";
+pub const ENV_SMTP_PASS: &str = "SMTP_PASS";
+pub const ENV_SMTP_SECURE: &str = "SMTP_SECURE";
+pub const DEFAULT_JWT_ACCESS_SECRET: &str = "dev-jwt-secret-change-me-in-production";
+pub const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 900; // 15 minutes
+pub const DEFAULT_REFRESH_TOKEN_TTL_DAYS: i64 = 7;
+
+/// Default Redis enabled flag — disabled by default so the API
+/// starts without a Redis dependency in development.
+pub const DEFAULT_REDIS_ENABLED: bool = false;
+/// Default Redis connection URL pointing at a local server.
+pub const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379";
+/// Default Redis connection timeout in milliseconds.
+pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 2000;
+
+/// Default password reset token TTL in minutes.
+pub const DEFAULT_PASSWORD_RESET_TOKEN_TTL_MINUTES: i64 = 15;
+
+/// Default Turnstile enabled flag — disabled by default so register
+/// works without a Turnstile secret in development.
+pub const DEFAULT_TURNSTILE_ENABLED: bool = false;
+/// Default Turnstile verify URL (Cloudflare Siteverify endpoint).
+pub const DEFAULT_TURNSTILE_VERIFY_URL: &str =
+    "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+/// Default Turnstile secret key — empty, so Cloudflare verification
+/// is never attempted until explicitly configured.
+pub const DEFAULT_TURNSTILE_SECRET_KEY: &str = "";
+
+/// Default Google OAuth enabled flag — disabled by default so the API
+/// starts without Google OAuth credentials in development.
+pub const DEFAULT_GOOGLE_OAUTH_ENABLED: bool = false;
+/// Default Google OAuth client ID — empty, required when OAuth is enabled.
+/// Source: Google Cloud Console → APIs & Services → Credentials.
+pub const DEFAULT_GOOGLE_CLIENT_ID: &str = "";
+/// Default Google OAuth client secret — empty, required when OAuth is enabled.
+/// Source: Google Cloud Console → APIs & Services → Credentials.
+pub const DEFAULT_GOOGLE_CLIENT_SECRET: &str = "";
+/// Default Google OAuth redirect URL — the callback endpoint that Google
+/// redirects the user to after consent.
+pub const DEFAULT_GOOGLE_OAUTH_REDIRECT_URL: &str =
+    "http://localhost:3000/auth/oauth/google/callback";
+
+/// Default TOTP encryption key — empty, so encryption is a no-op
+/// until explicitly configured in production.
+pub const DEFAULT_TOTP_ENCRYPTION_KEY: &str = "";
+/// Default TOTP challenge TTL in seconds (300 = 5 minutes).
+pub const DEFAULT_TOTP_CHALLENGE_TTL_SECONDS: i64 = 300;
+/// Default TOTP issuer shown in authenticator apps.
+pub const DEFAULT_TOTP_ISSUER: &str = "AdvancedAuth";
+
+/// Default OpenAPI enabled flag — enabled by default so /api-docs/openapi.json
+/// and /docs are available in development and staging.
+pub const DEFAULT_OPENAPI_ENABLED: bool = true;
+/// Default Swagger UI enabled flag — enabled by default so the interactive
+/// Swagger UI at /docs is available in development and staging.
+pub const DEFAULT_OPENAPI_SWAGGER_UI_ENABLED: bool = true;
+
+/// Default email delivery provider — `disabled` so the API boots safely
+/// without any email configuration; verification endpoints then return
+/// 503 `unavailable`.
+pub const DEFAULT_EMAIL_PROVIDER: &str = "disabled";
+/// Default sender address — empty; required when `EMAIL_PROVIDER` is
+/// `log` or `smtp`.
+pub const DEFAULT_EMAIL_FROM: &str = "";
+/// Default sender display name — empty (unset).
+pub const DEFAULT_EMAIL_FROM_NAME: &str = "";
+/// Default SMTP host — empty; required when `EMAIL_PROVIDER=smtp`.
+pub const DEFAULT_SMTP_HOST: &str = "";
+/// Default SMTP port (587 = submission, used with STARTTLS).
+pub const DEFAULT_SMTP_PORT: u16 = 587;
+/// Default SMTP username — empty (no authentication).
+pub const DEFAULT_SMTP_USER: &str = "";
+/// Default SMTP password — empty (no authentication).
+pub const DEFAULT_SMTP_PASS: &str = "";
+/// Default SMTP TLS mode — `true` selects implicit TLS
+/// (`AsyncSmtpTransport::relay`, typically port 465); `false` selects
+/// STARTTLS (typically port 587).
+pub const DEFAULT_SMTP_SECURE: bool = true;
+
+/// Strongly-typed application configuration.
+///
+/// `Clone` is required because `AppState` (which embeds this struct)
+/// must itself be `Clone` for Axum's `Router::with_state`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    /// Host the TCP listener binds to (e.g. `127.0.0.1` or `0.0.0.0`).
+    pub app_host: String,
+    /// Port the TCP listener binds to.
+    pub app_port: u16,
+    /// Runtime environment name (`development` | `staging` | `production`).
+    pub app_env: String,
+    /// Comma-separated CORS allow-list. Parsed in `build_app` and turned
+    /// into a real `CorsLayer` so multiple origins can be configured
+    /// without code changes.
+    pub cors_allowed_origins: String,
+    /// PostgreSQL connection string consumed by `sqlx::postgres::PgPoolOptions`
+    /// in `db::create_pool`. Stored as a plain `String` so the lifetime
+    /// matches the rest of the config (no `&'static str` borrowed from
+    /// the environment).
+    pub database_url: String,
+    /// Secret key used to sign and verify JWT access tokens.
+    pub jwt_access_secret: String,
+    /// TTL for JWT access tokens in seconds (default: 900 = 15 minutes).
+    pub access_token_ttl_seconds: i64,
+    /// TTL for refresh tokens in days (default: 7).
+    pub refresh_token_ttl_days: i64,
+    /// Whether Redis is enabled. When `false`, the API starts without
+    /// connecting to Redis and all Redis operations are no-ops.
+    pub redis_enabled: bool,
+    /// Redis connection URL (e.g. `redis://127.0.0.1:6379`).
+    /// Ignored when `redis_enabled` is `false`.
+    pub redis_url: String,
+    /// Redis connection timeout in milliseconds.
+    /// Ignored when `redis_enabled` is `false`.
+    pub redis_connect_timeout_ms: u64,
+    /// Whether Turnstile anti-bot verification is enabled on register.
+    /// When `false` (default), `turnstile_token` is optional in
+    /// `RegisterRequest` and no verification call is made.
+    pub turnstile_enabled: bool,
+    /// Cloudflare Turnstile secret key for server-side verification.
+    /// Must be set when `turnstile_enabled` is `true`.
+    /// Never logged or serialized.
+    pub turnstile_secret_key: String,
+    /// Cloudflare Turnstile Siteverify endpoint URL.
+    /// Defaults to `https://challenges.cloudflare.com/turnstile/v0/siteverify`.
+    pub turnstile_verify_url: String,
+    /// TTL for password reset tokens in minutes (default: 15).
+    pub password_reset_token_ttl_minutes: i64,
+    /// Whether Google OAuth is enabled. When `false` (default), the
+    /// OAuth endpoints return a controlled error and the API boots
+    /// normally even without Google credentials.
+    pub google_oauth_enabled: bool,
+    /// Google OAuth 2.0 client ID from the Google Cloud Console.
+    /// Must be set when `google_oauth_enabled` is `true`.
+    pub google_client_id: String,
+    /// Google OAuth 2.0 client secret from the Google Cloud Console.
+    /// Must be set when `google_oauth_enabled` is `true`.
+    /// Never logged or serialized.
+    pub google_client_secret: String,
+    /// Redirect URL registered with Google. Defaults to the local
+    /// callback endpoint. Must be set when `google_oauth_enabled` is `true`.
+    pub google_oauth_redirect_url: String,
+    /// Key used to encrypt/decrypt TOTP secrets at rest.
+    /// Defaults to an empty string (no encryption) in development;
+    /// must be set to a strong random value in production.
+    /// Never logged or serialized.
+    pub totp_encryption_key: String,
+    /// TTL for TOTP challenge tokens in seconds (default: 300 = 5 minutes).
+    /// Determines how long a user has to complete 2FA after authenticating
+    /// with their primary method.
+    pub totp_challenge_ttl_seconds: i64,
+    /// Issuer name displayed in authenticator apps (e.g. Google Authenticator).
+    pub totp_issuer: String,
+    /// Whether the OpenAPI JSON endpoint (/api-docs/openapi.json) is enabled.
+    pub openapi_enabled: bool,
+    /// Whether the Swagger UI at /docs is enabled.
+    /// Ignored when `openapi_enabled` is `false`.
+    pub openapi_swagger_ui_enabled: bool,
+    /// Email delivery provider: `disabled` | `log` | `smtp` (normalized
+    /// to lowercase at load time; unknown values are rejected with a
+    /// [`ConfigError`]).
+    pub email_provider: String,
+    /// Sender address used in the `From` header. Required when
+    /// `email_provider` is `log` or `smtp`.
+    pub email_from: String,
+    /// Optional display name for the `From` header. Trimmed at load
+    /// time; empty/whitespace-only values become `None`.
+    pub email_from_name: Option<String>,
+    /// SMTP relay hostname. Required when `email_provider` is `smtp`.
+    pub smtp_host: String,
+    /// SMTP relay port (default 587).
+    pub smtp_port: u16,
+    /// SMTP username. Empty means no SMTP authentication.
+    pub smtp_user: String,
+    /// SMTP password, wrapped in [`Sensitive`] so the derived `Debug`
+    /// on `AppConfig` never prints it. Never logged or serialized.
+    pub smtp_pass: Sensitive<String>,
+    /// TLS mode for SMTP: `true` = implicit TLS (port 465 style),
+    /// `false` = STARTTLS (port 587 style).
+    pub smtp_secure: bool,
+}
+
+impl AppConfig {
+    /// Loads configuration from the process environment, applying the
+    /// documented defaults when a variable is absent.
+    ///
+    /// Call [`dotenvy::dotenv()`] (or its `.ok()` variant) **before**
+    /// invoking this function so `.env` values are visible to `std::env`.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Ok(Self {
+            app_host: read_string(ENV_APP_HOST, DEFAULT_APP_HOST.to_string())?,
+            app_port: read_u16(ENV_APP_PORT, DEFAULT_APP_PORT)?,
+            app_env: read_string(ENV_APP_ENV, DEFAULT_APP_ENV.to_string())?,
+            cors_allowed_origins: read_string(
+                ENV_CORS_ALLOWED_ORIGINS,
+                DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
+            )?,
+            database_url: read_string(ENV_DATABASE_URL, DEFAULT_DATABASE_URL.to_string())?,
+            jwt_access_secret: read_string(
+                ENV_JWT_ACCESS_SECRET,
+                DEFAULT_JWT_ACCESS_SECRET.to_string(),
+            )?,
+            access_token_ttl_seconds: read_i64(
+                ENV_ACCESS_TOKEN_TTL_SECONDS,
+                DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+            )?,
+            refresh_token_ttl_days: read_i64(
+                ENV_REFRESH_TOKEN_TTL_DAYS,
+                DEFAULT_REFRESH_TOKEN_TTL_DAYS,
+            )?,
+            redis_enabled: read_bool(ENV_REDIS_ENABLED, DEFAULT_REDIS_ENABLED)?,
+            redis_url: read_string(ENV_REDIS_URL, DEFAULT_REDIS_URL.to_string())?,
+            redis_connect_timeout_ms: read_u64(
+                ENV_REDIS_CONNECT_TIMEOUT_MS,
+                DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+            )?,
+            turnstile_enabled: read_bool(ENV_TURNSTILE_ENABLED, DEFAULT_TURNSTILE_ENABLED)?,
+            turnstile_secret_key: read_string(
+                ENV_TURNSTILE_SECRET_KEY,
+                DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
+            )?,
+            turnstile_verify_url: read_string(
+                ENV_TURNSTILE_VERIFY_URL,
+                DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
+            )?,
+            password_reset_token_ttl_minutes: read_i64(
+                ENV_PASSWORD_RESET_TOKEN_TTL_MINUTES,
+                DEFAULT_PASSWORD_RESET_TOKEN_TTL_MINUTES,
+            )?,
+            google_oauth_enabled: read_bool(
+                ENV_GOOGLE_OAUTH_ENABLED,
+                DEFAULT_GOOGLE_OAUTH_ENABLED,
+            )?,
+            google_client_id: read_string(
+                ENV_GOOGLE_CLIENT_ID,
+                DEFAULT_GOOGLE_CLIENT_ID.to_string(),
+            )?,
+            google_client_secret: read_string(
+                ENV_GOOGLE_CLIENT_SECRET,
+                DEFAULT_GOOGLE_CLIENT_SECRET.to_string(),
+            )?,
+            google_oauth_redirect_url: read_string(
+                ENV_GOOGLE_OAUTH_REDIRECT_URL,
+                DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+            )?,
+            totp_encryption_key: read_string(
+                ENV_TOTP_ENCRYPTION_KEY,
+                DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
+            )?,
+            totp_challenge_ttl_seconds: read_i64(
+                ENV_TOTP_CHALLENGE_TTL_SECONDS,
+                DEFAULT_TOTP_CHALLENGE_TTL_SECONDS,
+            )?,
+            totp_issuer: read_string(ENV_TOTP_ISSUER, DEFAULT_TOTP_ISSUER.to_string())?,
+            openapi_enabled: read_bool(ENV_OPENAPI_ENABLED, DEFAULT_OPENAPI_ENABLED)?,
+            openapi_swagger_ui_enabled: read_bool(
+                ENV_OPENAPI_SWAGGER_UI_ENABLED,
+                DEFAULT_OPENAPI_SWAGGER_UI_ENABLED,
+            )?,
+            email_provider: read_email_provider(
+                ENV_EMAIL_PROVIDER,
+                DEFAULT_EMAIL_PROVIDER.to_string(),
+            )?,
+            email_from: read_string(ENV_EMAIL_FROM, DEFAULT_EMAIL_FROM.to_string())?,
+            email_from_name: read_email_from_name(
+                ENV_EMAIL_FROM_NAME,
+                DEFAULT_EMAIL_FROM_NAME.to_string(),
+            )?,
+            smtp_host: read_string(ENV_SMTP_HOST, DEFAULT_SMTP_HOST.to_string())?,
+            smtp_port: read_u16(ENV_SMTP_PORT, DEFAULT_SMTP_PORT)?,
+            smtp_user: read_string(ENV_SMTP_USER, DEFAULT_SMTP_USER.to_string())?,
+            smtp_pass: Sensitive::new(read_string(ENV_SMTP_PASS, DEFAULT_SMTP_PASS.to_string())?),
+            smtp_secure: read_bool(ENV_SMTP_SECURE, DEFAULT_SMTP_SECURE)?,
+        })
+    }
+
+    pub fn validate_production(&self) -> Result<(), ConfigError> {
+        if self.app_env != "production" {
+            return Ok(());
+        }
+
+        if self.jwt_access_secret.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_JWT_ACCESS_SECRET,
+                reason: "is empty or whitespace-only — set a strong random string (min 32 bytes)"
+                    .to_string(),
+            });
+        }
+        if self.jwt_access_secret == DEFAULT_JWT_ACCESS_SECRET {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_JWT_ACCESS_SECRET,
+                reason: "is still set to the development default — set a unique strong random string (min 32 bytes)"
+                    .to_string(),
+            });
+        }
+        let jwt_secret_bytes = self.jwt_access_secret.as_bytes();
+        let jwt_secret_len = jwt_secret_bytes.len();
+        if jwt_secret_len < 32 {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_JWT_ACCESS_SECRET,
+                reason: format!("must be at least 32 bytes long (got {jwt_secret_len})"),
+            });
+        }
+
+        if self.totp_encryption_key.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_TOTP_ENCRYPTION_KEY,
+                reason: "is empty or whitespace-only — set a 64-character hex string (32 bytes)"
+                    .to_string(),
+            });
+        }
+        if let Err(error) =
+            crate::common::crypto::totp::parse_totp_key_hex(&self.totp_encryption_key)
+        {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_TOTP_ENCRYPTION_KEY,
+                reason: error.to_string(),
+            });
+        }
+
+        if self.turnstile_enabled && self.turnstile_secret_key.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_TURNSTILE_SECRET_KEY,
+                reason: "is empty or whitespace-only but TURNSTILE_ENABLED=true — set a Turnstile secret key"
+                    .to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Splits `cors_allowed_origins` on `,` and trims whitespace.
+    ///
+    /// Empty entries are dropped so trailing commas in
+    /// `CORS_ALLOWED_ORIGINS` do not produce blank `HeaderValue`s.
+    pub fn cors_origin_list(&self) -> Vec<&str> {
+        self.cors_allowed_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// Convenience for the `host:port` string passed to
+    /// `tokio::net::TcpListener::bind`.
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", self.app_host, self.app_port)
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            app_host: DEFAULT_APP_HOST.to_string(),
+            app_port: DEFAULT_APP_PORT,
+            app_env: DEFAULT_APP_ENV.to_string(),
+            cors_allowed_origins: DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
+            database_url: DEFAULT_DATABASE_URL.to_string(),
+            jwt_access_secret: DEFAULT_JWT_ACCESS_SECRET.to_string(),
+            access_token_ttl_seconds: DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+            refresh_token_ttl_days: DEFAULT_REFRESH_TOKEN_TTL_DAYS,
+            redis_enabled: DEFAULT_REDIS_ENABLED,
+            redis_url: DEFAULT_REDIS_URL.to_string(),
+            redis_connect_timeout_ms: DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
+            turnstile_enabled: DEFAULT_TURNSTILE_ENABLED,
+            turnstile_secret_key: DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
+            turnstile_verify_url: DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
+            password_reset_token_ttl_minutes: DEFAULT_PASSWORD_RESET_TOKEN_TTL_MINUTES,
+            google_oauth_enabled: DEFAULT_GOOGLE_OAUTH_ENABLED,
+            google_client_id: DEFAULT_GOOGLE_CLIENT_ID.to_string(),
+            google_client_secret: DEFAULT_GOOGLE_CLIENT_SECRET.to_string(),
+            google_oauth_redirect_url: DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+            totp_encryption_key: DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
+            totp_challenge_ttl_seconds: DEFAULT_TOTP_CHALLENGE_TTL_SECONDS,
+            totp_issuer: DEFAULT_TOTP_ISSUER.to_string(),
+            openapi_enabled: DEFAULT_OPENAPI_ENABLED,
+            openapi_swagger_ui_enabled: DEFAULT_OPENAPI_SWAGGER_UI_ENABLED,
+            email_provider: DEFAULT_EMAIL_PROVIDER.to_string(),
+            email_from: DEFAULT_EMAIL_FROM.to_string(),
+            email_from_name: None,
+            smtp_host: DEFAULT_SMTP_HOST.to_string(),
+            smtp_port: DEFAULT_SMTP_PORT,
+            smtp_user: DEFAULT_SMTP_USER.to_string(),
+            smtp_pass: Sensitive::new(DEFAULT_SMTP_PASS.to_string()),
+            smtp_secure: DEFAULT_SMTP_SECURE,
+        }
+    }
+}
+
+/// Errors produced while parsing the environment into [`AppConfig`].
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// `APP_PORT` was present but could not be parsed as `u16`.
+    #[error("invalid value for {var}: {source}")]
+    ParseInt {
+        var: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid value for {var}: {source}")]
+    ParseBool {
+        var: &'static str,
+        #[source]
+        source: std::str::ParseBoolError,
+    },
+    /// The environment variable contained bytes that were not valid
+    /// Unicode (returned by `std::env::VarError::NotUnicode`). The
+    /// original bytes are preserved for diagnostics.
+    #[error("{var} contains invalid Unicode data: {value:?}")]
+    InvalidUnicode {
+        var: &'static str,
+        value: std::ffi::OsString,
+    },
+    /// The value parsed as text but failed domain validation (e.g. an
+    /// unknown `EMAIL_PROVIDER` or an over-long `EMAIL_FROM_NAME`).
+    #[error("invalid value for {var}: {reason}")]
+    InvalidValue { var: &'static str, reason: String },
+}
+
+impl From<ConfigError> for AppError {
+    fn from(err: ConfigError) -> Self {
+        AppError::Config(err.to_string())
+    }
+}
+
+fn read_string(var: &'static str, default: String) -> Result<String, ConfigError> {
+    match env::var(var) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_u16(var: &'static str, default: u16) -> Result<u16, ConfigError> {
+    match env::var(var) {
+        Ok(value) => value
+            .parse::<u16>()
+            .map_err(|source| ConfigError::ParseInt { var, source }),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_i64(var: &'static str, default: i64) -> Result<i64, ConfigError> {
+    match env::var(var) {
+        Ok(value) => value
+            .parse::<i64>()
+            .map_err(|source| ConfigError::ParseInt { var, source }),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_bool(var: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match env::var(var) {
+        Ok(value) => value
+            .parse::<bool>()
+            .map_err(|source| ConfigError::ParseBool { var, source }),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_u64(var: &'static str, default: u64) -> Result<u64, ConfigError> {
+    match env::var(var) {
+        Ok(value) => value
+            .parse::<u64>()
+            .map_err(|source| ConfigError::ParseInt { var, source }),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+/// Reads `EMAIL_PROVIDER`, normalizing case and surrounding whitespace
+/// and rejecting unknown values so a typo fails fast at boot instead of
+/// silently disabling (or enabling) delivery.
+fn read_email_provider(var: &'static str, default: String) -> Result<String, ConfigError> {
+    let raw = read_string(var, default)?;
+    match EmailProvider::parse(&raw) {
+        Some(provider) => Ok(provider.as_str().to_string()),
+        None => Err(ConfigError::InvalidValue {
+            var,
+            reason: format!("unknown email provider {raw:?}; expected one of: disabled, log, smtp"),
+        }),
+    }
+}
+
+/// Reads `EMAIL_FROM_NAME`: trimmed, `None` when empty or
+/// whitespace-only, and rejected when longer than
+/// [`MAX_EMAIL_FROM_NAME_LEN`] characters.
+fn read_email_from_name(var: &'static str, default: String) -> Result<Option<String>, ConfigError> {
+    let raw = read_string(var, default)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_EMAIL_FROM_NAME_LEN {
+        return Err(ConfigError::InvalidValue {
+            var,
+            reason: format!("must be at most {MAX_EMAIL_FROM_NAME_LEN} characters"),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── Redis config parsing ──────────────────────────────────────
+
+    #[test]
+    fn default_redis_is_disabled() {
+        let config = AppConfig::default();
+        assert!(!config.redis_enabled, "Redis must be disabled by default");
+        assert_eq!(config.redis_url, DEFAULT_REDIS_URL);
+        assert_eq!(
+            config.redis_connect_timeout_ms,
+            DEFAULT_REDIS_CONNECT_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn read_bool_true() {
+        std::env::set_var("__TEST_REDIS_ENABLED", "true");
+        let result = read_bool("__TEST_REDIS_ENABLED", false);
+        std::env::remove_var("__TEST_REDIS_ENABLED");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn read_bool_false() {
+        std::env::set_var("__TEST_REDIS_ENABLED", "false");
+        let result = read_bool("__TEST_REDIS_ENABLED", true);
+        std::env::remove_var("__TEST_REDIS_ENABLED");
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn read_bool_missing_returns_default() {
+        let result = read_bool("__TEST_REDIS_MISSING_KEY", true);
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn read_bool_invalid_value_is_error() {
+        std::env::set_var("__TEST_REDIS_BAD", "notabool");
+        let result = read_bool("__TEST_REDIS_BAD", false);
+        std::env::remove_var("__TEST_REDIS_BAD");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn read_u64_parses_correctly() {
+        std::env::set_var("__TEST_REDIS_TIMEOUT", "5000");
+        let result = read_u64("__TEST_REDIS_TIMEOUT", 2000);
+        std::env::remove_var("__TEST_REDIS_TIMEOUT");
+        assert_eq!(result.unwrap(), 5000);
+    }
+
+    #[test]
+    fn read_u64_missing_returns_default() {
+        let result = read_u64("__TEST_REDIS_MISSING", 2000);
+        assert_eq!(result.unwrap(), 2000);
+    }
+
+    #[test]
+    fn read_u64_invalid_value_is_error() {
+        std::env::set_var("__TEST_REDIS_BAD_NUM", "notanumber");
+        let result = read_u64("__TEST_REDIS_BAD_NUM", 2000);
+        std::env::remove_var("__TEST_REDIS_BAD_NUM");
+        assert!(result.is_err());
+    }
+
+    // ── Turnstile config parsing ──────────────────────────────────
+
+    #[test]
+    fn default_turnstile_is_disabled() {
+        let config = AppConfig::default();
+        assert!(
+            !config.turnstile_enabled,
+            "Turnstile must be disabled by default"
+        );
+        assert_eq!(config.turnstile_secret_key, "");
+        assert_eq!(config.turnstile_verify_url, DEFAULT_TURNSTILE_VERIFY_URL);
+    }
+
+    #[test]
+    fn turnstile_enabled_via_env() {
+        std::env::set_var("__TEST_TURNSTILE_ENABLED", "true");
+        let result = read_bool("__TEST_TURNSTILE_ENABLED", false);
+        std::env::remove_var("__TEST_TURNSTILE_ENABLED");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn turnstile_secret_key_via_env() {
+        std::env::set_var(
+            "__TEST_TURNSTILE_SECRET",
+            "1x0000000000000000000000000000000AA",
+        );
+        let result = read_string(
+            "__TEST_TURNSTILE_SECRET",
+            DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
+        );
+        std::env::remove_var("__TEST_TURNSTILE_SECRET");
+        assert_eq!(result.unwrap(), "1x0000000000000000000000000000000AA");
+    }
+
+    #[test]
+    fn turnstile_verify_url_custom_via_env() {
+        std::env::set_var(
+            "__TEST_TURNSTILE_URL",
+            "https://example.com/turnstile/verify",
+        );
+        let result = read_string(
+            "__TEST_TURNSTILE_URL",
+            DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
+        );
+        std::env::remove_var("__TEST_TURNSTILE_URL");
+        assert_eq!(result.unwrap(), "https://example.com/turnstile/verify");
+    }
+
+    #[test]
+    fn turnstile_verify_url_default_when_missing() {
+        let result = read_string(
+            "__TEST_TURNSTILE_MISSING",
+            DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
+        );
+        assert_eq!(result.unwrap(), DEFAULT_TURNSTILE_VERIFY_URL);
+    }
+
+    #[test]
+    fn turnstile_secret_key_defaults_to_empty() {
+        let result = read_string(
+            "__TEST_TURNSTILE_MISSING_SECRET",
+            DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
+        );
+        assert_eq!(result.unwrap(), "");
+    }
+
+    // ── Google OAuth config parsing ────────────────────────────────
+
+    #[test]
+    fn default_google_oauth_is_disabled() {
+        let config = AppConfig::default();
+        assert!(
+            !config.google_oauth_enabled,
+            "Google OAuth must be disabled by default"
+        );
+        assert_eq!(config.google_client_id, "");
+        assert_eq!(config.google_client_secret, "");
+        assert_eq!(
+            config.google_oauth_redirect_url,
+            DEFAULT_GOOGLE_OAUTH_REDIRECT_URL
+        );
+    }
+
+    #[test]
+    fn google_oauth_enabled_via_env() {
+        std::env::set_var("__TEST_GOOGLE_OAUTH_ENABLED", "true");
+        let result = read_bool("__TEST_GOOGLE_OAUTH_ENABLED", false);
+        std::env::remove_var("__TEST_GOOGLE_OAUTH_ENABLED");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn google_oauth_default_redirect_url() {
+        let result = read_string(
+            "__TEST_GOOGLE_REDIRECT_MISSING",
+            DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+        );
+        assert_eq!(result.unwrap(), DEFAULT_GOOGLE_OAUTH_REDIRECT_URL);
+    }
+
+    #[test]
+    fn google_oauth_disabled_allows_empty_credentials() {
+        let config = AppConfig::default();
+        assert!(!config.google_oauth_enabled);
+        // When disabled, empty credentials are perfectly fine.
+        assert_eq!(config.google_client_id, "");
+        assert_eq!(config.google_client_secret, "");
+        // Redirect URL still has a default.
+        assert!(!config.google_oauth_redirect_url.is_empty());
+    }
+
+    #[test]
+    fn google_oauth_client_id_via_env() {
+        std::env::set_var(
+            "__TEST_GOOGLE_CLIENT_ID",
+            "test-client-id.apps.googleusercontent.com",
+        );
+        let result = read_string("__TEST_GOOGLE_CLIENT_ID", "".to_string());
+        std::env::remove_var("__TEST_GOOGLE_CLIENT_ID");
+        assert_eq!(result.unwrap(), "test-client-id.apps.googleusercontent.com");
+    }
+
+    // ── TOTP 2FA config parsing ───────────────────────────────────
+
+    #[test]
+    fn default_totp_config() {
+        let config = AppConfig::default();
+        assert_eq!(
+            config.totp_encryption_key, "",
+            "TOTP encryption key must default to empty"
+        );
+        assert_eq!(
+            config.totp_challenge_ttl_seconds,
+            DEFAULT_TOTP_CHALLENGE_TTL_SECONDS
+        );
+        assert_eq!(config.totp_issuer, DEFAULT_TOTP_ISSUER);
+    }
+
+    #[test]
+    fn totp_config_via_env() {
+        std::env::set_var("__TEST_TOTP_KEY", "super-secret-encryption-key-32b!");
+        std::env::set_var("__TEST_TOTP_TTL", "600");
+        std::env::set_var("__TEST_TOTP_ISSUER", "MyCorp");
+
+        let key = read_string("__TEST_TOTP_KEY", DEFAULT_TOTP_ENCRYPTION_KEY.to_string()).unwrap();
+        let ttl = read_i64("__TEST_TOTP_TTL", DEFAULT_TOTP_CHALLENGE_TTL_SECONDS).unwrap();
+        let issuer = read_string("__TEST_TOTP_ISSUER", DEFAULT_TOTP_ISSUER.to_string()).unwrap();
+
+        std::env::remove_var("__TEST_TOTP_KEY");
+        std::env::remove_var("__TEST_TOTP_TTL");
+        std::env::remove_var("__TEST_TOTP_ISSUER");
+
+        assert_eq!(key, "super-secret-encryption-key-32b!");
+        assert_eq!(ttl, 600);
+        assert_eq!(issuer, "MyCorp");
+    }
+
+    #[test]
+    fn totp_encryption_key_empty_allowed() {
+        // The encryption key defaults to empty and is NOT validated at boot.
+        let result = read_string(
+            "__TEST_TOTP_MISSING_KEY",
+            DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
+        );
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), "");
+    }
+
+    fn valid_production_config() -> AppConfig {
+        AppConfig {
+            app_env: "production".to_string(),
+            jwt_access_secret: "a".repeat(32),
+            totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
+            ..AppConfig::default()
+        }
+    }
+
+    fn assert_invalid_value_for(config: AppConfig, expected_var: &str) {
+        let result = config.validate_production();
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidValue { var, .. }) if var == expected_var
+        ));
+    }
+
+    #[test]
+    fn production_accepts_valid_secrets() {
+        let config = valid_production_config();
+
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_jwt_secret_rejects_empty() {
+        let mut config = valid_production_config();
+        config.jwt_access_secret = String::new();
+
+        assert_invalid_value_for(config, ENV_JWT_ACCESS_SECRET);
+    }
+
+    #[test]
+    fn production_jwt_secret_rejects_whitespace() {
+        let mut config = valid_production_config();
+        config.jwt_access_secret = "   \t".to_string();
+
+        assert_invalid_value_for(config, ENV_JWT_ACCESS_SECRET);
+    }
+
+    #[test]
+    fn production_jwt_secret_rejects_development_default() {
+        let mut config = valid_production_config();
+        config.jwt_access_secret = DEFAULT_JWT_ACCESS_SECRET.to_string();
+
+        assert_invalid_value_for(config, ENV_JWT_ACCESS_SECRET);
+    }
+
+    #[test]
+    fn production_jwt_secret_rejects_short_value() {
+        let mut config = valid_production_config();
+        config.jwt_access_secret = "a".repeat(31);
+
+        assert_invalid_value_for(config, ENV_JWT_ACCESS_SECRET);
+    }
+
+    #[test]
+    fn production_jwt_secret_accepts_32_bytes() {
+        let mut config = valid_production_config();
+        config.jwt_access_secret = "a".repeat(32);
+
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_totp_key_rejects_empty() {
+        let mut config = valid_production_config();
+        config.totp_encryption_key = String::new();
+
+        assert_invalid_value_for(config, ENV_TOTP_ENCRYPTION_KEY);
+    }
+
+    #[test]
+    fn production_totp_key_rejects_whitespace() {
+        let mut config = valid_production_config();
+        config.totp_encryption_key = "   \t".to_string();
+
+        assert_invalid_value_for(config, ENV_TOTP_ENCRYPTION_KEY);
+    }
+
+    #[test]
+    fn production_totp_key_rejects_malformed_length() {
+        let mut config = valid_production_config();
+        config.totp_encryption_key = "aabb".to_string();
+
+        assert_invalid_value_for(config, ENV_TOTP_ENCRYPTION_KEY);
+    }
+
+    #[test]
+    fn production_totp_key_rejects_malformed_hex() {
+        let mut config = valid_production_config();
+        config.totp_encryption_key = "z".repeat(64);
+
+        assert_invalid_value_for(config, ENV_TOTP_ENCRYPTION_KEY);
+    }
+
+    #[test]
+    fn production_totp_key_accepts_valid_hex() {
+        let config = valid_production_config();
+
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_turnstile_rejects_empty_when_enabled() {
+        let mut config = valid_production_config();
+        config.turnstile_enabled = true;
+        config.turnstile_secret_key = String::new();
+
+        assert_invalid_value_for(config, ENV_TURNSTILE_SECRET_KEY);
+    }
+
+    #[test]
+    fn production_turnstile_rejects_whitespace_when_enabled() {
+        let mut config = valid_production_config();
+        config.turnstile_enabled = true;
+        config.turnstile_secret_key = "   \t".to_string();
+
+        assert_invalid_value_for(config, ENV_TURNSTILE_SECRET_KEY);
+    }
+
+    #[test]
+    fn production_turnstile_allows_empty_when_disabled() {
+        let config = valid_production_config();
+
+        assert!(!config.turnstile_enabled);
+        assert!(config.turnstile_secret_key.is_empty());
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_turnstile_accepts_arbitrary_nonempty_value() {
+        let mut config = valid_production_config();
+        config.turnstile_enabled = true;
+        config.turnstile_secret_key = "arbitrary-test-value".to_string();
+
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn development_bypasses_production_secret_validation() {
+        let config = AppConfig::default();
+
+        assert_eq!(config.app_env, DEFAULT_APP_ENV);
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn staging_bypasses_production_secret_validation() {
+        let config = AppConfig {
+            app_env: "staging".to_string(),
+            ..AppConfig::default()
+        };
+
+        assert!(config.validate_production().is_ok());
+    }
+
+    // ── OpenAPI config parsing ────────────────────────────────────
+
+    #[test]
+    fn default_openapi_is_enabled() {
+        let config = AppConfig::default();
+        assert!(config.openapi_enabled, "OpenAPI must be enabled by default");
+        assert!(
+            config.openapi_swagger_ui_enabled,
+            "Swagger UI must be enabled by default"
+        );
+    }
+
+    #[test]
+    fn openapi_enabled_via_env() {
+        std::env::set_var("__TEST_OPENAPI_ENABLED", "true");
+        let result = read_bool("__TEST_OPENAPI_ENABLED", false);
+        std::env::remove_var("__TEST_OPENAPI_ENABLED");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn openapi_disabled_via_env() {
+        std::env::set_var("__TEST_OPENAPI_DISABLED", "false");
+        let result = read_bool("__TEST_OPENAPI_DISABLED", true);
+        std::env::remove_var("__TEST_OPENAPI_DISABLED");
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn openapi_swagger_ui_enabled_via_env() {
+        std::env::set_var("__TEST_OPENAPI_SWAGGER_ENABLED", "true");
+        let result = read_bool("__TEST_OPENAPI_SWAGGER_ENABLED", false);
+        std::env::remove_var("__TEST_OPENAPI_SWAGGER_ENABLED");
+        assert!(result.unwrap());
+    }
+
+    #[test]
+    fn openapi_swagger_ui_disabled_via_env() {
+        std::env::set_var("__TEST_OPENAPI_SWAGGER_DISABLED", "false");
+        let result = read_bool("__TEST_OPENAPI_SWAGGER_DISABLED", true);
+        std::env::remove_var("__TEST_OPENAPI_SWAGGER_DISABLED");
+        assert!(!result.unwrap());
+    }
+
+    // ── Email config parsing ──────────────────────────────────────
+
+    #[test]
+    fn default_email_config_is_disabled() {
+        let config = AppConfig::default();
+        assert_eq!(config.email_provider, "disabled");
+        assert_eq!(config.email_from, "");
+        assert_eq!(config.email_from_name, None);
+        assert_eq!(config.smtp_host, "");
+        assert_eq!(config.smtp_port, DEFAULT_SMTP_PORT);
+        assert_eq!(config.smtp_user, "");
+        assert_eq!(config.smtp_pass.expose(), "");
+        assert!(config.smtp_secure);
+    }
+
+    #[test]
+    fn email_provider_normalizes_case_and_whitespace() {
+        std::env::set_var("__TEST_EMAIL_PROVIDER", "  SMTP ");
+        let result = read_email_provider("__TEST_EMAIL_PROVIDER", "disabled".to_string());
+        std::env::remove_var("__TEST_EMAIL_PROVIDER");
+        assert_eq!(result.unwrap(), "smtp");
+    }
+
+    #[test]
+    fn email_provider_missing_returns_default() {
+        let result = read_email_provider("__TEST_EMAIL_PROVIDER_MISSING", "disabled".to_string());
+        assert_eq!(result.unwrap(), "disabled");
+    }
+
+    #[test]
+    fn email_provider_unknown_value_is_rejected() {
+        std::env::set_var("__TEST_EMAIL_PROVIDER_BAD", "sendgrid");
+        let result = read_email_provider("__TEST_EMAIL_PROVIDER_BAD", "disabled".to_string());
+        std::env::remove_var("__TEST_EMAIL_PROVIDER_BAD");
+        assert!(matches!(result, Err(ConfigError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn email_from_name_is_trimmed() {
+        std::env::set_var("__TEST_EMAIL_FROM_NAME", "  Example App  ");
+        let result = read_email_from_name("__TEST_EMAIL_FROM_NAME", String::new());
+        std::env::remove_var("__TEST_EMAIL_FROM_NAME");
+        assert_eq!(result.unwrap(), Some("Example App".to_string()));
+    }
+
+    #[test]
+    fn email_from_name_blank_becomes_none() {
+        std::env::set_var("__TEST_EMAIL_FROM_NAME_BLANK", "   ");
+        let result = read_email_from_name("__TEST_EMAIL_FROM_NAME_BLANK", String::new());
+        std::env::remove_var("__TEST_EMAIL_FROM_NAME_BLANK");
+        assert_eq!(result.unwrap(), None);
+    }
+
+    #[test]
+    fn email_from_name_too_long_is_rejected() {
+        std::env::set_var("__TEST_EMAIL_FROM_NAME_LONG", "x".repeat(256));
+        let result = read_email_from_name("__TEST_EMAIL_FROM_NAME_LONG", String::new());
+        std::env::remove_var("__TEST_EMAIL_FROM_NAME_LONG");
+        assert!(matches!(result, Err(ConfigError::InvalidValue { .. })));
+    }
+
+    #[test]
+    fn smtp_port_invalid_value_is_error() {
+        std::env::set_var("__TEST_SMTP_PORT_BAD", "notaport");
+        let result = read_u16("__TEST_SMTP_PORT_BAD", DEFAULT_SMTP_PORT);
+        std::env::remove_var("__TEST_SMTP_PORT_BAD");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn smtp_pass_is_hidden_from_config_debug() {
+        let config = AppConfig {
+            smtp_pass: Sensitive::new("s3cr3t-p@ssw0rd".to_string()),
+            ..AppConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("s3cr3t-p@ssw0rd"),
+            "AppConfig Debug leaked the SMTP password: {rendered}"
+        );
+        assert!(rendered.contains("Sensitive(***)"));
+    }
+}

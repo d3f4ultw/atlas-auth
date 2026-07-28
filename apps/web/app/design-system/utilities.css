@@ -1,0 +1,218 @@
+@reference "../../assets/css/main.css";
+
+/* Buttons: pointer feedback only on enabled states. */
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+/* ─────────────────────────────────────────────────────────
+   App shell
+   ───────────────────────────────────────────────────────── */
+.app-shell {
+  @apply min-h-screen bg-background text-foreground;
+}
+
+/* ─────────────────────────────────────────────────────────
+   Card
+   ───────────────────────────────────────────────────────── */
+.card {
+  @apply rounded-[var(--radius-card)] border border-border bg-surface p-6;
+  box-shadow: var(--shadow-card);
+  transition: border-color 180ms var(--ease-out-soft),
+              box-shadow 180ms var(--ease-out-soft),
+              transform 180ms var(--ease-out-soft);
+}
+.card.interactive {
+  cursor: pointer;
+}
+.card.interactive:hover {
+  border-color: var(--color-accent);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
+}
+
+/* ─────────────────────────────────────────────────────────
+   Button variants
+
+   .btn + .btn-primary are reserved for product-level CTAs
+   (accent-on-surface). .btn-cream and .btn-dark-secondary are
+   the auth surface primaries — they keep their hardcoded
+   palette by design and only consume shared chrome tokens
+   (radius, focus ring, motion, disabled state).
+   ───────────────────────────────────────────────────────── */
+.btn,
+.btn-cream,
+.btn-dark-secondary,
+.btn-primary {
+  @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-[var(--radius-control)] px-4 text-sm font-semibold;
+  height: 2.75rem !important;
+  min-height: 2.75rem !important;
+  transition: background-color 150ms var(--ease-out-soft),
+              border-color 150ms var(--ease-out-soft),
+              color 150ms var(--ease-out-soft),
+              box-shadow 150ms var(--ease-out-soft),
+              transform 80ms var(--ease-out-soft);
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Shared press feedback */
+.btn:active,
+.btn-cream:active,
+.btn-dark-secondary:active,
+.btn-primary:active {
+  transform: scale(0.97);
+}
+
+/* Shared disabled / loading */
+.btn:disabled,
+.btn-cream:disabled,
+.btn-dark-secondary:disabled,
+.btn-primary:disabled,
+.btn[aria-busy='true'],
+.btn-cream[aria-busy='true'],
+.btn-dark-secondary[aria-busy='true'],
+.btn-primary[aria-busy='true'] {
+  cursor: not-allowed;
+  opacity: 0.55;
+  transform: none;
+}
+
+/* ── Native accent CTA (.btn + .btn-primary — alias) ─── */
+.btn,
+.btn-primary {
+  background-color: var(--color-accent);
+  border: 1px solid var(--color-accent);
+  color: #fff;
+  box-shadow: var(--shadow-cta);
+}
+.btn:hover,
+.btn-primary:hover {
+  background-color: var(--color-accent-hover);
+  border-color: var(--color-accent-hover);
+}
+.btn:active,
+.btn-primary:active {
+  background-color: var(--color-accent-active);
+  border-color: var(--color-accent-active);
+}
+.btn:focus-visible,
+.btn-primary:focus-visible {
+  box-shadow: 0 0 0 var(--ring-width) var(--color-background),
+              0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-accent);
+}
+
+/* ── Cream — primary CTA on the auth surface ────────── */
+.btn-cream {
+  height: calc(2.75rem - 2px) !important;
+  min-height: calc(2.75rem - 2px) !important;
+  background-color: #d8d5cc;
+  border: 1px solid #d8d5cc;
+  color: #15161a;
+}
+.btn-cream:hover {
+  background-color: #ebe7dc;
+  border-color: #ebe7dc;
+}
+.btn-cream:active {
+  background-color: #c8c4b9;
+  border-color: #c8c4b9;
+}
+.btn-cream:focus-visible {
+  box-shadow: 0 0 0 var(--ring-width) #f6f2e8,
+              0 0 0 calc(var(--ring-width) + var(--ring-offset)) #15161a;
+}
+
+/* ── Dark secondary — nav + recovery actions ────────── */
+.btn-dark-secondary {
+  background-color: #0c0d10;
+  border: 1px solid #222326;
+  color: var(--color-foreground);
+  box-shadow: 0 0 0 1px #303238;
+}
+.btn-dark-secondary:hover {
+  background-color: #1b1c1e;
+  border-color: #303238;
+}
+
+/* Informational account-provider actions remain visually active without interaction feedback. */
+.google-managed-email-button {
+  pointer-events: none;
+  cursor: default !important;
+}
+.google-managed-email-button:hover {
+  background-color: #0c0d10;
+  border-color: #222326;
+}
+.btn-dark-secondary:active {
+  background-color: #0b0c0f;
+  border-color: #303238;
+}
+.btn-dark-secondary:focus-visible {
+  box-shadow: 0 0 0 var(--ring-width) var(--color-background),
+              0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-accent);
+}
+
+/* ─────────────────────────────────────────────────────────
+   Ghost nav link
+   ───────────────────────────────────────────────────────── */
+.btn-ghost {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-foreground-muted;
+  transition: background-color 150ms var(--ease-out-soft),
+              color 150ms var(--ease-out-soft);
+}
+.btn-ghost:hover {
+  background-color: var(--color-surface-hover);
+  color: var(--color-foreground);
+}
+.btn-ghost:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-accent-soft);
+}
+
+/* ─────────────────────────────────────────────────────────
+   Input
+   ───────────────────────────────────────────────────────── */
+.input {
+  @apply w-full rounded-[var(--radius-control)] border bg-sunken px-3.5 py-2.5 text-sm text-foreground;
+  border-color: var(--color-input-border);
+  transition: border-color 150ms var(--ease-out-soft),
+              box-shadow 150ms var(--ease-out-soft),
+              background-color 150ms var(--ease-out-soft);
+}
+.input::placeholder {
+  color: var(--color-foreground-subtle);
+}
+.input:hover:not(:disabled):not(:focus) {
+  border-color: oklch(0.45 0.006 286);
+}
+.input:focus,
+.input:focus-visible {
+  outline: none;
+  border-color: var(--color-input-focus);
+  box-shadow: 0 0 0 3px var(--color-accent-soft);
+}
+.input:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+/* ─────────────────────────────────────────────────────────
+   Link
+   ───────────────────────────────────────────────────────── */
+.link {
+  @apply inline-flex items-center gap-1 text-sm font-medium;
+  color: var(--color-accent);
+  transition: color 150ms var(--ease-out-soft);
+}
+.link:hover {
+  color: var(--color-accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+.link:focus-visible {
+  outline: none;
+  border-radius: 2px;
+  box-shadow: 0 0 0 2px var(--color-accent-soft);
+}

@@ -1,0 +1,51 @@
+import { sendRedirect } from 'h3'
+import { buildAuthServerUrl } from '~/server/utils/authserver'
+import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
+
+/**
+ * OAuth initiation endpoint. Proxies the browser to the AuthServer's
+ * `/auth/oauth/google` handler, which — when Google OAuth is enabled —
+ * replies with a 302 to Google's consent screen.
+ *
+ * We deliberately do NOT use `callAuthServer` here because that helper
+ * JSON-parses responses and follows redirects. Instead we use a plain
+ * `fetch` with `redirect: 'manual'`, then forward the upstream Location
+ * header straight to the browser via `sendRedirect`. The browser
+ * itself talks to Google from this point on.
+ *
+ * On any non-rate-limit failure (OAuth disabled → AuthServer 4xx JSON, network error,
+ * unexpected status) we send the browser to `/login?error=oauth` and
+ * leak nothing else.
+ */
+export default defineEventHandler(async (event) => {
+  try {
+    const response = await fetch(buildAuthServerUrl('/auth/oauth/google'), {
+      redirect: 'manual',
+    })
+
+    if (response.status === 429) {
+      return sendBffError(event, BffErrorCode.RATE_LIMITED, 429)
+    }
+
+    // 301/302/303/307/308 — forward the upstream Location header to the
+    // browser as our own 302. The redirect target is whatever the
+    // AuthServer told us (typically Google's consent URL); we don't
+    // inspect or modify it.
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (location) {
+        return sendRedirect(event, location, 302)
+      }
+    }
+  } catch (err) {
+    if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
+      throw err
+    }
+
+    // Network failures or unexpected upstream responses fall through to
+    // the generic error redirect below. Never expose the error to the
+    // browser.
+  }
+
+  return sendRedirect(event, '/login?error=oauth', 302)
+})

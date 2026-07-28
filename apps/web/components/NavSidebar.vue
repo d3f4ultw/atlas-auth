@@ -1,0 +1,506 @@
+<script setup lang="ts">
+import type { NavigationMenuItem } from '@nuxt/ui'
+
+const runtimeConfig = useRuntimeConfig()
+const route = useRoute()
+const { t } = useI18n()
+
+const emit = defineEmits<{
+  (event: 'mobile-after-leave', restoreFocus: boolean): void
+}>()
+
+interface AuthMeResponse {
+  user?: {
+    has_password?: boolean
+  }
+}
+
+const { data: meData, pending: mePending } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
+  key: 'profile-navigation-auth-me',
+})
+const lastConfirmedHasPassword = useState<boolean | null>('profile-navigation-has-password', () => null)
+
+watch(() => meData.value?.user?.has_password, (value) => {
+  if (typeof value === 'boolean') {
+    lastConfirmedHasPassword.value = value
+  }
+}, { immediate: true })
+
+const hasPassword = computed<boolean | null>(() => {
+  if (mePending.value) return lastConfirmedHasPassword.value
+
+  const value = meData.value?.user?.has_password
+  return typeof value === 'boolean' ? value : null
+})
+
+const collapsed = defineModel<boolean>('collapsed', { default: false })
+const open = defineModel<boolean>('open', { default: false })
+let restoreFocusAfterClose = true
+
+function onMobileDrawerAfterLeave(): void {
+  const restoreFocus = restoreFocusAfterClose
+  restoreFocusAfterClose = true
+  emit('mobile-after-leave', restoreFocus)
+}
+
+const mobileMenu = computed(() => ({
+  title: t('dashboardSidebar.title'),
+  description: t('dashboardSidebar.description'),
+  'onAfter:leave': onMobileDrawerAfterLeave,
+}))
+
+function closeMobileDrawer(): void {
+  if (!import.meta.client || window.matchMedia('(min-width: 1024px)').matches) return
+
+  open.value = false
+}
+
+function getLinks(state: 'collapsed' | 'expanded') {
+  return [
+    {
+      label: t('profile.navigation.dashboard'),
+      to: '/dashboard',
+      icon: 'i-lucide-layout-dashboard',
+      exact: true,
+      onSelect: closeMobileDrawer,
+    },
+    {
+      label: t('profile.navigation.profile'),
+      icon: 'i-lucide-user-round',
+      ...(state === 'collapsed'
+        ? {
+            to: '/profile/settings',
+            active: route.path.startsWith('/profile'),
+            onSelect: closeMobileDrawer,
+          }
+        : {
+            type: 'trigger' as const,
+          }),
+      defaultOpen: route.path.startsWith('/profile'),
+      children: state === 'expanded'
+        ? [
+            {
+              label: t('profile.navigation.settings'),
+              to: '/profile/settings',
+              icon: 'i-lucide-settings',
+              exact: true,
+              onSelect: closeMobileDrawer,
+            },
+            {
+              label: t('profile.navigation.authentication'),
+              to: '/profile/authentication',
+              icon: 'i-lucide-shield-user',
+              exact: true,
+              onSelect: closeMobileDrawer,
+            },
+            {
+              label: t('profile.navigation.sessions'),
+              to: '/profile/sessions',
+              icon: 'i-lucide-monitor-smartphone',
+              exact: true,
+              onSelect: closeMobileDrawer,
+            },
+            ...(hasPassword.value === true
+              ? [{
+                  label: t('profile.navigation.password'),
+                  to: '/profile/password',
+                  icon: 'i-lucide-key-round',
+                  exact: true,
+                  onSelect: closeMobileDrawer,
+                }]
+              : []),
+          ]
+        : [],
+    },
+  ] satisfies NavigationMenuItem[]
+}
+
+// ─── Logout ─────────────────────────────────────────────
+// Wired to the existing frontend BFF helper. The Auth.js reactive
+// state is refreshed so the same tab picks up the cleared session
+// (sessionRefresh is disabled in nuxt.config.ts) before navigating
+// to /login. `isLoggingOut` guards against duplicate clicks and
+// surfaces a blocking completion state.
+const { logout } = useWebAuth()
+const { refresh: refreshAuth, status } = useAuth()
+const { startSigningOut, finishSigningOut } = useLogoutTransition()
+const isLoggingOut = ref(false)
+const logoutError = ref<string | null>(null)
+
+async function onLogout() {
+  if (isLoggingOut.value) return
+
+  if (open.value) {
+    restoreFocusAfterClose = false
+  }
+  open.value = false
+  logoutError.value = null
+  isLoggingOut.value = true
+  startSigningOut()
+  let isNavigatingToLogin = false
+
+  try {
+    await logout()
+    await refreshAuth()
+
+    if (status.value !== 'unauthenticated') {
+      logoutError.value = t('profile.navigation.logoutFailed')
+      return
+    }
+
+    isNavigatingToLogin = true
+    await navigateTo('/login')
+  }
+  catch {
+    isNavigatingToLogin = false
+    logoutError.value = t('profile.navigation.logoutFailed')
+  }
+  finally {
+    if (!isNavigatingToLogin) {
+      finishSigningOut()
+    }
+    isLoggingOut.value = false
+  }
+}
+</script>
+
+<template>
+  <UDashboardSidebar
+    id="main"
+    v-model:collapsed="collapsed"
+    v-model:open="open"
+    :menu="mobileMenu"
+    collapsible
+    :collapsed-size="4.5"
+    :default-size="14"
+    :min-size="12"
+    :max-size="16"
+    class="nav-sidebar bg-background"
+  >
+    <!-- ─── Brand header (static, non-interactive) ──────── -->
+    <template #header="{ collapsed: sidebarCollapsed }">
+      <div
+        class="nav-brand"
+        :class="{ 'is-collapsed': sidebarCollapsed }"
+        role="img"
+        :aria-label="runtimeConfig.public.appName"
+      >
+        <span class="nav-brand-mark">
+          <NuxtImg src="/logo.svg" alt="" class="nav-brand-logo" aria-hidden="true" />
+        </span>
+        <span v-if="!sidebarCollapsed" class="nav-brand-text">
+          <span class="nav-brand-name">{{ runtimeConfig.public.appName }}</span>
+          <span v-if="runtimeConfig.public.appTagline" class="nav-brand-tag">{{ runtimeConfig.public.appTagline }}</span>
+        </span>
+      </div>
+    </template>
+
+    <!-- ─── Navigation ─────────────────────────────────── -->
+    <template #default="{ collapsed: sidebarCollapsed }">
+      <div class="nav-menu" :class="{ 'is-collapsed': sidebarCollapsed }">
+        <UNavigationMenu
+          :key="sidebarCollapsed ? 'collapsed' : 'expanded'"
+          :collapsed="sidebarCollapsed"
+          orientation="vertical"
+          :items="getLinks(sidebarCollapsed ? 'collapsed' : 'expanded')"
+          highlight-color="primary"
+          :aria-label="$t('dashboardSidebar.title')"
+        />
+      </div>
+    </template>
+
+    <!-- ─── Footer (logout only — no profile/user card) ─ -->
+    <template #footer="{ collapsed: sidebarCollapsed }">
+      <div
+        class="nav-footer"
+        :class="{ 'is-collapsed': sidebarCollapsed }"
+      >
+        <p v-if="logoutError && !sidebarCollapsed" class="nav-logout-error" role="alert">
+          {{ logoutError }}
+        </p>
+        <UButton
+          type="button"
+          color="neutral"
+          variant="ghost"
+          icon="i-lucide-log-out"
+          :label="sidebarCollapsed ? undefined : (isLoggingOut ? $t('profile.navigation.signingOut') : $t('profile.navigation.logout'))"
+          :square="sidebarCollapsed"
+          :aria-label="$t('profile.navigation.logout')"
+          :loading="isLoggingOut"
+          :disabled="isLoggingOut"
+          block
+          class="nav-footer-button"
+          :class="{ 'is-expanded': !sidebarCollapsed }"
+          @click="onLogout"
+        />
+      </div>
+    </template>
+  </UDashboardSidebar>
+</template>
+
+<style scoped>
+/* Surface-level tone + hairline border that doesn't fight Nuxt UI's own. */
+:global(.nav-sidebar) {
+  border-right: 1px solid var(--color-border-subtle);
+  background-color: var(--color-background);
+}
+
+:global(.nav-sidebar[data-collapsed='false']) {
+  --width: 15.5rem !important;
+  width: 15.5rem !important;
+  min-width: 15.5rem !important;
+  max-width: 15.5rem !important;
+}
+
+/* Collapsed rail width anchor: override the percentage-based inline
+   width so the rail stays fixed regardless of viewport. */
+:global(.nav-sidebar[data-collapsed='true']) {
+  --width: 4.5rem !important;
+  width: 4.5rem !important;
+  min-width: 4.5rem !important;
+  max-width: 4.5rem !important;
+}
+
+/* Remove the body's horizontal padding in collapsed mode so the rail
+   can actually fit a centered 40px icon button. */
+:global(.nav-sidebar[data-collapsed='true'] [data-slot="body"]) {
+  padding-inline: 0;
+}
+
+/* ─── Brand header ───────────────────────────────── */
+.nav-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1.125rem 1rem;
+  color: var(--color-foreground);
+}
+.nav-brand.is-collapsed {
+  justify-content: center;
+  padding: 1rem 0;
+}
+.nav-brand-mark {
+  flex-shrink: 0;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 0.625rem;
+  background: linear-gradient(135deg, var(--color-accent), var(--color-accent-active));
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 8px -2px rgb(225 29 72 / 0.40);
+}
+.nav-brand-logo {
+  width: 1.125rem;
+  height: 1.125rem;
+  /* The logo SVG is dark by default — invert it onto the rose-tinted mark. */
+  filter: brightness(0) invert(1);
+}
+.nav-brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+  min-width: 0;
+}
+.nav-brand-name {
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--color-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nav-brand-tag {
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--color-foreground-subtle);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  margin-top: 0.125rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ─── Navigation menu ────────────────────────────── */
+.nav-menu {
+  flex: 1;
+  min-height: 0;
+  padding: 0.5rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+:global(.nav-sidebar[data-collapsed='true']) .nav-menu {
+  padding: 0.5rem 0;
+}
+.nav-menu :deep(ul) {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  flex: 1;
+  justify-content: flex-start;
+}
+.nav-menu :deep(li) {
+  min-width: 0;
+}
+.nav-menu:not(.is-collapsed) :deep(ul ul) {
+  gap: 0.125rem;
+}
+.nav-menu.is-collapsed :deep(li) {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+.nav-menu :deep(a),
+.nav-menu :deep(button) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 2.625rem;
+  border-radius: 0.75rem;
+  padding-block: 0.625rem;
+  padding-inline: 0.75rem;
+  transition: background-color 150ms var(--ease-out-soft),
+              color 150ms var(--ease-out-soft),
+              box-shadow 150ms var(--ease-out-soft);
+}
+/* Shared 2.5rem square button for collapsed nav and logout. */
+.nav-menu.is-collapsed :deep(a),
+.nav-menu.is-collapsed :deep(button),
+.nav-footer.is-collapsed .nav-footer-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border-radius: 0.75rem;
+}
+/* The anchor owns its own visual state so Nuxt UI's inner background
+   never bleeds into a long rectangle. */
+.nav-menu :deep(a)::before,
+.nav-menu :deep(button)::before,
+.nav-menu.is-collapsed :deep(button)::before,
+.nav-menu.is-collapsed :deep(a)::before {
+  display: none;
+}
+.nav-menu :deep(svg) {
+  width: 1.25rem;
+  height: 1.25rem;
+  display: block;
+  flex-shrink: 0;
+}
+.nav-menu.is-collapsed :deep(svg) {
+  margin: 0;
+}
+.nav-menu :deep(a:hover),
+.nav-menu :deep(button:hover),
+.nav-menu.is-collapsed :deep(a:hover),
+.nav-menu.is-collapsed :deep(button:hover) {
+  background-color: color-mix(in oklch, var(--color-surface-hover) 76%, transparent);
+}
+.nav-menu :deep(a:focus-visible),
+.nav-menu :deep(button:focus-visible),
+.nav-menu.is-collapsed :deep(a:focus-visible),
+.nav-menu.is-collapsed :deep(button:focus-visible) {
+  outline: none;
+  box-shadow: 0 0 0 var(--ring-width) var(--color-background),
+              0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-accent);
+}
+.nav-menu:not(.is-collapsed) :deep(a.is-active),
+.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"]) {
+  color: var(--color-foreground);
+  background-color: var(--color-surface-hover);
+  box-shadow: inset 0 0 0 1px var(--color-border-subtle);
+}
+.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"] svg) {
+  color: var(--color-foreground);
+}
+.nav-menu:not(.is-collapsed) :deep(ul ul a:hover),
+.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"]) {
+  position: relative;
+  isolation: isolate;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+.nav-menu:not(.is-collapsed) :deep(ul ul a:hover)::after,
+.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"])::after {
+  content: '';
+  position: absolute;
+  inset: 0.1875rem 0.5rem;
+  z-index: -1;
+  border-radius: 0.625rem;
+  background-color: var(--color-surface-hover);
+}
+.nav-menu.is-collapsed :deep(a.is-active),
+.nav-menu.is-collapsed :deep(a[aria-current="page"]) {
+  color: var(--color-foreground);
+  background-color: var(--color-surface-hover);
+  box-shadow: inset 0 0 0 1px var(--color-border-subtle);
+}
+.nav-menu.is-collapsed :deep(a[aria-current="page"] svg) {
+  color: var(--color-foreground);
+}
+
+/* ─── Footer (logout only) ─────────────────────────── */
+.nav-footer {
+  width: 100%;
+  padding: 1rem 0.75rem 1.125rem;
+  border-top: 1px solid var(--color-border-subtle);
+}
+.nav-logout-error {
+  margin: 0 0 0.75rem;
+  color: var(--ui-error);
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.nav-footer.is-collapsed {
+  width: auto;
+  padding: 0.75rem 0;
+}
+.nav-footer-button.is-expanded {
+  justify-content: flex-start;
+  min-height: 3rem;
+  padding-block: 0.75rem;
+  padding-inline: 0.875rem;
+  border-radius: 0.75rem;
+  font-weight: 600;
+  font-size: 0.9375rem;
+  color: var(--color-foreground-muted);
+  background-color: transparent;
+  border: 1px solid transparent;
+  transition: background-color 150ms var(--ease-out-soft),
+              border-color 150ms var(--ease-out-soft),
+              color 150ms var(--ease-out-soft);
+}
+.nav-footer-button.is-expanded:hover,
+.nav-footer-button.is-expanded:focus-visible {
+  color: var(--ui-error);
+  background-color: color-mix(in oklch, var(--ui-error) 10%, transparent);
+  border-color: color-mix(in oklch, var(--ui-error) 18%, transparent);
+}
+.nav-footer-button.is-expanded:active {
+  color: var(--ui-error);
+  background-color: color-mix(in oklch, var(--ui-error) 16%, transparent);
+}
+.nav-footer.is-collapsed .nav-footer-button {
+  margin-inline: auto;
+  color: var(--color-foreground-muted);
+  background-color: transparent;
+}
+.nav-footer.is-collapsed .nav-footer-button:hover,
+.nav-footer.is-collapsed .nav-footer-button:focus-visible {
+  color: var(--ui-error);
+  background-color: color-mix(in oklch, var(--ui-error) 10%, transparent);
+}
+.nav-footer-button.is-expanded :deep(svg) {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+.nav-footer.is-collapsed .nav-footer-button :deep(svg) {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+</style>
