@@ -1,0 +1,17 @@
+{
+  "name": "advanced-auth-fullstack",
+  "private": true,
+  "version": "0.0.1",
+  "description": "Advanced authentication fullstack monorepo: Nuxt 4 frontend + Rust (Axum/sqlx) backend.",
+  "packageManager": "pnpm@11.4.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=11.4.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter web dev",
+    "build": "pnpm --filter web build",
+    "lint": "pnpm --filter web lint",
+    "typecheck": "pnpm --filter web typecheck"
+  }
+}

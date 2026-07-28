@@ -1,0 +1,130 @@
+import { getQuery, getRequestHeader, sendRedirect } from 'h3'
+import {
+  buildAuthServerUrl,
+  createBffSession,
+  setChallengeCookie,
+} from '~/server/utils/authserver'
+import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
+import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
+import { emitTiming, genCorrelationId } from '~/server/utils/timing'
+
+export default defineEventHandler(async (event) => {
+  const query = getQuery(event)
+  const code = query.code
+  const state = query.state
+  const error = query.error
+
+  const correlationId = genCorrelationId()
+  const _start = performance.now()
+
+  // Determine upstream path based on available params.
+  // Normal flow: code + state. Cancellation: error=access_denied + state.
+  let upstreamPath: string
+
+  if (typeof code === 'string' && typeof state === 'string') {
+    upstreamPath = `/auth/oauth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
+  } else if (typeof error === 'string' && error === 'access_denied' && typeof state === 'string') {
+    upstreamPath = `/auth/oauth/google/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
+  } else {
+    return sendRedirect(event, '/login?error=oauth', 302)
+  }
+
+  const incomingUserAgent = getRequestHeader(event, 'user-agent')
+
+  try {
+    const callbackUrl = buildAuthServerUrl(upstreamPath)
+
+    const _forward = performance.now()
+    const upstreamResponse = await fetch(callbackUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'X-Correlation-Id': correlationId,
+        ...(incomingUserAgent
+          ? { 'user-agent': incomingUserAgent }
+          : {}),
+      },
+      redirect: 'manual',
+    })
+
+    if (!upstreamResponse.ok) {
+      if (upstreamResponse.status === 429) {
+        return sendBffError(event, BffErrorCode.RATE_LIMITED, 429)
+      }
+
+      if (upstreamResponse.status !== 409) {
+        console.error('[Google OAuth callback failed]', {
+          status: upstreamResponse.status,
+        })
+      }
+
+      const loginError = upstreamResponse.status === 409
+        ? 'oauth_account_conflict'
+        : 'oauth'
+
+      return sendRedirect(event, `/login?error=${loginError}`, 302)
+    }
+
+    const payload: unknown = await upstreamResponse
+      .json()
+      .catch(() => undefined)
+
+    emitTiming(correlationId, 'bff.oauth.callback.forward', _forward)
+
+    if (!isOAuthCallbackResponse(payload)) {
+      console.error('[Google OAuth callback payload invalid]', {
+        parsedType:
+          payload === null
+            ? 'null'
+            : Array.isArray(payload)
+              ? 'array'
+              : typeof payload,
+      })
+
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    // 2FA required: persist the challenge token in a short-lived httpOnly
+    // cookie and redirect to the existing 2FA challenge page. The token is
+    // never written to the URL, response body, or logs.
+    if (payload.challenge_token) {
+      setChallengeCookie(event, payload.challenge_token)
+      return sendRedirect(event, '/2fa/challenge', 302)
+    }
+
+    // Validator enforces tokens+session XOR challenge_token+challenge_type;
+    // defensive guard for TypeScript narrowing of the optional `tokens` field.
+    if (!payload.tokens) {
+      console.error('[Google OAuth callback payload invalid]', {
+        reason: 'missing tokens after validation',
+      })
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    const user = {
+      ...payload.user,
+      name: payload.user.name ?? undefined,
+    }
+
+    const tokens = {
+      accessToken: payload.tokens.access_token,
+      refreshToken: payload.tokens.refresh_token,
+    }
+
+    const _sess = performance.now()
+    await createBffSession(event, user, tokens, correlationId)
+    emitTiming(correlationId, 'bff.oauth.callback.create_session', _sess)
+
+    return sendRedirect(event, '/dashboard', 302)
+  } catch (err) {
+    if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
+      throw err
+    }
+
+    console.error('[Google OAuth callback failed]')
+
+    return sendRedirect(event, '/login?error=oauth', 302)
+  } finally {
+    emitTiming(correlationId, 'bff.oauth.callback.total', _start)
+  }
+})

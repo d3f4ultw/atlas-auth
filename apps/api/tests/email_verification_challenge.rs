@@ -1,0 +1,1482 @@
+//! Integration tests for the pre-session email-verification challenge flow.
+//!
+//! Covers: register/login returning origin-specific email-verification challenges
+//! instead of a session, and the sessionless challenge verify/resend
+//! endpoints (`/auth/email-verification/challenge/{verify,resend}`).
+//!
+//! Every test drives the real router built by [`api::build_app`] through
+//! `tower::ServiceExt::oneshot`, backed by the real PostgreSQL database
+//! pointed at by `DATABASE_URL` (loaded from `.env` via `dotenvy`).
+//!
+//! **Graceful skip**: when the database is unreachable each test prints a
+//! message and returns early, counting as a pass rather than a failure.
+//!
+//! Determinism: each test uses a unique `Uuid` email, a unique peer IP
+//! (so per-IP Governor buckets never bleed across tests), and deletes the
+//! user at the end (CASCADE removes sessions, tokens, and challenges).
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use api::common::crypto::hash_password;
+use api::common::email::DynEmailSender;
+use api::common::tokens::sha256_hex;
+use api::config::AppConfig;
+use api::modules::email_verification::repository;
+use api::{build_app, AppState};
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const REGISTER_URI: &str = "/auth/register";
+const LOGIN_URI: &str = "/auth/login";
+const CHALLENGE_VERIFY_URI: &str = "/auth/email-verification/challenge/verify";
+const CHALLENGE_RESEND_URI: &str = "/auth/email-verification/challenge/resend";
+const REGISTER_ACCEPTED_MESSAGE: &str =
+    "If this email can be registered, the next steps have been initiated.";
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Unique peer IP per test so Governor's per-IP buckets never interfere.
+static NEXT_IP_OCTET: AtomicU32 = AtomicU32::new(1);
+
+fn next_addr() -> SocketAddr {
+    let n = NEXT_IP_OCTET.fetch_add(1, Ordering::SeqCst);
+    SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 1, 0, n as u8)),
+        41000 + n as u16,
+    )
+}
+
+fn database_url() -> Option<String> {
+    dotenvy::dotenv().ok();
+    std::env::var("DATABASE_URL").ok()
+}
+
+async fn try_pool() -> Option<PgPool> {
+    let url = database_url()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect(&url)
+        .await
+        .ok()?;
+    sqlx::query("SELECT 1").execute(&pool).await.ok()?;
+    Some(pool)
+}
+
+macro_rules! require_pool {
+    () => {
+        match try_pool().await {
+            Some(pool) => pool,
+            None => {
+                eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
+                return;
+            }
+        }
+    };
+}
+
+fn test_app(pool: &PgPool, config: AppConfig, sender: DynEmailSender) -> Router {
+    build_app(AppState::new(
+        config,
+        pool.clone(),
+        None,
+        reqwest::Client::new(),
+        sender,
+    ))
+}
+
+fn log_sender_config() -> AppConfig {
+    AppConfig {
+        email_provider: "log".to_string(),
+        email_from: "no-reply@example.com".to_string(),
+        ..AppConfig::default()
+    }
+}
+
+fn log_sender(config: &AppConfig) -> DynEmailSender {
+    DynEmailSender::from_config(config).expect("log sender")
+}
+
+/// POSTs to a sessionless endpoint with an injected `ConnectInfo` and an
+/// optional (usually absent) Authorization header; returns status + JSON.
+async fn post_challenge(
+    app: Router,
+    uri: &str,
+    authorization: Option<&str>,
+    addr: SocketAddr,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(auth) = authorization {
+        builder = builder.header("authorization", auth);
+    }
+    let mut request = builder
+        .body(Body::from(
+            serde_json::to_vec(&body).expect("serialize body"),
+        ))
+        .expect("build request");
+    request.extensions_mut().insert(ConnectInfo(addr));
+    let response = app.oneshot(request).await.expect("router oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("read response body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+fn assert_register_accepted_response(body: &Value) {
+    assert_eq!(
+        body,
+        &json!({
+            "status": "ok",
+            "data": {
+                "message": REGISTER_ACCEPTED_MESSAGE,
+            },
+        }),
+        "registration response must match the accepted-response contract"
+    );
+}
+
+/// Inserts an unverified user with a real argon2 hash of `password`.
+/// Returns `(user_id, email)`.
+async fn insert_user(pool: &PgPool, password: &str, verified: bool) -> (Uuid, String) {
+    let email = format!("test-{}@example.com", Uuid::new_v4());
+    let hash = hash_password(password).expect("hash password");
+    let user_id: Uuid = if verified {
+        sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, status, email_verified_at) \
+             VALUES ($1, $2, 'active', NOW()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&hash)
+        .fetch_one(pool)
+        .await
+        .expect("insert verified test user")
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO users (email, password_hash, status) \
+             VALUES ($1, $2, 'active') RETURNING id",
+        )
+        .bind(&email)
+        .bind(&hash)
+        .fetch_one(pool)
+        .await
+        .expect("insert unverified test user")
+    };
+    (user_id, email)
+}
+
+/// Inserts a challenge row mirroring `two_factor::repository::create_challenge`.
+async fn insert_challenge(
+    pool: &PgPool,
+    user_id: Uuid,
+    challenge_type: &str,
+    expires_at: DateTime<Utc>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO auth_challenges (id, user_id, challenge_type, expires_at) \
+         VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(challenge_type)
+    .bind(expires_at)
+    .fetch_one(pool)
+    .await
+    .expect("insert challenge")
+}
+
+/// Inserts a token row whose hash matches a known raw `code`.
+async fn insert_known_token(pool: &PgPool, user_id: Uuid, code: &str) {
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '15 minutes')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex(code))
+    .execute(pool)
+    .await
+    .expect("insert known token");
+}
+
+async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
+    sqlx::query("DELETE FROM security_events WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("cleanup security events");
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .expect("cleanup user");
+}
+
+async fn user_id_by_email(pool: &PgPool, email: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .expect("lookup user by email")
+}
+
+async fn session_count(pool: &PgPool, user_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("count sessions")
+}
+
+async fn token_count(pool: &PgPool, user_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM email_verification_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("count tokens")
+}
+
+async fn user_count_by_email(pool: &PgPool, email: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .expect("count users by email")
+}
+
+async fn oauth_account_count(pool: &PgPool, user_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("count OAuth accounts")
+}
+
+async fn email_verification_challenge_count(pool: &PgPool, user_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM auth_challenges \
+         WHERE user_id = $1 AND challenge_type = 'email_verification'",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("count email-verification challenges")
+}
+
+async fn security_event_count(pool: &PgPool, event_type: &str, ip_address: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM security_events \
+         WHERE user_id IS NULL AND event_type = $1 AND ip_address = $2::inet",
+    )
+    .bind(event_type)
+    .bind(ip_address)
+    .fetch_one(pool)
+    .await
+    .expect("count security events")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Register → accepted response, no session
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn register_returns_accepted_response_and_creates_no_session() {
+    // Given: a unique registration request and a configured delivery provider.
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let app = test_app(&pool, config, sender);
+    let email = format!("test-{}@example.com", Uuid::new_v4());
+
+    // When: the account is registered through the real route.
+    let (status, body) = post_challenge(
+        app,
+        REGISTER_URI,
+        None,
+        next_addr(),
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    // Then: registration returns only the accepted envelope and creates one
+    // account-window token without creating a session.
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_register_accepted_response(&body);
+
+    let user_id = user_id_by_email(&pool, &email).await;
+    let users = user_count_by_email(&pool, &email).await;
+    let email_verified: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("verified flag");
+    let tokens = token_count(&pool, user_id).await;
+    let account_window_tokens = repository::count_tokens_in_window(&pool, user_id)
+        .await
+        .expect("count registration token in account window");
+    let challenge_count = email_verification_challenge_count(&pool, user_id).await;
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(users, 1, "register must create one user");
+    assert!(!email_verified, "new user must start unverified");
+    assert_eq!(tokens, 1, "register must create one verification token");
+    assert_eq!(
+        account_window_tokens, 1,
+        "registration token must consume one account delivery slot"
+    );
+    assert_eq!(challenge_count, 1, "register must create one challenge");
+    assert_eq!(sessions, 0, "register must not create a session");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Duplicate email on register → 200 anti-enumeration response
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn register_duplicate_email_returns_200_with_indistinguishable_response() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let app = test_app(&pool, config, sender);
+    let email = format!("test-{}@example.com", Uuid::new_v4());
+    let addr = next_addr();
+    let duplicate_event_type = "auth.register.duplicate_detected";
+
+    // Given: a normal registration has already returned the generic accepted response.
+    let (first_status, first_body) = post_challenge(
+        app.clone(),
+        REGISTER_URI,
+        None,
+        addr,
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK, "body: {first_body}");
+    assert_register_accepted_response(&first_body);
+
+    let user_id = user_id_by_email(&pool, &email).await;
+    let users_before = user_count_by_email(&pool, &email).await;
+    let sessions_before = session_count(&pool, user_id).await;
+    let oauth_accounts_before = oauth_account_count(&pool, user_id).await;
+    let tokens_before = token_count(&pool, user_id).await;
+    let account_window_tokens_before = repository::count_tokens_in_window(&pool, user_id)
+        .await
+        .expect("count registration tokens before duplicate request");
+    let challenges_before = email_verification_challenge_count(&pool, user_id).await;
+    let duplicate_events_before =
+        security_event_count(&pool, duplicate_event_type, &addr.ip().to_string()).await;
+
+    // When: the same email is submitted again from the same peer.
+    let (status, body) = post_challenge(
+        app,
+        REGISTER_URI,
+        None,
+        addr,
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    let users_after = user_count_by_email(&pool, &email).await;
+    let sessions_after = session_count(&pool, user_id).await;
+    let oauth_accounts_after = oauth_account_count(&pool, user_id).await;
+    let tokens_after = token_count(&pool, user_id).await;
+    let account_window_tokens_after = repository::count_tokens_in_window(&pool, user_id)
+        .await
+        .expect("count registration tokens after duplicate request");
+    let challenges_after = email_verification_challenge_count(&pool, user_id).await;
+    let duplicate_events_after =
+        security_event_count(&pool, duplicate_event_type, &addr.ip().to_string()).await;
+
+    // DynEmailSender::Log writes only tracing output; there is no outgoing-email
+    // persistence table. The persisted verification-token count is therefore
+    // the durable delivery record, and the unchanged challenge count proves no
+    // additional verification delivery was created.
+    sqlx::query(
+        "DELETE FROM security_events \
+         WHERE user_id IS NULL AND event_type = $1 AND ip_address = $2::inet",
+    )
+    .bind(duplicate_event_type)
+    .bind(addr.ip().to_string())
+    .execute(&pool)
+    .await
+    .expect("cleanup duplicate-registration security event");
+    cleanup_user(&pool, user_id).await;
+
+    // Then: normal and duplicate registration remain indistinguishable at the
+    // application response surface and the duplicate only emits its security event.
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_register_accepted_response(&body);
+    assert_eq!(first_body, body, "registration responses must be identical");
+    assert_eq!(users_before, 1, "first registration must leave one user");
+    assert_eq!(
+        users_after, 1,
+        "duplicate registration must not create a user"
+    );
+    assert_eq!(
+        sessions_after, sessions_before,
+        "duplicate must not create a session"
+    );
+    assert_eq!(
+        oauth_accounts_after, oauth_accounts_before,
+        "duplicate must not create an OAuth account link"
+    );
+    assert_eq!(
+        tokens_after, tokens_before,
+        "duplicate must not create another verification token"
+    );
+    assert_eq!(
+        account_window_tokens_after, account_window_tokens_before,
+        "duplicate must not consume another account delivery slot"
+    );
+    assert_eq!(
+        challenges_after, challenges_before,
+        "duplicate must not create another email-verification challenge"
+    );
+    assert_eq!(
+        duplicate_events_after,
+        duplicate_events_before + 1,
+        "duplicate registration must emit exactly one new security event"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Login unverified → challenge, no session, no email sent
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_unverified_returns_challenge_without_session_or_email() {
+    // Given: an unverified account with no prior verification deliveries.
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, email) = insert_user(&pool, "Password123", false).await;
+    let account_window_before = repository::count_tokens_in_window(&pool, user_id)
+        .await
+        .expect("count account window before login");
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    // When: the user logs in and receives an email-verification challenge.
+    let (status, body) = post_challenge(
+        app,
+        LOGIN_URI,
+        None,
+        next_addr(),
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    let tokens = token_count(&pool, user_id).await;
+    let account_window_after = repository::count_tokens_in_window(&pool, user_id)
+        .await
+        .expect("count account window after login");
+    let challenge_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM auth_challenges \
+         WHERE user_id = $1 AND challenge_type = 'email_verification_login'",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count challenges");
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    // Then: challenge creation succeeds without consuming account delivery capacity.
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let data = &body["data"];
+    assert_eq!(data["challenge_type"], "email_verification_login");
+    assert!(data["challenge_token"].as_str().is_some());
+    assert!(data.get("tokens").is_none(), "no tokens expected: {data}");
+    assert!(data.get("session").is_none(), "no session expected: {data}");
+    assert_eq!(account_window_before, 0);
+    assert_eq!(account_window_after, account_window_before);
+    assert_eq!(tokens, 0, "login must NOT auto-send a verification email");
+    assert_eq!(challenge_count, 1, "login must create one challenge");
+    assert_eq!(sessions, 0, "unverified login must not create a session");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Wrong password → 401 regardless of verification state
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_wrong_password_returns_401_regardless_of_verified_state() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (unverified_id, unverified_email) = insert_user(&pool, "Password123", false).await;
+    let (verified_id, verified_email) = insert_user(&pool, "Password123", true).await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+    let addr = next_addr();
+
+    let (unverified_status, unverified_body) = post_challenge(
+        app.clone(),
+        LOGIN_URI,
+        None,
+        addr,
+        json!({ "email": unverified_email, "password": "Wrongpass1" }),
+    )
+    .await;
+    let (verified_status, verified_body) = post_challenge(
+        app,
+        LOGIN_URI,
+        None,
+        addr,
+        json!({ "email": verified_email, "password": "Wrongpass1" }),
+    )
+    .await;
+
+    cleanup_user(&pool, unverified_id).await;
+    cleanup_user(&pool, verified_id).await;
+
+    assert_eq!(
+        unverified_status,
+        StatusCode::UNAUTHORIZED,
+        "{unverified_body}"
+    );
+    assert_eq!(verified_status, StatusCode::UNAUTHORIZED, "{verified_body}");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Verified user (no 2FA) → normal session
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_verified_user_gets_session() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, email) = insert_user(&pool, "Password123", true).await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        LOGIN_URI,
+        None,
+        next_addr(),
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let data = &body["data"];
+    assert!(
+        data["tokens"]["access_token"].as_str().is_some(),
+        "access token expected: {data}"
+    );
+    assert!(data.get("session").is_some(), "session expected: {data}");
+    assert!(
+        data.get("challenge_token").is_none(),
+        "verified user must not get a challenge: {data}"
+    );
+    assert_eq!(sessions, 1, "a session row must exist");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Verify with correct code → session issued, everything consumed
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_correct_code_issues_session_and_consumes_everything() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let code = "12345678";
+    insert_known_token(&pool, user_id, code).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": code }),
+    )
+    .await;
+
+    let email_verified: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("verified flag");
+    let token_used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("token used flag");
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM auth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("challenge used flag");
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let data = &body["data"];
+    assert!(
+        data["tokens"]["access_token"].as_str().is_some(),
+        "tokens expected: {data}"
+    );
+    assert!(data.get("session").is_some(), "session expected: {data}");
+    assert!(email_verified, "users.email_verified_at must be set");
+    assert!(token_used, "token used_at must be set");
+    assert!(challenge_used, "challenge used_at must be set");
+    assert_eq!(sessions, 1, "a session row must exist");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wrong code → 400; token attempts incremented, challenge preserved
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_wrong_code_increments_token_attempts_and_preserves_challenge() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    insert_known_token(&pool, user_id, "12345678").await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": "87654321" }),
+    )
+    .await;
+
+    let token_failed_attempts: i32 = sqlx::query_scalar(
+        "SELECT failed_attempts FROM email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("token failed_attempts");
+    let (challenge_used, challenge_failed_attempts): (bool, i32) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, failed_attempts FROM auth_challenges WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&pool)
+    .await
+    .expect("challenge state");
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("invalid or expired verification code")),
+        "unexpected message: {body}"
+    );
+    assert_eq!(token_failed_attempts, 1, "token attempts must increment");
+    assert!(!challenge_used, "challenge must be preserved");
+    assert_eq!(
+        challenge_failed_attempts, 0,
+        "auth_challenges.failed_attempts must NEVER be touched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Five failures lock the token; the challenge is still preserved
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_locks_after_five_failures() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    insert_known_token(&pool, user_id, "12345678").await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+    let addr = next_addr();
+
+    let mut wrong_statuses = Vec::new();
+    for _ in 0..5 {
+        let (status, _body) = post_challenge(
+            app.clone(),
+            CHALLENGE_VERIFY_URI,
+            None,
+            addr,
+            json!({ "challenge_token": challenge_id, "code": "87654321" }),
+        )
+        .await;
+        wrong_statuses.push(status);
+    }
+
+    let locked_until: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT locked_until FROM email_verification_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("lockout state");
+
+    let (sixth_status, sixth_body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        addr,
+        json!({ "challenge_token": challenge_id, "code": "12345678" }),
+    )
+    .await;
+
+    let (challenge_used, challenge_failed_attempts): (bool, i32) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, failed_attempts FROM auth_challenges WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&pool)
+    .await
+    .expect("challenge state");
+
+    cleanup_user(&pool, user_id).await;
+
+    assert!(
+        wrong_statuses.iter().all(|s| *s == StatusCode::BAD_REQUEST),
+        "every wrong-code attempt must return 400 (got {wrong_statuses:?})"
+    );
+    let locked_until = locked_until.expect("token must be locked after 5 failures");
+    assert!(
+        locked_until > Utc::now(),
+        "locked_until must be in the future (got {locked_until})"
+    );
+    assert_eq!(sixth_status, StatusCode::BAD_REQUEST, "body: {sixth_body}");
+    assert!(
+        sixth_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("too many failed attempts")),
+        "unexpected message: {sixth_body}"
+    );
+    assert!(!challenge_used, "challenge must still be preserved");
+    assert_eq!(
+        challenge_failed_attempts, 0,
+        "auth_challenges.failed_attempts must NEVER be touched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Expired challenge → 400 "challenge not found"
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_expired_challenge_returns_400() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    insert_known_token(&pool, user_id, "12345678").await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": "12345678" }),
+    )
+    .await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("challenge not found")),
+        "unexpected message: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Valid challenge but no active token → 400; challenge preserved
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_without_active_token_preserves_challenge() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": "12345678" }),
+    )
+    .await;
+
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM auth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("challenge used flag");
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("invalid or expired verification code")),
+        "unexpected message: {body}"
+    );
+    assert!(!challenge_used, "challenge must be preserved");
+}
+
+// ---------------------------------------------------------------------------
+// 11. A `totp` challenge is rejected by the email-verification endpoint
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_verify_rejects_totp_challenge_type() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    insert_known_token(&pool, user_id, "12345678").await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "totp",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": "12345678" }),
+    )
+    .await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("challenge not found")),
+        "unexpected message: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. Resend → new token, old token invalidated
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_resend_sends_new_code_and_invalidates_old() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    // Old token created 4 minutes ago — outside the 180s (3-minute) resend cooldown,
+    // still within the 15-minute token TTL.
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '15 minutes', NOW() - INTERVAL '4 minutes')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex("OLDCODE1"))
+    .execute(&pool)
+    .await
+    .expect("insert old token");
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, sender);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    let total = token_count(&pool, user_id).await;
+    let old_used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM email_verification_tokens \
+         WHERE user_id = $1 ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("old token used flag");
+    let new_unused: bool = sqlx::query_scalar(
+        "SELECT used_at IS NULL FROM email_verification_tokens \
+         WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("new token unused flag");
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "ok");
+    assert_eq!(total, 2, "resend must create a new token row");
+    assert!(old_used, "old token must be invalidated");
+    assert!(new_unused, "new token must start unused");
+}
+
+// ---------------------------------------------------------------------------
+// 13. Resend within the 180s cooldown → 429
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_resend_within_cooldown_returns_429() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, sender);
+    let addr = next_addr();
+
+    let (first_status, first_body) = post_challenge(
+        app.clone(),
+        CHALLENGE_RESEND_URI,
+        None,
+        addr,
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+    let (second_status, second_body) = post_challenge(
+        app,
+        CHALLENGE_RESEND_URI,
+        None,
+        addr,
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    let total = token_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(first_status, StatusCode::OK, "body: {first_body}");
+    assert_eq!(
+        second_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "body: {second_body}"
+    );
+    assert_eq!(
+        second_body["error"]["code"], "resend_cooldown",
+        "body: {second_body}"
+    );
+    assert_eq!(
+        total, 1,
+        "the cooldown rejection must not create a second token"
+    );
+}
+
+#[tokio::test]
+async fn challenge_resend_account_limit_precedes_cooldown_and_challenge_cap() {
+    // Given: three recent retained rows that also activate cooldown and the challenge cap.
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE auth_challenges SET created_at = NOW() - INTERVAL '14 minutes' WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .execute(&pool)
+    .await
+    .expect("backdate challenge");
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, created_at) \
+         VALUES \
+             ($1, $2, NOW() + INTERVAL '5 minutes', NOW() - INTERVAL '10 minutes'), \
+             ($1, $3, NOW() + INTERVAL '10 minutes', NOW() - INTERVAL '4 minutes'), \
+             ($1, $4, NOW() + INTERVAL '14 minutes', NOW() - INTERVAL '1 minute')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex("ACCOUNT1"))
+    .bind(sha256_hex("ACCOUNT2"))
+    .bind(sha256_hex("ACCOUNT3"))
+    .execute(&pool)
+    .await
+    .expect("insert account-limit token fixtures");
+    let app = test_app(&pool, config, sender);
+
+    // When: the challenge resend path evaluates all three resend policies.
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    // Then: the account policy wins before cooldown and the per-challenge cap.
+    let total = token_count(&pool, user_id).await;
+    let latest_usable: bool = sqlx::query_scalar(
+        "SELECT used_at IS NULL FROM email_verification_tokens \
+         WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read latest token after challenge account-limit rejection");
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_eq!(
+        body["error"]["code"], "account_resend_limit_reached",
+        "body: {body}"
+    );
+    assert_eq!(
+        body,
+        json!({
+            "error": {
+                "code": "account_resend_limit_reached",
+                "message": "account resend limit reached. Please try again later."
+            }
+        })
+    );
+    assert_eq!(total, 3, "rejection must not insert a fourth token");
+    assert!(
+        latest_usable,
+        "rejection must preserve the latest usable code"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Resend against an expired challenge → 400
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_resend_expired_challenge_returns_400() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() - chrono::Duration::minutes(1),
+    )
+    .await;
+    let app = test_app(&pool, config, sender);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("challenge not found")),
+        "unexpected message: {body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. Sessionless: a garbage Authorization header must not break verify
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_endpoints_require_no_bearer() {
+    let pool = require_pool!();
+    let config = AppConfig::default();
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let code = "12345678";
+    insert_known_token(&pool, user_id, code).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        Some("Bearer garbage-not-a-jwt"),
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": code }),
+    )
+    .await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "garbage Authorization header must be ignored: {body}"
+    );
+    assert!(body["data"]["tokens"]["access_token"].as_str().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 16. Verified user with 2FA enabled → totp challenge (unchanged flow)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_verified_user_with_2fa_gets_totp_challenge() {
+    let pool = require_pool!();
+    let config = AppConfig {
+        totp_encryption_key: "0123456789abcdef0123456789abcdef".to_string(),
+        ..AppConfig::default()
+    };
+    let (user_id, email) = insert_user(&pool, "Password123", true).await;
+    let encrypted = api::common::crypto::totp::encrypt_totp_secret(
+        config.totp_encryption_key.as_bytes(),
+        b"JBSWY3DPEHPK3PXP",
+    )
+    .expect("encrypt totp secret");
+    sqlx::query(
+        "UPDATE users SET totp_secret_encrypted = $1, totp_enabled_at = NOW() WHERE id = $2",
+    )
+    .bind(&encrypted)
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("enable totp");
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post_challenge(
+        app,
+        LOGIN_URI,
+        None,
+        next_addr(),
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let data = &body["data"];
+    assert_eq!(data["challenge_type"], "totp", "body: {body}");
+    assert!(data["challenge_token"].as_str().is_some());
+    assert!(data.get("tokens").is_none(), "no tokens expected: {data}");
+    assert_eq!(sessions, 0, "2FA challenge must not create a session");
+}
+
+// ---------------------------------------------------------------------------
+// 17. Resend cap: 2 resends per challenge → the 3rd is rejected with 429;
+//     the latest valid code still works for verification.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_resend_beyond_max_resends_returns_429() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    // Backdate the challenge so pre-existing resend tokens (created 10/4
+    // minutes ago) fall AFTER challenge.created_at — they count toward the
+    // per-challenge resend cap — while remaining OUTSIDE the 180s cooldown.
+    sqlx::query(
+        "UPDATE auth_challenges SET created_at = NOW() - INTERVAL '14 minutes' WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .execute(&pool)
+    .await
+    .expect("backdate challenge");
+    // Two prior resend tokens for this challenge: count = 2 (the cap).
+    // Both are 4+ minutes old, so the 180s cooldown cannot trigger — a 429
+    // below can only come from the resend cap.
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '15 minutes', NOW() - INTERVAL '10 minutes')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex("RESEND01"))
+    .execute(&pool)
+    .await
+    .expect("insert prior resend token");
+
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '15 minutes', NOW() - INTERVAL '4 minutes')",
+    )
+    .bind(user_id)
+    .bind(sha256_hex("RESEND02"))
+    .execute(&pool)
+    .await
+    .expect("insert prior resend token");
+    let app = test_app(&pool, config, sender);
+
+    // Resend #3 is rejected because count = 2 (the cap).
+    let (status, body) = post_challenge(
+        app.clone(),
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    // The latest valid code (RESEND02) must still work for verification.
+    let (verify_status, verify_body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": "RESEND02" }),
+    )
+    .await;
+
+    let total = token_count(&pool, user_id).await;
+    let email_verified: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("verified flag");
+    let token_used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM email_verification_tokens \
+         WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("token used flag");
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM auth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("challenge used flag");
+    let sessions = session_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    // Resend rejection assertions
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_eq!(
+        body["error"]["code"], "resend_limit_reached",
+        "body: {body}"
+    );
+    assert_eq!(total, 2, "the cap rejection must not create a third token");
+
+    // Verify success assertions
+    assert_eq!(verify_status, StatusCode::OK, "body: {verify_body}");
+    let data = &verify_body["data"];
+    assert!(
+        data["tokens"]["access_token"].as_str().is_some(),
+        "access token expected after verifying with valid code: {verify_body}"
+    );
+    assert!(
+        data.get("session").is_some(),
+        "session expected: {verify_body}"
+    );
+    assert!(email_verified, "users.email_verified_at must be set");
+    assert!(token_used, "token used_at must be set");
+    assert!(challenge_used, "challenge used_at must be set");
+    assert_eq!(sessions, 1, "a session row must exist");
+}
+
+// ---------------------------------------------------------------------------
+// 18. Resend cap: resends 1-2 succeed outside cooldown, 3rd → 429 resend_limit_reached
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn challenge_resend_first_two_succeed_third_hits_limit() {
+    let pool = require_pool!();
+    let config = log_sender_config();
+    let sender = log_sender(&config);
+    let (user_id, _email) = insert_user(&pool, "Password123", false).await;
+    let challenge_id = insert_challenge(
+        &pool,
+        user_id,
+        "email_verification",
+        Utc::now() + chrono::Duration::minutes(15),
+    )
+    .await;
+    // Backdate the challenge so resend tokens count toward the per-challenge cap.
+    sqlx::query(
+        "UPDATE auth_challenges SET created_at = NOW() - INTERVAL '14 minutes' WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .execute(&pool)
+    .await
+    .expect("backdate challenge");
+    let app = test_app(&pool, config, sender);
+
+    // Resend #1 — should succeed (no prior resends).
+    let (s1_status, s1_body) = post_challenge(
+        app.clone(),
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    // Age the active token to escape the 180s cooldown.
+    sqlx::query(
+        "UPDATE email_verification_tokens SET created_at = NOW() - INTERVAL '4 minutes' \
+         WHERE user_id = $1 AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("age token for resend #2");
+
+    // Resend #2 — should succeed (count = 1, cap is 2).
+    let (s2_status, s2_body) = post_challenge(
+        app.clone(),
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    // Age the active token again to escape the 180s cooldown.
+    sqlx::query(
+        "UPDATE email_verification_tokens SET created_at = NOW() - INTERVAL '4 minutes' \
+         WHERE user_id = $1 AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("age token for resend #3");
+
+    // Resend #3 — should be rejected (count = 2, the cap).
+    let (s3_status, s3_body) = post_challenge(
+        app,
+        CHALLENGE_RESEND_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id }),
+    )
+    .await;
+
+    let total = token_count(&pool, user_id).await;
+
+    cleanup_user(&pool, user_id).await;
+
+    assert_eq!(
+        s1_status,
+        StatusCode::OK,
+        "resend #1 must succeed: body: {s1_body}"
+    );
+    assert_eq!(s1_body["status"], "ok", "resend #1 body: {s1_body}");
+    assert_eq!(
+        s2_status,
+        StatusCode::OK,
+        "resend #2 must succeed: body: {s2_body}"
+    );
+    assert_eq!(s2_body["status"], "ok", "resend #2 body: {s2_body}");
+    assert_eq!(
+        s3_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "resend #3 must be rejected: body: {s3_body}"
+    );
+    assert_eq!(
+        s3_body["error"]["code"], "resend_limit_reached",
+        "body: {s3_body}"
+    );
+    assert_eq!(
+        total, 2,
+        "two successful resends, nothing created by the rejection"
+    );
+}

@@ -1,0 +1,411 @@
+<script setup lang="ts">
+import type { Verify2faResponse } from '~/composables/useWebAuth'
+import type { TwoFactorStatus } from '~/composables/useSecurity'
+
+definePageMeta({
+  layout: 'auth',
+})
+
+const { verify2fa } = useWebAuth()
+const { refresh: refreshAuth } = useAuth()
+const { status: twoFactorStatus } = useSecurity({ immediate: false })
+const { t } = useI18n()
+
+type ChallengeMode = 'authenticator' | 'recovery'
+type ChallengeBootstrapState = 'checking' | 'valid' | 'error'
+
+interface ChallengeBootstrapResponse {
+  valid: boolean
+  type?: string
+}
+
+const code = ref('')
+const bootstrapState = ref<ChallengeBootstrapState>('checking')
+const codeInput = ref<{ inputRef: HTMLInputElement | null } | null>(null)
+const isLoading = ref(false)
+const isCompleting = ref(false)
+const errorMessage = ref<string | null>(null)
+const isExpired = ref(false)
+const challengeMode = ref<ChallengeMode>('authenticator')
+const isAuthenticatorMode = computed(() => challengeMode.value === 'authenticator')
+// C3 field-level discriminator: only true for an authenticator INVALID_CODE
+// response or a recovery-mode caught VALIDATION_ERROR. Stays false for
+// expired/network/server/form-level errors.
+const isActiveCodeInvalid = ref(false)
+// Stable per-mode error element id; null when no field-specific message is active.
+const activeErrorId = computed(() => isActiveCodeInvalid.value
+  ? (isAuthenticatorMode.value ? 'totp-code-error' : 'recovery-code-error')
+  : null)
+
+const errorMessages: Record<string, string> = {
+  INVALID_CODE: t('auth.twoFactorChallenge.errors.invalidCode'),
+  CHALLENGE_EXPIRED: t('auth.twoFactorChallenge.errors.expired'),
+  NETWORK_ERROR: t('auth.twoFactorChallenge.errors.network'),
+  SERVER_ERROR: t('auth.twoFactorChallenge.errors.generic'),
+}
+
+function setCode(value: string | number | null | undefined) {
+  const rawValue = String(value ?? '')
+  const normalized = isAuthenticatorMode.value
+    ? rawValue.replace(/\D/g, '')
+    : rawValue.replace(/[^a-zA-Z0-9]/g, '')
+
+  code.value = normalized.slice(0, isAuthenticatorMode.value ? 6 : 10)
+  // Editing the code clears the field-level invalid discriminator so the
+  // stale `aria-invalid` / `aria-describedby` cannot linger while the
+  // user is still typing. Subsequent authenticator INVALID_CODE or
+  // recovery VALIDATION_ERROR responses set it again via onSubmit.
+  isActiveCodeInvalid.value = false
+}
+
+function preventInvalidKey(event: KeyboardEvent) {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
+  const allowedPattern = isAuthenticatorMode.value ? /\d/ : /[a-zA-Z0-9]/
+  if (!allowedPattern.test(event.key)) event.preventDefault()
+}
+
+function switchChallengeMode(mode: ChallengeMode): void {
+  if (mode === challengeMode.value || isLoading.value || isCompleting.value) return
+
+  challengeMode.value = mode
+  code.value = ''
+  errorMessage.value = null
+  isActiveCodeInvalid.value = false
+
+  nextTick(() => {
+    codeInput.value?.inputRef?.focus()
+  })
+}
+
+function hasValidCode(): boolean {
+  return isAuthenticatorMode.value
+    ? /^\d{6}$/.test(code.value)
+    : /^[a-zA-Z0-9]{10}$/.test(code.value)
+}
+
+function getErrorMessage(response: Verify2faResponse): string {
+  if (response.error && response.error in errorMessages) {
+    return errorMessages[response.error]!
+  }
+  return errorMessages.SERVER_ERROR!
+}
+
+function getStringProperty(value: unknown, key: string): string | null {
+  if (typeof value !== 'object' || value === null || !(key in value)) return null
+  const property = Reflect.get(value, key)
+  return typeof property === 'string' ? property : null
+}
+
+function getBffErrorCode(error: unknown): string | null {
+  const statusMessage = getStringProperty(error, 'statusMessage')
+  if (statusMessage) return statusMessage
+
+  const data = typeof error === 'object' && error !== null && 'data' in error
+    ? Reflect.get(error, 'data')
+    : null
+
+  return getStringProperty(data, 'statusMessage') ?? getStringProperty(data, 'error')
+}
+
+async function checkChallengeBootstrap() {
+  bootstrapState.value = 'checking'
+
+  try {
+    const response = await $fetch<ChallengeBootstrapResponse>('/api/bff/auth/challenge', {
+      credentials: 'same-origin',
+    })
+
+    if (typeof response?.valid !== 'boolean') {
+      bootstrapState.value = 'error'
+      return
+    }
+
+    if (!response.valid) {
+      await navigateTo('/login', { replace: true })
+      return
+    }
+
+    if (response.type === 'totp') {
+      bootstrapState.value = 'valid'
+      return
+    }
+
+    if (response.type === 'email_verification_login') {
+      await navigateTo('/login', { replace: true })
+      return
+    }
+
+    bootstrapState.value = 'error'
+  }
+  catch {
+    bootstrapState.value = 'error'
+  }
+}
+
+onMounted(() => {
+  checkChallengeBootstrap()
+})
+
+async function onSubmit() {
+  if (isLoading.value || isCompleting.value) return
+  if (!hasValidCode()) return
+
+  errorMessage.value = null
+  isActiveCodeInvalid.value = false
+  isExpired.value = false
+  isLoading.value = true
+
+  try {
+    const response = await verify2fa(code.value)
+
+    if (response.authenticated && response.user) {
+      isCompleting.value = true
+
+      // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
+      // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
+      // `nuxt.config.ts`, so this explicit refresh is required.
+      await refreshAuth()
+
+      // Use a direct BFF request after the session refresh, then update the
+      // shared `useSecurity()` state. This bypasses Nuxt's async-data request
+      // deduplication and cannot reuse a count from the previous session.
+      twoFactorStatus.value = await $fetch<TwoFactorStatus>('/api/bff/security/2fa-status', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+      })
+
+      await navigateTo('/dashboard')
+      return
+    }
+
+    if (response.error === 'CHALLENGE_EXPIRED') {
+      isExpired.value = true
+      // Expired challenge is form-level; the entered code itself is not invalid.
+      isActiveCodeInvalid.value = false
+    }
+    else {
+      // Field-level invalid only for an authenticator INVALID_CODE response.
+      isActiveCodeInvalid.value = response.error === 'INVALID_CODE'
+    }
+
+    errorMessage.value = getErrorMessage(response)
+
+    // Keep the input focused so the user can retry on INVALID_CODE.
+    nextTick(() => {
+      codeInput.value?.inputRef?.focus()
+    })
+  }
+  catch (error) {
+    isCompleting.value = false
+    const bffErrorCode = getBffErrorCode(error)
+    const isRecoveryInvalid = challengeMode.value === 'recovery' && bffErrorCode === 'VALIDATION_ERROR'
+    errorMessage.value = isRecoveryInvalid
+      ? t('auth.twoFactorChallenge.errors.invalidRecoveryCode')
+      : errorMessages.NETWORK_ERROR!
+    // Field-level invalid only when the caught error maps to an invalid
+    // recovery code; network/server failures stay form-level.
+    isActiveCodeInvalid.value = isRecoveryInvalid
+  }
+  finally {
+    isLoading.value = false
+  }
+}
+</script>
+
+<template>
+  <div>
+    <section
+      v-if="bootstrapState === 'checking'"
+    class="fixed inset-0 z-50 flex min-h-dvh items-center justify-center bg-background px-5 text-foreground"
+    role="status"
+    aria-live="polite"
+  >
+    <div class="flex flex-col items-center gap-4 text-center">
+      <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-foreground-muted" aria-hidden="true" />
+      <p class="text-sm font-medium text-foreground">
+        {{ $t('auth.twoFactorChallenge.checkingAuthentication') }}
+      </p>
+    </div>
+  </section>
+
+  <section
+    v-else-if="bootstrapState === 'error'"
+    class="mx-auto w-full max-w-md"
+  >
+    <div class="border-b border-border pb-6">
+      <div class="mb-5 flex size-10 items-center justify-center rounded-[var(--radius-control)] border border-border bg-surface text-foreground">
+        <UIcon name="i-lucide-shield-alert" class="size-5" aria-hidden="true" />
+      </div>
+      <p class="text-sm font-medium text-foreground-muted">
+        {{ $t('auth.twoFactorChallenge.eyebrow') }}
+      </p>
+      <h1 class="mt-2 text-3xl font-semibold tracking-tight text-foreground">
+        {{ $t('auth.twoFactorChallenge.title') }}
+      </h1>
+      <p class="mt-3 text-sm leading-6 text-muted">
+        {{ $t('auth.twoFactorChallenge.errors.connectionError') }}
+      </p>
+    </div>
+
+    <div class="mt-6 flex flex-col gap-5">
+      <UButton
+        type="button"
+        block
+        class="btn-cream"
+        @click="checkChallengeBootstrap"
+      >
+        {{ $t('common.retry') }}
+      </UButton>
+
+      <NuxtLink to="/login" class="auth-link mx-auto text-sm font-medium">
+        {{ $t('auth.twoFactorChallenge.actions.backToLogin') }}
+      </NuxtLink>
+    </div>
+  </section>
+
+  <template v-else-if="bootstrapState === 'valid'">
+    <section
+      v-if="isCompleting"
+      class="fixed inset-0 z-50 flex min-h-dvh items-center justify-center bg-background px-5 text-foreground"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="flex flex-col items-center gap-4 text-center">
+        <UIcon name="i-lucide-loader-circle" class="size-6 animate-spin text-foreground-muted" aria-hidden="true" />
+        <p class="text-sm font-medium text-foreground">
+          {{ $t('auth.twoFactorChallenge.signingIn') }}
+        </p>
+      </div>
+    </section>
+
+    <section v-else class="mx-auto w-full max-w-md">
+      <div class="border-b border-border pb-6">
+        <div class="mb-5 flex size-10 items-center justify-center rounded-[var(--radius-control)] border border-border bg-surface text-foreground">
+          <UIcon name="i-lucide-shield-check" class="size-5" aria-hidden="true" />
+        </div>
+        <p class="text-sm font-medium text-foreground-muted">
+          {{ $t('auth.twoFactorChallenge.eyebrow') }}
+        </p>
+        <h1 class="mt-2 text-3xl font-semibold tracking-tight text-foreground">
+          {{ $t('auth.twoFactorChallenge.title') }}
+        </h1>
+        <p class="mt-3 text-sm leading-6 text-muted">
+          {{ isAuthenticatorMode
+            ? $t('auth.twoFactorChallenge.authenticator.description')
+            : $t('auth.twoFactorChallenge.recovery.description') }}
+        </p>
+      </div>
+
+      <UAlert
+        v-if="errorMessage"
+        :id="activeErrorId ?? undefined"
+        role="alert"
+        color="error"
+        variant="soft"
+        icon="i-lucide-circle-alert"
+        :title="errorMessage"
+        class="mt-6"
+      />
+
+      <form class="mt-6 flex flex-col gap-5" @submit.prevent="onSubmit">
+        <div class="flex flex-col gap-2">
+          <label :for="isAuthenticatorMode ? 'totp-code' : 'recovery-code'" class="text-sm font-medium text-foreground">
+            {{ isAuthenticatorMode
+              ? $t('auth.twoFactorChallenge.authenticator.label')
+              : $t('auth.twoFactorChallenge.recovery.label') }}
+          </label>
+          <UInput
+            :id="isAuthenticatorMode ? 'totp-code' : 'recovery-code'"
+            ref="codeInput"
+            :model-value="code"
+            type="text"
+            :inputmode="isAuthenticatorMode ? 'numeric' : 'text'"
+            :pattern="isAuthenticatorMode ? '[0-9]*' : '[A-Za-z0-9]*'"
+            :maxlength="isAuthenticatorMode ? 6 : 10"
+            name="code"
+            :placeholder="isAuthenticatorMode
+              ? $t('auth.twoFactorChallenge.authenticator.placeholder')
+              : $t('auth.twoFactorChallenge.recovery.placeholder')"
+            autocomplete="one-time-code"
+            spellcheck="false"
+            required
+            size="xl"
+            :class="isAuthenticatorMode ? 'challenge-code' : 'recovery-code'"
+            :disabled="isLoading || isCompleting"
+            :aria-invalid="isActiveCodeInvalid || undefined"
+            :aria-describedby="activeErrorId ?? undefined"
+            @update:model-value="setCode"
+            @keydown="preventInvalidKey"
+          />
+          <UButton
+            type="button"
+            color="neutral"
+            variant="link"
+            class="auth-link -ml-2 w-fit px-2 text-sm font-medium"
+            :disabled="isLoading || isCompleting"
+            @click="switchChallengeMode(isAuthenticatorMode ? 'recovery' : 'authenticator')"
+          >
+            {{ isAuthenticatorMode
+              ? $t('auth.twoFactorChallenge.actions.useRecoveryCode')
+              : $t('auth.twoFactorChallenge.actions.useAuthenticatorCode') }}
+          </UButton>
+        </div>
+
+        <UButton
+          type="submit"
+          :loading="isLoading"
+          :disabled="isLoading || isCompleting"
+          block
+          class="btn-cream"
+        >
+          {{ isLoading
+            ? $t('auth.twoFactorChallenge.actions.verifying')
+            : $t('auth.twoFactorChallenge.actions.verify') }}
+        </UButton>
+      </form>
+
+      <p v-if="isExpired" class="mt-5 text-sm text-muted">
+        {{ $t('auth.twoFactorChallenge.errors.expired') }}
+        <NuxtLink to="/login" class="auth-link font-medium">
+          {{ $t('auth.twoFactorChallenge.actions.backToLogin') }}
+        </NuxtLink>
+      </p>
+    </section>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.challenge-code :deep(input) {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: 0.35em;
+  text-indent: 0.35em;
+}
+
+.recovery-code :deep(input) {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  font-weight: 600;
+  letter-spacing: 0.25em;
+  text-indent: 0.25em;
+}
+
+.auth-link {
+  color: #60a5fa;
+}
+
+.auth-link:hover {
+  color: #93c5fd;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.auth-link:focus-visible {
+  border-radius: 2px;
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+</style>

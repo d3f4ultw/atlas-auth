@@ -1,0 +1,466 @@
+{
+  "dashboardSidebar": {
+    "title": "Navigation",
+    "description": "Main authenticated navigation"
+  },
+  "common": {
+    "retry": "Retry"
+  },
+  "settings": {
+    "displayName": {
+      "label": "Display name",
+      "placeholder": "Your display name",
+      "modal": {
+        "title": "Update display name"
+      },
+      "actions": {
+        "update": "Update name",
+        "cancel": "Cancel",
+        "save": "Save"
+      },
+      "toasts": {
+        "updated": "Display name updated"
+      },
+      "errors": {
+        "loadTitle": "Could not load app profile",
+        "loadDescription": "We were unable to load your app profile. Please try again later.",
+        "saveTitle": "Save failed",
+        "saveDescription": "Could not save profile. Please try again.",
+        "updateTitle": "Could not update display name"
+      }
+    },
+    "preferences": {
+      "saveFailed": "Save failed"
+    },
+    "errors": {
+      "unauthorized": "You are not authorized. Please sign in again.",
+      "sessionExpired": "Your session has expired. Please sign in again.",
+      "sessionRevoked": "Your session was revoked. Please sign in again.",
+      "validation": "Please check the entered values.",
+      "serviceUnavailable": "The service is unavailable. Please try again later.",
+      "network": "Network error. Please check your connection and try again.",
+      "generic": "Something went wrong. Please try again later.",
+      "profileLoadTitle": "Could not load profile",
+      "profileLoadDescription": "We were unable to fetch your profile. Please try again later.",
+      "preferencesLoadTitle": "Could not load preferences",
+      "preferencesLoadDescription": "We were unable to load your preferences. Please try again later.",
+      "profileUnavailableTitle": "Profile unavailable",
+      "profileUnavailableDescription": "Your profile information could not be loaded."
+    },
+    "language": {
+      "label": "Language",
+      "placeholder": "Select language",
+      "english": "English",
+      "spanish": "Spanish",
+      "toasts": {
+        "updated": "Language updated"
+      },
+      "errors": {
+        "saveDescription": "Could not save language. Please try again.",
+        "updateTitle": "Could not update language"
+      }
+    },
+    "appearance": {
+      "label": "Appearance",
+      "system": "System",
+      "light": "Light",
+      "dark": "Dark",
+      "toasts": {
+        "updated": "Appearance updated"
+      },
+      "errors": {
+        "saveDescription": "Could not save appearance. Please try again.",
+        "updateTitle": "Could not update appearance"
+      }
+    },
+    "timezone": {
+      "label": "Timezone",
+      "placeholder": "Select timezone",
+      "auto": "Auto",
+      "mexicoCity": "Mexico City",
+      "newYork": "New York",
+      "toasts": {
+        "updated": "Timezone updated"
+      },
+      "errors": {
+        "saveDescription": "Could not save timezone. Please try again.",
+        "updateTitle": "Could not update timezone"
+      }
+    }
+  },
+  "auth": {
+    "or": "or",
+    "fields": {
+      "email": "Email",
+      "emailPlaceholder": "Enter your email",
+      "password": "Password"
+    },
+    "actions": {
+      "showPassword": "Show password",
+      "hidePassword": "Hide password"
+    },
+    "passwordRequirements": {
+      "label": "Password requirements",
+      "minimumLength": "At least 8 characters",
+      "uppercase": "At least one uppercase letter"
+    },
+    "login": {
+      "welcomeBack": "Welcome back",
+      "title": "Sign in to your account",
+      "continueWithGoogle": "Continue with Google",
+      "forgotPassword": "Forgot password?",
+      "submit": "Sign in",
+      "newAccount": "New account?",
+      "createAccount": "Create account",
+      "signingIn": "Signing you in...",
+      "registered": "Registration request received. If you already have an account, sign in below.",
+      "resetSuccess": "Password has been reset successfully. Please sign in with your new password.",
+      "errors": {
+        "oauthAccountConflict": "An account with this email already exists. Sign in with your password.",
+        "oauth": "Unable to sign in with Google. Please try again.",
+        "invalidCredentials": "Invalid email or password.",
+        "validation": "Please check your details and try again.",
+        "sessionExpired": "Your session has expired. Please log in again.",
+        "sessionRevoked": "Your session has been revoked. Please log in again.",
+        "challengeInvalid": "Authentication challenge failed. Please try again.",
+        "network": "Network error. Please check your connection and try again.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    },
+    "register": {
+      "back": "Back",
+      "backToLogin": "Back to sign in",
+      "getStarted": "Get started",
+      "title": "Create your account",
+      "name": "Name",
+      "namePlaceholder": "Your name",
+      "signUpWithGoogle": "Sign up with Google",
+      "submit": "Create account",
+      "success": "Request received. Check your email to continue, or sign in if you already have an account.",
+      "errors": {
+        "invalidCredentials": "Invalid email or password.",
+        "validation": "Please check your details and try again.",
+        "sessionExpired": "Your session has expired.",
+        "sessionRevoked": "Your session has been revoked.",
+        "challengeInvalid": "Authentication challenge failed.",
+        "network": "Network error. Please check your connection and try again.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    },
+    "forgotPassword": {
+      "back": "Back",
+      "backToLogin": "Back to sign in",
+      "eyebrow": "Password recovery",
+      "title": "Reset your password",
+      "description": "Enter your email and we'll send you a verification code.",
+      "submit": "Send code",
+      "codeSent": "A password reset code has been sent.",
+      "errors": {
+        "network": "Network error. Please check your connection and try again.",
+        "tooManyRequests": "Too many requests. Please try again later.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    },
+    "resetPassword": {
+      "titleCode": "Check your email",
+      "titlePassword": "Set new password",
+      "codeSentTo": "We sent a code to {email}",
+      "codeLabel": "Verification code",
+      "codePlaceholder": "00000000",
+      "continue": "Continue",
+      "newPasswordLabel": "New password",
+      "confirmPasswordLabel": "Confirm new password",
+      "submit": "Reset password",
+      "signIn": "Sign in",
+      "resendCode": "Resend code",
+      "resendCodeIn": "Resend code in {time}",
+      "codeResent": "Code resent. Check your email.",
+      "errors": {
+        "invalidCode": "Invalid code. Please try again.",
+        "expiredCode": "The reset code is invalid or has expired. Please request a new one.",
+        "weakPassword": "Password must be at least 8 characters with uppercase, lowercase, and a number.",
+        "passwordsDontMatch": "Passwords do not match.",
+        "tooManyRequests": "Too many requests. Please try again later.",
+        "maxRequestsReached": "You've reached the maximum number of requests. Please try again in 20 minutes.",
+        "network": "Network error. Please check your connection and try again.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    },
+    "twoFactorChallenge": {
+      "eyebrow": "Account verification",
+      "title": "Two-factor authentication",
+      "signingIn": "Signing you in…",
+      "checkingAuthentication": "Checking authentication…",
+      "authenticator": {
+        "label": "Authentication code",
+        "description": "Enter the 6-digit code from your authenticator app.",
+        "placeholder": "000000"
+      },
+      "recovery": {
+        "label": "Recovery code",
+        "description": "Enter one of your one-time recovery codes.",
+        "placeholder": "ABCDEFGHIJ"
+      },
+      "actions": {
+        "useRecoveryCode": "Use a recovery code instead",
+        "useAuthenticatorCode": "Use an authenticator code instead",
+        "verify": "Verify",
+        "verifying": "Verifying…",
+        "backToLogin": "Back to login"
+      },
+      "errors": {
+        "invalidCode": "Invalid code. Please try again.",
+        "invalidRecoveryCode": "This recovery code is invalid or has already been used. Please try another code.",
+        "expired": "Challenge expired.",
+        "network": "Network error. Please check your connection and try again.",
+        "connectionError": "Could not verify authentication state. Please try again.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    },
+    "emailVerification": {
+      "eyebrow": "Email verification",
+      "title": "Check your email",
+      "description": "Enter the 8-character verification code sent to your email.",
+      "checkingAuthentication": "Checking authentication…",
+      "codeLabel": "Verification code",
+      "codePlaceholder": "00000000",
+      "signingIn": "Signing you in…",
+      "actions": {
+        "verify": "Verify",
+        "verifying": "Verifying…",
+        "backToLogin": "Back to login",
+        "resendCode": "Resend code",
+        "resendingCode": "Resending code",
+        "resendCodeIn": "Resend code in {time}",
+        "retry": "Retry"
+      },
+      "codeResent": "Code resent. Check your email.",
+      "errors": {
+        "invalidCode": "Invalid code. Please try again.",
+        "expiredChallenge": "This verification link has expired. Please log in again.",
+        "rateLimited": "Too many attempts. Please try again later.",
+        "resendLimitReached": "You've reached the resend limit. Use the last code you received or log in again.",
+        "accountLimitReached": "Temporary resend limit reached. You've received the maximum number of verification codes for now. Please try again later or use the last code you received.",
+        "network": "Network error. Please check your connection and try again.",
+        "connectionError": "Unable to verify your session. Please try again.",
+        "generic": "Something went wrong. Please try again later."
+      }
+    }
+  },
+  "profile": {
+    "authentication": {
+      "title": "Two-Factor Authentication",
+      "description": "Use an authenticator app to add an extra layer of security when signing in.",
+      "add": "Add",
+      "delete": "Delete",
+      "twoFactor": {
+        "back": "Back to Authentication",
+        "loading": {
+          "finishingSetup": "Finishing setup…",
+          "updatingSettings": "Updating security settings…"
+        },
+        "enable": {
+          "title": "Enable Two-Factor Authentication",
+          "description": "Set up an authenticator app to generate verification codes when signing in.",
+          "starting": "Starting enrollment…"
+        },
+        "setup": {
+          "title": "Set up your authenticator app",
+          "description": "Follow these steps to pair your device and prepare account verification.",
+          "qrAlt": "Authenticator app QR code",
+          "qrUnavailable": "QR code unavailable",
+          "manual": {
+            "title": "Manual setup",
+            "description": "If you cannot scan the QR code, copy this secret key into your authenticator app."
+          },
+          "steps": {
+            "install": {
+              "title": "Install an authenticator app",
+              "description": "Use Google Authenticator, 1Password, Authy, or any TOTP app."
+            },
+            "scan": {
+              "title": "Scan the QR code",
+              "description": "Open the app and scan the QR panel."
+            },
+            "verify": {
+              "title": "Enter the verification code",
+              "description": "Use the 6-digit code below to finish setup."
+            }
+          }
+        },
+        "verify": {
+          "title": "Verify setup",
+          "description": "Enter the 6-digit code from your authenticator app to finish enrollment.",
+          "codeLabel": "Verification code"
+        },
+        "recovery": {
+          "title": "Recovery Codes",
+          "saveTitle": "Save these recovery codes",
+          "saveDescription": "Each code can be used once to regain access if you lose your authenticator device. Store them somewhere safe — they will not be shown again.",
+          "copyAll": "Copy all codes",
+          "saved": "I've saved these codes"
+        },
+        "management": {
+          "description": "Manage your authenticator app, recovery codes, or remove two-factor authentication.",
+          "status": "Status",
+          "enabled": "Enabled",
+          "enrolledSince": "Enrolled since",
+          "recoveryCodes": "Recovery codes",
+          "remaining": "{count} remaining"
+        },
+        "fields": {
+          "authenticatorCode": "Authenticator code",
+          "backupCode": "Backup code",
+          "password": "Password",
+          "passwordPlaceholder": "Your account password"
+        },
+        "actions": {
+          "copy": "Copy",
+          "verify": "Verify",
+          "cancel": "Cancel",
+          "cancelEnrollment": "Cancel enrollment",
+          "useBackupCode": "Use a backup code",
+          "useAuthenticatorCode": "Use an authenticator code instead"
+        },
+        "disable": {
+          "title": "Disable two-factor authentication",
+          "action": "Disable two-factor authentication",
+          "warningTitle": "This will remove the extra security layer from your account.",
+          "warningDescription": "You'll need to verify your identity to proceed."
+        },
+        "regenerate": {
+          "title": "Regenerate recovery codes",
+          "action": "Regenerate",
+          "warningTitle": "Your existing recovery codes will be invalidated.",
+          "warningDescription": "This action cannot be undone. You'll receive a new set of codes."
+        },
+        "errors": {
+          "statusTitle": "Could not load 2FA status",
+          "statusDescription": "We were unable to fetch your two-factor authentication status. Please try again later.",
+          "enrollmentFailed": "Enrollment failed",
+          "verificationFailed": "Verification failed",
+          "disableTitle": "Disable failed",
+          "startEnrollment": "Could not start enrollment. Please try again.",
+          "invalidCode": "Invalid code. Please check and try again.",
+          "disableFailed": "Could not disable 2FA. Please check your code and try again.",
+          "qrGeneration": "QR generation failed locally. Use the secret key below instead.",
+          "unauthorized": "You are not authorized. Please sign in again.",
+          "sessionExpired": "Your session has expired. Please sign in again.",
+          "sessionRevoked": "Your session was revoked. Please sign in again.",
+          "validation": "Please check the entered values.",
+          "serviceUnavailable": "The service is unavailable. Please try again later.",
+        "network": "Network error. Please check your connection and try again.",
+        "connectionError": "Unable to verify your session. Please try again.",
+        "generic": "Something went wrong. Please try again later."
+        },
+        "toasts": {
+          "enabled": "Two-factor authentication enabled",
+          "disabled": "Two-factor authentication disabled",
+          "recoveryRegenerated": "Recovery codes regenerated",
+          "recoveryCopied": "Recovery codes copied to clipboard",
+          "copyFailed": "Could not copy to clipboard",
+          "secretCopied": "Secret copied to clipboard",
+          "secretCopyFailed": "Could not copy secret"
+        }
+      }
+    },
+    "navigation": {
+      "dashboard": "Dashboard",
+      "profile": "Profile",
+      "settings": "Settings",
+      "authentication": "Authentication",
+      "sessions": "Sessions",
+      "password": "Password",
+      "logout": "Log out",
+      "signingOut": "Signing out…",
+      "logoutFailed": "Could not complete sign out. Please try again."
+    },
+    "sessions": {
+      "logoutOthers": "Logout all other sessions",
+      "revokeFailed": "Revoke failed",
+      "loadError": {
+        "title": "Could not load sessions",
+        "description": "We were unable to fetch your active sessions. Please try again later."
+      },
+      "currentSession": "Current Session",
+      "browser": "Browser",
+      "ipAddress": "IP address",
+      "login": "Login",
+      "lastSeen": "Last Seen",
+      "expires": "Expires",
+      "revoke": "Revoke",
+      "empty": "You have no active sessions.",
+      "unknownBrowser": "Unknown browser",
+      "unknownOs": "Unknown OS",
+      "errors": {
+        "unauthorized": "You are not authorized. Please sign in again.",
+        "sessionExpired": "Your session has expired. Please sign in again.",
+        "sessionRevoked": "Your session was revoked. Please sign in again.",
+        "validation": "Please check the entered values.",
+        "upstream": "Auth service returned an error. Please try again later.",
+        "unavailable": "The sessions service is unavailable. Please try again.",
+        "network": "Network error. Please check your connection and try again.",
+        "generic": "Something went wrong. Please try again later.",
+        "revoke": "Could not revoke the session. Please try again."
+      }
+    },
+    "password": {
+      "title": "Password",
+      "description": "Update your account password",
+      "localPasswordUnavailable": "Local password changes are unavailable for accounts without a local password.",
+      "update": "Update password",
+      "modal": {
+        "title": "Update password",
+        "changeFailed": "Password change failed"
+      },
+      "fields": {
+        "current": "Current password",
+        "currentPlaceholder": "Enter your current password",
+        "new": "New password",
+        "confirm": "Confirm new password",
+        "confirmPlaceholder": "Re-enter your new password",
+        "authenticationCode": "Authentication code",
+        "backupCode": "Backup code"
+      },
+      "requirements": {
+        "label": "Password requirements",
+        "minimumLength": "At least 8 characters",
+        "uppercase": "At least one uppercase letter"
+      },
+      "actions": {
+        "showCurrent": "Show current password",
+        "hideCurrent": "Hide current password",
+        "showNew": "Show new password",
+        "hideNew": "Hide new password",
+        "showConfirm": "Show confirmation password",
+        "hideConfirm": "Hide confirmation password",
+        "useBackupCode": "Use a backup code",
+        "useAuthenticatorCode": "Use an authenticator code instead",
+        "cancel": "Cancel",
+        "save": "Save"
+      },
+      "errors": {
+        "currentRequired": "Current password is required.",
+        "newRequired": "New password is required.",
+        "minimumLength": "New password must be at least 8 characters.",
+        "uppercase": "New password must include an uppercase letter.",
+        "confirmRequired": "Please confirm your new password.",
+        "mismatch": "Passwords do not match.",
+        "authenticationCode": "Enter a 6-digit authentication code.",
+        "backupCode": "Enter a 10-character backup code.",
+        "changeFailed": "Could not change password. Please try again.",
+        "unauthorized": "You are not authorized. Please sign in again.",
+        "sessionExpired": "Your session has expired. Please sign in again.",
+        "sessionRevoked": "Your session was revoked. Please sign in again.",
+        "validation": "Please check the entered values.",
+        "upstream": "Auth service returned an error. Please try again later.",
+        "network": "Network error. Please check your connection and try again.",
+        "generic": "Something went wrong. Please try again later."
+      },
+      "toasts": {
+        "changed": "Password changed",
+        "changeFailed": "Could not change password"
+      }
+    }
+  }
+}

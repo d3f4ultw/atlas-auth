@@ -1,0 +1,466 @@
+{
+  "dashboardSidebar": {
+    "title": "Navegación",
+    "description": "Navegación principal de la cuenta"
+  },
+  "common": {
+    "retry": "Reintentar"
+  },
+  "settings": {
+    "displayName": {
+      "label": "Nombre visible",
+      "placeholder": "Tu nombre visible",
+      "modal": {
+        "title": "Actualizar nombre visible"
+      },
+      "actions": {
+        "update": "Actualizar nombre",
+        "cancel": "Cancelar",
+        "save": "Guardar"
+      },
+      "toasts": {
+        "updated": "Nombre visible actualizado"
+      },
+      "errors": {
+        "loadTitle": "No se pudo cargar el perfil de la aplicación",
+        "loadDescription": "No pudimos cargar el perfil de la aplicación. Inténtalo de nuevo más tarde.",
+        "saveTitle": "No se pudo guardar",
+        "saveDescription": "No se pudo guardar el perfil. Inténtalo de nuevo.",
+        "updateTitle": "No se pudo actualizar el nombre visible"
+      }
+    },
+    "preferences": {
+      "saveFailed": "No se pudo guardar"
+    },
+    "errors": {
+      "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
+      "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
+      "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
+      "validation": "Revisa los datos ingresados.",
+      "serviceUnavailable": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
+      "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+      "generic": "Ocurrió un error. Inténtalo de nuevo más tarde.",
+      "profileLoadTitle": "No se pudo cargar el perfil",
+      "profileLoadDescription": "No pudimos obtener tu perfil. Inténtalo de nuevo más tarde.",
+      "preferencesLoadTitle": "No se pudieron cargar las preferencias",
+      "preferencesLoadDescription": "No pudimos cargar tus preferencias. Inténtalo de nuevo más tarde.",
+      "profileUnavailableTitle": "Perfil no disponible",
+      "profileUnavailableDescription": "No se pudo cargar la información de tu perfil."
+    },
+    "language": {
+      "label": "Idioma",
+      "placeholder": "Selecciona un idioma",
+      "english": "Inglés",
+      "spanish": "Español",
+      "toasts": {
+        "updated": "Idioma actualizado"
+      },
+      "errors": {
+        "saveDescription": "No se pudo guardar el idioma. Inténtalo de nuevo.",
+        "updateTitle": "No se pudo actualizar el idioma"
+      }
+    },
+    "appearance": {
+      "label": "Apariencia",
+      "system": "Sistema",
+      "light": "Claro",
+      "dark": "Oscuro",
+      "toasts": {
+        "updated": "Apariencia actualizada"
+      },
+      "errors": {
+        "saveDescription": "No se pudo guardar la apariencia. Inténtalo de nuevo.",
+        "updateTitle": "No se pudo actualizar la apariencia"
+      }
+    },
+    "timezone": {
+      "label": "Zona horaria",
+      "placeholder": "Selecciona una zona horaria",
+      "auto": "Automático",
+      "mexicoCity": "Ciudad de México",
+      "newYork": "Nueva York",
+      "toasts": {
+        "updated": "Zona horaria actualizada"
+      },
+      "errors": {
+        "saveDescription": "No se pudo guardar la zona horaria. Inténtalo de nuevo.",
+        "updateTitle": "No se pudo actualizar la zona horaria"
+      }
+    }
+  },
+  "auth": {
+    "or": "o",
+    "fields": {
+      "email": "Correo electrónico",
+      "emailPlaceholder": "Escribe tu correo",
+      "password": "Contraseña"
+    },
+    "actions": {
+      "showPassword": "Mostrar contraseña",
+      "hidePassword": "Ocultar contraseña"
+    },
+    "passwordRequirements": {
+      "label": "Requisitos de la contraseña",
+      "minimumLength": "Al menos 8 caracteres",
+      "uppercase": "Al menos una letra mayúscula"
+    },
+    "login": {
+      "welcomeBack": "Te damos la bienvenida",
+      "title": "Inicia sesión en tu cuenta",
+      "continueWithGoogle": "Continuar con Google",
+      "forgotPassword": "¿Olvidaste tu contraseña?",
+      "submit": "Iniciar sesión",
+      "newAccount": "¿No tienes una cuenta?",
+      "createAccount": "Crear cuenta",
+      "signingIn": "Iniciando sesión...",
+      "registered": "Solicitud de registro recibida. Si ya tienes una cuenta, inicia sesión a continuación.",
+      "resetSuccess": "La contraseña se ha restablecido correctamente. Inicia sesión con tu nueva contraseña.",
+      "errors": {
+        "oauthAccountConflict": "Ya existe una cuenta con este correo. Inicia sesión con tu contraseña.",
+        "oauth": "No se pudo iniciar sesión con Google. Inténtalo de nuevo.",
+        "invalidCredentials": "El correo o la contraseña no son válidos.",
+        "validation": "Revisa tus datos e inténtalo de nuevo.",
+        "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
+        "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
+        "challengeInvalid": "No se pudo completar la verificación. Inténtalo de nuevo.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    },
+    "register": {
+      "back": "Volver",
+      "backToLogin": "Volver al inicio de sesión",
+      "getStarted": "Comienza ahora",
+      "title": "Crea tu cuenta",
+      "name": "Nombre",
+      "namePlaceholder": "Tu nombre",
+      "signUpWithGoogle": "Registrarse con Google",
+      "submit": "Crear cuenta",
+      "success": "Solicitud recibida. Revisa tu correo para continuar o inicia sesión si ya tienes una cuenta.",
+      "errors": {
+        "invalidCredentials": "El correo o la contraseña no son válidos.",
+        "validation": "Revisa tus datos e inténtalo de nuevo.",
+        "sessionExpired": "Tu sesión expiró.",
+        "sessionRevoked": "Tu sesión fue revocada.",
+        "challengeInvalid": "No se pudo completar la verificación.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    },
+    "forgotPassword": {
+      "back": "Volver",
+      "backToLogin": "Volver al inicio de sesión",
+      "eyebrow": "Recuperación de contraseña",
+      "title": "Restablece tu contraseña",
+      "description": "Escribe tu correo y te enviaremos un código de verificación.",
+      "submit": "Enviar código",
+      "codeSent": "Se ha enviado un código para restablecer la contraseña.",
+      "errors": {
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "tooManyRequests": "Demasiadas solicitudes. Inténtalo de nuevo más tarde.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    },
+    "resetPassword": {
+      "titleCode": "Revisa tu correo",
+      "titlePassword": "Establece nueva contraseña",
+      "codeSentTo": "Enviamos un código a {email}",
+      "codeLabel": "Código de verificación",
+      "codePlaceholder": "00000000",
+      "continue": "Continuar",
+      "newPasswordLabel": "Nueva contraseña",
+      "confirmPasswordLabel": "Confirmar nueva contraseña",
+      "submit": "Restablecer contraseña",
+      "signIn": "Iniciar sesión",
+      "resendCode": "Reenviar código",
+      "resendCodeIn": "Reenviar código en {time}",
+      "codeResent": "Código reenviado. Revisa tu correo.",
+      "errors": {
+        "invalidCode": "Código no válido. Inténtalo de nuevo.",
+        "expiredCode": "El código no es válido o ha expirado. Solicita uno nuevo.",
+        "weakPassword": "La contraseña debe tener al menos 8 caracteres, mayúsculas, minúsculas y un número.",
+        "passwordsDontMatch": "Las contraseñas no coinciden.",
+        "tooManyRequests": "Demasiadas solicitudes. Inténtalo de nuevo más tarde.",
+        "maxRequestsReached": "Alcanzaste el máximo de solicitudes. Inténtalo de nuevo en 20 minutos.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    },
+    "twoFactorChallenge": {
+      "eyebrow": "Verificación de cuenta",
+      "title": "Autenticación de dos factores",
+      "signingIn": "Iniciando sesión…",
+      "checkingAuthentication": "Verificando autenticación…",
+      "authenticator": {
+        "label": "Código de autenticación",
+        "description": "Introduce el código de 6 dígitos de tu aplicación de autenticación.",
+        "placeholder": "000000"
+      },
+      "recovery": {
+        "label": "Código de recuperación",
+        "description": "Introduce uno de tus códigos de recuperación de un solo uso.",
+        "placeholder": "ABCDEFGHIJ"
+      },
+      "actions": {
+        "useRecoveryCode": "Usar un código de recuperación",
+        "useAuthenticatorCode": "Usar un código de autenticación",
+        "verify": "Verificar",
+        "verifying": "Verificando…",
+        "backToLogin": "Volver al inicio de sesión"
+      },
+      "errors": {
+        "invalidCode": "El código no es válido. Inténtalo de nuevo.",
+        "invalidRecoveryCode": "Este código de recuperación no es válido o ya se usó. Prueba con otro código.",
+        "expired": "El desafío expiró.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "connectionError": "No pudimos verificar el estado de autenticación. Inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    },
+    "emailVerification": {
+      "eyebrow": "Verificación de correo",
+      "title": "Revisa tu correo",
+      "description": "Ingresa el código de verificación de 8 caracteres enviado a tu correo.",
+      "checkingAuthentication": "Verificando autenticación…",
+      "codeLabel": "Código de verificación",
+      "codePlaceholder": "00000000",
+      "signingIn": "Iniciando sesión…",
+      "actions": {
+        "verify": "Verificar",
+        "verifying": "Verificando…",
+        "backToLogin": "Volver al inicio de sesión",
+        "resendCode": "Reenviar código",
+        "resendingCode": "Reenviando código",
+        "resendCodeIn": "Reenviar código en {time}",
+        "retry": "Reintentar"
+      },
+      "codeResent": "Código reenviado. Revisa tu correo.",
+      "errors": {
+        "invalidCode": "El código no es válido. Inténtalo de nuevo.",
+        "expiredChallenge": "Este enlace de verificación ha expirado. Inicia sesión de nuevo.",
+        "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde.",
+        "resendLimitReached": "Alcanzaste el límite de reenvíos. Usa el último código recibido o inicia sesión de nuevo.",
+        "accountLimitReached": "Límite temporal de reenvíos alcanzado. Has recibido el número máximo de códigos de verificación por ahora. Inténtalo de nuevo más tarde o usa el último código que recibiste.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      }
+    }
+  },
+  "profile": {
+    "authentication": {
+      "title": "Autenticación de dos factores",
+      "description": "Usa una aplicación de autenticación para añadir una capa extra de seguridad al iniciar sesión.",
+      "add": "Añadir",
+      "delete": "Eliminar",
+      "twoFactor": {
+        "back": "Volver a Autenticación",
+        "loading": {
+          "finishingSetup": "Finalizando configuración…",
+          "updatingSettings": "Actualizando ajustes de seguridad…"
+        },
+        "enable": {
+          "title": "Activar autenticación de dos factores",
+          "description": "Configura una aplicación de autenticación para generar códigos de verificación al iniciar sesión.",
+          "starting": "Iniciando configuración…"
+        },
+        "setup": {
+          "title": "Configura tu aplicación de autenticación",
+          "description": "Sigue estos pasos para vincular tu dispositivo y preparar la verificación de la cuenta.",
+          "qrAlt": "Código QR para la aplicación de autenticación",
+          "qrUnavailable": "Código QR no disponible",
+          "manual": {
+            "title": "Configuración manual",
+            "description": "Si no puedes escanear el código QR, copia esta clave secreta en tu aplicación de autenticación."
+          },
+          "steps": {
+            "install": {
+              "title": "Instala una aplicación de autenticación",
+              "description": "Usa Google Authenticator, 1Password, Authy o cualquier aplicación TOTP."
+            },
+            "scan": {
+              "title": "Escanea el código QR",
+              "description": "Abre la aplicación y escanea el panel QR."
+            },
+            "verify": {
+              "title": "Introduce el código de verificación",
+              "description": "Usa el código de 6 dígitos de abajo para terminar la configuración."
+            }
+          }
+        },
+        "verify": {
+          "title": "Verifica la configuración",
+          "description": "Introduce el código de 6 dígitos de tu aplicación de autenticación para finalizar la activación.",
+          "codeLabel": "Código de verificación"
+        },
+        "recovery": {
+          "title": "Códigos de recuperación",
+          "saveTitle": "Guarda estos códigos de recuperación",
+          "saveDescription": "Cada código se puede usar una vez para recuperar el acceso si pierdes tu dispositivo de autenticación. Guárdalos en un lugar seguro: no se volverán a mostrar.",
+          "copyAll": "Copiar todos los códigos",
+          "saved": "Ya guardé estos códigos"
+        },
+        "management": {
+          "description": "Administra tu aplicación de autenticación, los códigos de recuperación o desactiva la autenticación de dos factores.",
+          "status": "Estado",
+          "enabled": "Activada",
+          "enrolledSince": "Activada desde",
+          "recoveryCodes": "Códigos de recuperación",
+          "remaining": "{count} restantes"
+        },
+        "fields": {
+          "authenticatorCode": "Código de autenticación",
+          "backupCode": "Código de respaldo",
+          "password": "Contraseña",
+          "passwordPlaceholder": "La contraseña de tu cuenta"
+        },
+        "actions": {
+          "copy": "Copiar",
+          "verify": "Verificar",
+          "cancel": "Cancelar",
+          "cancelEnrollment": "Cancelar configuración",
+          "useBackupCode": "Usar un código de respaldo",
+          "useAuthenticatorCode": "Usar un código de autenticación"
+        },
+        "disable": {
+          "title": "Desactivar autenticación de dos factores",
+          "action": "Desactivar autenticación de dos factores",
+          "warningTitle": "Esto eliminará la capa adicional de seguridad de tu cuenta.",
+          "warningDescription": "Necesitarás verificar tu identidad para continuar."
+        },
+        "regenerate": {
+          "title": "Regenerar códigos de recuperación",
+          "action": "Regenerar",
+          "warningTitle": "Tus códigos de recuperación actuales quedarán invalidados.",
+          "warningDescription": "Esta acción no se puede deshacer. Recibirás un nuevo conjunto de códigos."
+        },
+        "errors": {
+          "statusTitle": "No se pudo cargar el estado de 2FA",
+          "statusDescription": "No pudimos obtener el estado de tu autenticación de dos factores. Inténtalo de nuevo más tarde.",
+          "enrollmentFailed": "No se pudo completar la configuración",
+          "verificationFailed": "No se pudo verificar el código",
+          "disableTitle": "No se pudo desactivar",
+          "startEnrollment": "No se pudo iniciar la configuración. Inténtalo de nuevo.",
+          "invalidCode": "El código no es válido. Revísalo e inténtalo de nuevo.",
+          "disableFailed": "No se pudo desactivar 2FA. Revisa el código e inténtalo de nuevo.",
+          "qrGeneration": "No se pudo generar el código QR. Usa la clave secreta de abajo.",
+          "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
+          "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
+          "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
+          "validation": "Revisa los datos ingresados.",
+          "serviceUnavailable": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+        },
+        "toasts": {
+          "enabled": "Autenticación de dos factores activada",
+          "disabled": "Autenticación de dos factores desactivada",
+          "recoveryRegenerated": "Códigos de recuperación regenerados",
+          "recoveryCopied": "Códigos de recuperación copiados al portapapeles",
+          "copyFailed": "No se pudo copiar al portapapeles",
+          "secretCopied": "Clave secreta copiada al portapapeles",
+          "secretCopyFailed": "No se pudo copiar la clave secreta"
+        }
+      }
+    },
+    "navigation": {
+      "dashboard": "Panel",
+      "profile": "Perfil",
+      "settings": "Configuración",
+      "authentication": "Autenticación",
+      "sessions": "Sesiones",
+      "password": "Contraseña",
+      "logout": "Cerrar sesión",
+      "signingOut": "Cerrando sesión…",
+      "logoutFailed": "No se pudo cerrar la sesión. Inténtalo de nuevo."
+    },
+    "sessions": {
+      "logoutOthers": "Cerrar las demás sesiones",
+      "revokeFailed": "No se pudo revocar la sesión",
+      "loadError": {
+        "title": "No se pudieron cargar las sesiones",
+        "description": "No pudimos obtener tus sesiones activas. Inténtalo de nuevo más tarde."
+      },
+      "currentSession": "Sesión actual",
+      "browser": "Navegador",
+      "ipAddress": "Dirección IP",
+      "login": "Inicio de sesión",
+      "lastSeen": "Última actividad",
+      "expires": "Vence",
+      "revoke": "Revocar",
+      "empty": "No tienes sesiones activas.",
+      "unknownBrowser": "Navegador desconocido",
+      "unknownOs": "Sistema operativo desconocido",
+      "errors": {
+        "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
+        "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
+        "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
+        "validation": "Revisa los datos ingresados.",
+        "upstream": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
+        "unavailable": "El servicio de sesiones no está disponible. Inténtalo de nuevo.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde.",
+        "revoke": "No se pudo revocar la sesión. Inténtalo de nuevo."
+      }
+    },
+    "password": {
+      "title": "Contraseña",
+      "description": "Actualiza la contraseña de tu cuenta",
+      "localPasswordUnavailable": "No puedes cambiar la contraseña porque esta cuenta no tiene una contraseña local.",
+      "update": "Actualizar contraseña",
+      "modal": {
+        "title": "Actualizar contraseña",
+        "changeFailed": "No se pudo cambiar la contraseña"
+      },
+      "fields": {
+        "current": "Contraseña actual",
+        "currentPlaceholder": "Escribe tu contraseña actual",
+        "new": "Nueva contraseña",
+        "confirm": "Confirma la nueva contraseña",
+        "confirmPlaceholder": "Vuelve a escribir la nueva contraseña",
+        "authenticationCode": "Código de autenticación",
+        "backupCode": "Código de respaldo"
+      },
+      "requirements": {
+        "label": "Requisitos de la contraseña",
+        "minimumLength": "Al menos 8 caracteres",
+        "uppercase": "Al menos una letra mayúscula"
+      },
+      "actions": {
+        "showCurrent": "Mostrar contraseña actual",
+        "hideCurrent": "Ocultar contraseña actual",
+        "showNew": "Mostrar nueva contraseña",
+        "hideNew": "Ocultar nueva contraseña",
+        "showConfirm": "Mostrar confirmación de contraseña",
+        "hideConfirm": "Ocultar confirmación de contraseña",
+        "useBackupCode": "Usar un código de respaldo",
+        "useAuthenticatorCode": "Usar un código de autenticación",
+        "cancel": "Cancelar",
+        "save": "Guardar"
+      },
+      "errors": {
+        "currentRequired": "La contraseña actual es obligatoria.",
+        "newRequired": "La nueva contraseña es obligatoria.",
+        "minimumLength": "La nueva contraseña debe tener al menos 8 caracteres.",
+        "uppercase": "La nueva contraseña debe incluir una letra mayúscula.",
+        "confirmRequired": "Confirma tu nueva contraseña.",
+        "mismatch": "Las contraseñas no coinciden.",
+        "authenticationCode": "Escribe un código de autenticación de 6 dígitos.",
+        "backupCode": "Escribe un código de respaldo de 10 caracteres.",
+        "changeFailed": "No se pudo cambiar la contraseña. Inténtalo de nuevo.",
+        "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
+        "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
+        "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
+        "validation": "Revisa los datos ingresados.",
+        "upstream": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
+        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+      },
+      "toasts": {
+        "changed": "Contraseña actualizada",
+        "changeFailed": "No se pudo actualizar la contraseña"
+      }
+    }
+  }
+}

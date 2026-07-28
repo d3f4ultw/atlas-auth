@@ -1,0 +1,182 @@
+//! Entry point for the `advanced-auth-api` binary.
+//!
+//! The boot sequence is:
+//!
+//! 1. Load `.env` (if present) so `std::env::var` sees local overrides.
+//! 2. Initialise `tracing` with an `EnvFilter` driven by `RUST_LOG`.
+//! 3. Parse the process environment into a typed [`AppConfig`].
+//! 4. Build the [`AppState`] and call [`api::build_app`].
+//! 5. Bind `tokio::net::TcpListener` to the configured host/port and
+//!    hand the listener to `axum::serve`.
+//!
+//! The binary is intentionally thin: every cross-cutting concern lives
+//! in `lib.rs` so the same router can be exercised from integration
+//! tests without re-implementing the boot sequence.
+
+use anyhow::Context;
+use tracing_subscriber::EnvFilter;
+
+use api::{
+    build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Ignore the "no .env file" case so production boots (where env
+    // vars are injected by the orchestrator) do not warn or fail.
+    let _ = dotenvy::dotenv();
+
+    // `RUST_LOG` controls the filter; `info` is the default if unset so
+    // a freshly-cloned repo still produces useful output.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(true)
+        .init();
+
+    let config = AppConfig::from_env().context("failed to load application configuration")?;
+    config
+        .validate_production()
+        .context("production secret validation failed")?;
+    let bind_addr = config.bind_addr();
+
+    tracing::info!(
+        env = %config.app_env,
+        host = %config.app_host,
+        port = config.app_port,
+        "starting advanced-auth-api"
+    );
+
+    // The pool is built eagerly so a misconfigured `DATABASE_URL`
+    // surfaces immediately at boot rather than on the first request.
+    // The URL itself is intentionally not logged — it can carry
+    // credentials in the password segment.
+    let pool = db::create_pool(&config.database_url)
+        .await
+        .context("failed to connect to PostgreSQL — check DATABASE_URL")?;
+
+    let oauth_client = reqwest::Client::new();
+
+    // ── Google OAuth boot validation ─────────────────────────────
+    //
+    // When Google OAuth is enabled, fail fast at boot if any
+    // required credential is missing — silent misconfiguration in
+    // production is worse than a loud crash.
+    if config.google_oauth_enabled {
+        if config.google_client_id.is_empty() {
+            anyhow::bail!(
+                "GOOGLE_OAUTH_ENABLED=true but GOOGLE_CLIENT_ID is empty. \
+                 Set GOOGLE_CLIENT_ID in your environment."
+            );
+        }
+        if config.google_client_secret.is_empty() {
+            anyhow::bail!(
+                "GOOGLE_OAUTH_ENABLED=true but GOOGLE_CLIENT_SECRET is empty. \
+                 Set GOOGLE_CLIENT_SECRET in your environment."
+            );
+        }
+        if config.google_oauth_redirect_url.is_empty() {
+            anyhow::bail!(
+                "GOOGLE_OAUTH_ENABLED=true but GOOGLE_OAUTH_REDIRECT_URL is empty. \
+                 Set GOOGLE_OAUTH_REDIRECT_URL in your environment."
+            );
+        }
+        tracing::info!("Google OAuth is enabled");
+    } else {
+        tracing::info!(
+            "Google OAuth is disabled (GOOGLE_OAUTH_ENABLED=false) — endpoints will return 400"
+        );
+    };
+
+    // ── Email provider boot validation ───────────────────────────
+    //
+    // `EMAIL_PROVIDER=log` writes verification codes to the tracing
+    // output — acceptable in development, never in production.
+    // Misconfigured `log`/`smtp` providers fail fast here (via
+    // `DynEmailSender::from_config`) rather than on the first send.
+    if config.email_provider == "log" && config.app_env == "production" {
+        anyhow::bail!(
+            "EMAIL_PROVIDER=log is not allowed when APP_ENV=production — \
+             verification codes would be written to logs. \
+             Use EMAIL_PROVIDER=smtp (or disabled)."
+        );
+    }
+    let email_sender = DynEmailSender::from_config(&config).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid email configuration (EMAIL_PROVIDER={}): {err}",
+            config.email_provider
+        )
+    })?;
+    tracing::info!(
+        provider = %config.email_provider,
+        "email delivery provider initialised"
+    );
+
+    // ── Redis (optional) ─────────────────────────────────────────
+    //
+    // Initialise Redis only when explicitly enabled. When set but
+    // unreachable the boot fails fast with a clear error — silently
+    // ignoring a broken Redis that was explicitly requested would
+    // hide a production misconfiguration behind a false sense of
+    // health.
+    let redis_client = if config.redis_enabled {
+        tracing::info!(
+            redis_connect_timeout_ms = config.redis_connect_timeout_ms,
+            "initialising Redis (REDIS_ENABLED=true)"
+        );
+        match redis::init_redis_client(&config.redis_url, config.redis_connect_timeout_ms).await {
+            Ok(client) => {
+                tracing::info!("Redis connected");
+                // Best-effort ping to confirm the connection is healthy.
+                // MultiplexedConnection::new_with_config succeeds even if the
+                // handshake is deferred, so an explicit PING catches a truly
+                // dead server before we hand the client to the router.
+                let mut ping_client = client.clone();
+                match redis::ping(&mut ping_client).await {
+                    Ok(()) => tracing::info!("Redis PING ok"),
+                    Err(err) => {
+                        tracing::error!(%err, "Redis PING failed after connection");
+                        anyhow::bail!(
+                            "Redis connected but PING failed — check REDIS_URL and server health"
+                        );
+                    }
+                }
+                Some(client)
+            }
+            Err(err) => {
+                // The Redis URL is intentionally not logged — it can carry
+                // a password in the URL segment. The error message from
+                // redis-rs includes the host/port but not the password.
+                anyhow::bail!(
+                    "failed to connect to Redis (REDIS_ENABLED=true) — {err}. \
+                     Check REDIS_URL and ensure the server is reachable."
+                );
+            }
+        }
+    } else {
+        tracing::info!("Redis is disabled (REDIS_ENABLED=false) — skipping");
+        None
+    };
+
+    let state = AppState::new(config, pool, redis_client, oauth_client, email_sender);
+    let app = build_app(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
+
+    let local_addr = listener
+        .local_addr()
+        .context("listener has no local address")?;
+    tracing::info!(%local_addr, "listening");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .context("axum::serve terminated unexpectedly")?;
+
+    Ok(())
+}

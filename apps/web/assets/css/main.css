@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@import "@nuxt/ui";
+
+/* ===========================================================
+   Design tokens — single source of truth for the surfaces,
+   foreground tones, rose accent, borders, and form controls.
+   Every utility class used by templates resolves to one of
+   the variables declared here.
+   =========================================================== */
+@theme {
+  /* ─── Surfaces (5-step elevation scale) ──────────────── */
+  --color-background: oklch(0 0 0);            /* page base — pure black */
+  --color-surface: oklch(0.21 0.005 286);      /* cards / panels — gray for contrast */
+  --color-surface-hover: oklch(0.27 0.006 286);/* list rows, btn-ghost hover */
+  --color-overlay: oklch(0.30 0.006 286);      /* popovers, modals */
+  --color-sunken: oklch(0.13 0.005 286);       /* inputs, code blocks */
+
+  /* ─── Foreground (text + icons over the surfaces above) ─ */
+  --color-foreground: oklch(0.97 0.002 286);        /* primary text */
+  --color-foreground-muted: oklch(0.71 0.012 286);  /* secondary text */
+  --color-foreground-subtle: oklch(0.55 0.010 286); /* placeholders, hints */
+
+  /* ─── Accent (rose family — matches Nuxt UI `primary: rose`) ─ */
+  --color-accent: oklch(0.55 0.22 18);         /* rose-600  — main CTA */
+  --color-accent-hover: oklch(0.49 0.20 18);   /* rose-700  — hover   */
+  --color-accent-active: oklch(0.43 0.19 18);  /* rose-800  — press   */
+  --color-accent-muted: oklch(0.30 0.13 18);   /* rose-900  — soft bg */
+  --color-accent-soft: oklch(0.55 0.22 18 / 0.15); /* translucent ring */
+
+  /* ─── Borders + form controls ─────────────────────── */
+  --color-border: oklch(0.30 0.005 286 / 100%);
+  --color-border-subtle: oklch(0.30 0.005 286 / 60%);
+  --color-input-bg: var(--color-sunken);
+  --color-input-border: oklch(0.35 0.006 286);
+  --color-input-focus: var(--color-accent);
+
+  /* ─── Status colors (AA against surface) ──────────── */
+  --color-success: oklch(0.72 0.18 145);
+  --color-warning: oklch(0.78 0.16 75);
+  --color-error: oklch(0.66 0.22 25);
+
+  /* ─── Shadows ─────────────────────────────────────── */
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.20),
+                 0 1px 3px 0 rgb(0 0 0 / 0.15);
+  --shadow-card-hover: 0 4px 16px -4px rgb(0 0 0 / 0.30),
+                       0 1px 2px 0 rgb(0 0 0 / 0.20);
+  --shadow-cta: 0 1px 2px 0 rgb(0 0 0 / 0.30),
+                0 4px 12px -2px rgb(225 29 72 / 0.25);
+
+  /* ─── Radii ───────────────────────────────────────── */
+  --radius-card: 1rem;       /* cards, large panels */
+  --radius-control: 0.625rem;/* inputs, buttons */
+
+  /* ─── Focus ring ──────────────────────────────────── */
+  --ring-width: 2px;
+  --ring-offset: 2px;
+
+  /* ─── Motion ──────────────────────────────────────── */
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ────────────────────────────────────────────────────────
+   Light mode — only tokens that meaningfully differ from
+   the dark default are overridden. The hardcoded palettes of
+   .btn-cream and .btn-dark-secondary keep their identity in
+   both themes.
+   ──────────────────────────────────────────────────────── */
+:root[data-theme='light'] {
+  --color-background: oklch(0.99 0.002 286);
+  --color-surface: oklch(0.97 0.003 286);
+  --color-surface-hover: oklch(0.94 0.005 286);
+  --color-overlay: oklch(0.92 0.005 286);
+  --color-sunken: oklch(0.96 0.003 286);
+
+  --color-foreground: oklch(0.20 0.005 286);
+  --color-foreground-muted: oklch(0.46 0.010 286);
+  --color-foreground-subtle: oklch(0.62 0.010 286);
+
+  --color-border: oklch(0.86 0.005 286);
+  --color-border-subtle: oklch(0.86 0.005 286 / 60%);
+  --color-input-bg: var(--color-sunken);
+  --color-input-border: oklch(0.84 0.006 286);
+  --color-input-focus: var(--color-accent);
+
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.05),
+                 0 1px 3px 0 rgb(0 0 0 / 0.04);
+  --shadow-card-hover: 0 4px 16px -4px rgb(0 0 0 / 0.10),
+                       0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --shadow-cta: 0 1px 2px 0 rgb(0 0 0 / 0.06),
+                0 4px 12px -2px rgb(225 29 72 / 0.20);
+}

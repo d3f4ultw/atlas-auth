@@ -1,0 +1,117 @@
+# ─────────────────────────────────────────────────────────────
+# Dependencies
+# ─────────────────────────────────────────────────────────────
+node_modules/
+.pnpm-store/
+.eslintcache
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# ─────────────────────────────────────────────────────────────
+# Nuxt / Vue
+# ─────────────────────────────────────────────────────────────
+.nuxt/
+.output/
+.data/
+.cache/
+.nitro/
+dist/
+
+# ─────────────────────────────────────────────────────────────
+# Local tooling / browser captures
+# ─────────────────────────────────────────────────────────────
+.codegraph/
+/.omo/
+.playwright-cli/
+playwright-report/
+blob-report/
+test-results/
+
+# Project documentation excluded from the source repository
+/docs/
+/AGENTS.md
+/authserver-rate-limiting-operational-note.md
+
+# ─────────────────────────────────────────────────────────────
+# Rust
+# ─────────────────────────────────────────────────────────────
+target/
+**/*.rs.bk
+# Cargo.lock is intentionally tracked for the application.
+
+# ─────────────────────────────────────────────────────────────
+# Environment & secrets
+# ─────────────────────────────────────────────────────────────
+.env
+.env.*
+.env.local
+.env.*.local
+.envrc
+*.env
+*.env.*
+!/.env
+!.env.example
+!**/.env.example
+**/.env *
+*.secret
+*.secrets
+secrets/
+credentials/
+
+# Private keys and local credential stores
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local database snapshots / files
+*.rdb
+*.sqlite
+*.sqlite3
+*.db
+
+# ─────────────────────────────────────────────────────────────
+# Editor / OS
+# ─────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+.idea/
+**/.claude/settings.local.json
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+*.bak
+*.backup
+
+# ─────────────────────────────────────────────────────────────
+# TypeScript
+# ─────────────────────────────────────────────────────────────
+*.tsbuildinfo
+
+# ─────────────────────────────────────────────────────────────
+# Test / Coverage
+# ─────────────────────────────────────────────────────────────
+coverage/
+.nyc_output/
+
+# ─────────────────────────────────────────────────────────────
+# Build artifacts
+# ─────────────────────────────────────────────────────────────
+build/
+tmp/
+temp/
+/EOF
+/apps/web/--port/
