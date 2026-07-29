@@ -2,7 +2,7 @@
  * Web DB — server-only PostgreSQL client.
  *
  * Exposes a singleton `pg.Pool` keyed on the `webDbUrl` runtime config value
- * (populated from `WEB_DATABASE_URL` in `apps/web/.env`). This module is
+ * (populated from `NUXT_WEB_DB_URL` in the environment). This module is
  * NEVER bundled for the browser — Nitro tree-shakes `server/` code from the
  * client bundle.
  *
@@ -46,12 +46,12 @@ let _pool: Pool | null = null
  * Returns the shared `pg.Pool` for the web database.
  *
  * The connection string is read from `useRuntimeConfig().webDbUrl`, which
- * maps to the `WEB_DATABASE_URL` environment variable. This function MUST
+ * maps to the `NUXT_WEB_DB_URL` environment variable. This function MUST
  * only be called during request handling (Nitro composables are only
  * available inside the request lifecycle).
  *
  * Throws a 500-level error if `webDbUrl` is empty — the deployer must
- * provide `WEB_DATABASE_URL` in the environment.
+ * provide `NUXT_WEB_DB_URL` in the environment.
  */
 export function getWebDb(): Pool {
   if (_pool) {

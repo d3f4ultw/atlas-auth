@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+
+# -----------------------------
+# Builder stage
+# -----------------------------
+FROM docker.io/library/rust:1.97.1-bookworm AS builder
+
+# Install build-time dependencies required for SQLx native-tls / OpenSSL.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        pkg-config \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /repo
+
+# Copy the API manifest and lockfile first so dependency fetching is cached.
+COPY apps/api/Cargo.toml apps/api/Cargo.toml
+COPY apps/api/Cargo.lock apps/api/Cargo.lock
+
+# Copy the binary entrypoint target so Cargo can resolve the manifest before fetching.
+COPY apps/api/src/main.rs apps/api/src/main.rs
+
+RUN cargo fetch --manifest-path apps/api/Cargo.toml
+
+# Copy the full API source and build the release binary.
+COPY apps/api/src apps/api/src
+
+RUN cargo build --release --manifest-path apps/api/Cargo.toml
+
+# -----------------------------
+# Runtime stage
+# -----------------------------
+FROM docker.io/library/debian:bookworm-slim
+
+# Install runtime TLS root certificates and OpenSSL shared library for SQLx native-tls.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create an explicit non-root user/group at UID/GID 1000.
+RUN groupadd --gid 1000 atlas \
+    && useradd --uid 1000 --gid atlas --shell /bin/false atlas
+
+WORKDIR /app
+
+# Copy only the compiled release binary from the builder stage.
+COPY --from=builder --chown=atlas:atlas /repo/apps/api/target/release/api /app/api
+
+USER atlas
+
+ENV APP_HOST=0.0.0.0 \
+    APP_PORT=3000 \
+    APP_ENV=production
+
+EXPOSE 3000
+
+ENTRYPOINT ["/app/api"]

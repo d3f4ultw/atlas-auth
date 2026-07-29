@@ -1,0 +1,58 @@
+# ─────────────────────────────────────────────────────────────
+# Container build context exclusions
+# ─────────────────────────────────────────────────────────────
+# Keep the build context small and secret-free. Local env files,
+# dependency stores, build outputs, and editor/OS metadata are
+# excluded. The production env example is explicitly re-included so
+# a downstream build step can optionally copy it as a template.
+# ─────────────────────────────────────────────────────────────
+
+# Git / CI metadata
+.git
+.github
+
+# Dependency stores
+node_modules
+**/node_modules
+.pnpm-store
+
+# Nuxt / Nitro / web build outputs
+.nuxt
+**/.nuxt
+.output
+**/.output
+.nitro
+dist
+.cache
+
+# Rust build artifacts
+target
+**/target
+
+# Logs
+*.log
+
+# Environment files (secrets)
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Test / coverage artifacts
+coverage
+test-results
+
+# Editor / OS
+.DS_Store
+.vscode
+.idea
+dump.rdb
+
+# Local workspace metadata
+.omo
+.codegraph
+.playwright-cli
+
+# Re-include the production env example so a Containerfile can
+# optionally copy it as a template. NEVER copy real .env files.
+!/.env.production.example
