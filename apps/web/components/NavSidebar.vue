@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from '@nuxt/ui'
+import { clearProfile } from '~/composables/useProfile'
 
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
@@ -116,13 +117,30 @@ function getLinks(state: 'collapsed' | 'expanded') {
 }
 
 // ─── Logout ─────────────────────────────────────────────
-// Wired to the existing frontend BFF helper. The Auth.js reactive
-// state is refreshed so the same tab picks up the cleared session
-// (sessionRefresh is disabled in nuxt.config.ts) before navigating
-// to /login. `isLoggingOut` guards against duplicate clicks and
-// surfaces a blocking completion state.
+// Logout is a single transaction with one navigation owner:
+//   1. BFF revoke (`useWebAuth().logout()`) terminates the upstream
+//      AuthServer refresh token. Pre-mapped BFF errors abort before
+//      any client-side cleanup so the user keeps the dashboard state.
+//   2. `useAuth().signOut({ redirect: false })` asks Sidebase to
+//      terminate the Auth.js session and clear the cookie. The
+//      wrapper internally calls `getSession()` (no double-fetch from
+//      here) and does NOT navigate, so the sidebar owns the redirect.
+//   3. Local profile / current-user cache and the shared
+//      `profile-navigation-has-password` state are invalidated so the
+//      next mount of any authenticated view re-fetches fresh data.
+//   4. `navigateTo('/login', { replace: true })` replaces the current
+//      route in history so the user does not return to the dashboard
+//      via the browser back button.
+//
+// `isLoggingOut` guards against duplicate clicks and surfaces a
+// blocking completion state. `startSigningOut()` / `finishSigningOut()`
+// continue to coordinate the overlay managed by `app.vue`. If Auth.js
+// `signOut` throws after BFF success, local profile state is still
+// cleared and the single replace-navigation fallback runs while the
+// existing translated `logoutFailed` signal is retained — the user is
+// never left on an authenticated dashboard.
 const { logout } = useWebAuth()
-const { refresh: refreshAuth, status } = useAuth()
+const { signOut } = useAuth()
 const { startSigningOut, finishSigningOut } = useLogoutTransition()
 const isLoggingOut = ref(false)
 const logoutError = ref<string | null>(null)
@@ -140,20 +158,60 @@ async function onLogout() {
   let isNavigatingToLogin = false
 
   try {
-    await logout()
-    await refreshAuth()
-
-    if (status.value !== 'unauthenticated') {
+    // BFF revoke first. Pre-mapped BFF errors propagate and abort before
+    // any client-side cleanup so the user keeps their existing dashboard
+    // state instead of seeing a misleading "logged out" screen.
+    try {
+      await logout()
+    } catch (err) {
       logoutError.value = t('profile.navigation.logoutFailed')
+      console.error('logout: BFF logout failed', err)
       return
     }
 
-    isNavigatingToLogin = true
-    await navigateTo('/login')
-  }
-  catch {
-    isNavigatingToLogin = false
-    logoutError.value = t('profile.navigation.logoutFailed')
+    // Auth.js session + cookie termination via Sidebase. With
+    // `redirect: false` the wrapper refreshes the local session via
+    // `getSession()` and does not navigate; the sidebar owns the
+    // redirect so it can guarantee exactly one replace-navigation.
+    let signOutFailed = false
+    try {
+      await signOut({ redirect: false })
+    } catch (err) {
+      // Auth.js cleanup failed after BFF success: do not leave the user
+      // on an authenticated dashboard. Record the failure and fall
+      // through to the common cleanup+navigate tail below, which still
+      // runs exactly once and still converts any thrown navigation into
+      // the existing translated failure signal.
+      logoutError.value = t('profile.navigation.logoutFailed')
+      console.error('logout: Auth.js signOut failed after BFF success', err)
+      signOutFailed = true
+    }
+
+    // Common tail: cache-only invalidation + shared-state reset +
+    // replace-navigation. Used by both the happy path and the
+    // signOut-failure fallback above. Any unexpected error from
+    // `clearProfile()`, the `useState` reset, or `navigateTo()` is
+    // converted to the existing translated `logoutFailed` signal and
+    // `isNavigatingToLogin` is reset so the outer `finally` runs
+    // `finishSigningOut()` — the transition overlay must not be
+    // stranded. No second `navigateTo` is attempted: a retry could
+    // race with the just-completed cleanup and would not give the
+    // user any new information.
+    try {
+      clearProfile()
+      useState<boolean | null>('profile-navigation-has-password').value = null
+      isNavigatingToLogin = true
+      await navigateTo('/login', { replace: true })
+    } catch (err) {
+      logoutError.value = t('profile.navigation.logoutFailed')
+      console.error(
+        signOutFailed
+          ? 'logout: cleanup or navigation failed after Auth.js signOut failure'
+          : 'logout: cleanup or navigation failed',
+        err,
+      )
+      isNavigatingToLogin = false
+    }
   }
   finally {
     if (!isNavigatingToLogin) {
