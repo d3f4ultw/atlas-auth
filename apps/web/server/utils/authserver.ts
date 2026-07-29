@@ -18,7 +18,7 @@ import { emitTiming } from '~/server/utils/timing'
 /**
  * Returns the AuthServer base URL from runtime config.
  * Server-only — never exposed to the browser.
- * Throws a 500 error if NUXT_AUTHSERVER_BASE_URL is not configured.
+ * Throws a 500 error if NUXT_AUTH_SERVER_BASE_URL is not configured.
  */
 export function getAuthServerBaseUrl(): string {
   const config = useRuntimeConfig()
@@ -27,7 +27,7 @@ export function getAuthServerBaseUrl(): string {
   if (!baseUrl) {
     throw createError({
       statusCode: 500,
-      statusMessage: 'NUXT_AUTHSERVER_BASE_URL is not configured',
+      statusMessage: 'NUXT_AUTH_SERVER_BASE_URL is not configured',
     })
   }
 

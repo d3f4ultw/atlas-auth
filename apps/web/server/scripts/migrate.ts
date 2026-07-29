@@ -3,7 +3,9 @@
  *
  * Run outside Nuxt (via `tsx`) with a direct `pg.Pool` so we don't depend
  * on Nuxt runtime config or Nitro auto-imports. The connection string comes
- * from `process.env.WEB_DATABASE_URL`.
+ * from `process.env.NUXT_WEB_DB_URL` (the canonical Nuxt runtime name used
+ * by `.env.production`), falling back to the legacy `WEB_DATABASE_URL` for
+ * older local `.env` files.
  *
  * Usage:
  *   pnpm --filter web db:migrate          # apply pending migrations
@@ -197,11 +199,12 @@ async function migrateDown(pool: Pool): Promise<void> {
 // ─── Entry point ───────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const connectionString = process.env.WEB_DATABASE_URL
+  const connectionString =
+    process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL
 
   if (!connectionString) {
     console.error(
-      'WEB_DATABASE_URL is not set. Set it to your PostgreSQL connection string.'
+      'NUXT_WEB_DB_URL is not set. Set it to your PostgreSQL connection string.'
     )
     process.exit(1)
   }

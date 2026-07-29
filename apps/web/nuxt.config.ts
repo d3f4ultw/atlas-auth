@@ -71,11 +71,21 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
-    // Server-only values are read from the environment.
-    apiBaseUrl: process.env.API_BASE_URL || '',
-    authServerBaseUrl: process.env.NUXT_AUTHSERVER_BASE_URL || '',
+    // Server-only values. In production, Nuxt ONLY applies runtime overrides
+    // from `NUXT_`-prefixed environment variables that match these keys
+    // (camelCase -> UPPER_SNAKE): NUXT_API_BASE_URL, NUXT_AUTH_SERVER_BASE_URL,
+    // NUXT_SECRET, NUXT_WEB_DB_URL. Those canonical names are provided by
+    // `.env.production` / the container environment — see
+    // `.env.production.example`.
+    //
+    // The `process.env` expressions below are build/dev-time defaults only.
+    // The non-canonical names (API_BASE_URL, NUXT_AUTHSERVER_BASE_URL,
+    // WEB_DATABASE_URL) are legacy development fallbacks for existing local
+    // `.env` files; production must use the canonical `NUXT_*` names.
+    apiBaseUrl: process.env.NUXT_API_BASE_URL || process.env.API_BASE_URL || '',
+    authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
     secret: process.env.NUXT_SECRET || '',
-    webDbUrl: process.env.WEB_DATABASE_URL || '',
+    webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
     // Public values are exposed to the browser.
     public: {
       appName: process.env.NUXT_PUBLIC_APP_NAME || 'AdvancedAuth',
