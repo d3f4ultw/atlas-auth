@@ -12,10 +12,6 @@ services:
       PORT: "3001"
       NITRO_HOST: 0.0.0.0
       NITRO_PORT: "3001"
-      # NUXT_API_BASE_URL, NUXT_AUTH_SERVER_BASE_URL, and NUXT_WEB_DB_URL are
-      # intentionally NOT set here: they come from .env.production (see
-      # .env.production.example) so the template stays the single source of
-      # truth and Compose never duplicates/conflicts with it.
     ports:
       - "127.0.0.1:3001:3001"
     restart: unless-stopped
@@ -23,15 +19,15 @@ services:
       - atlas-auth-demo-network
     healthcheck:
       test:
-        - CMD
-        - node
-        - "-e"
-        - "fetch('http://127.0.0.1:3001/api/health').then(r => r.ok ? process.exit(0) : process.exit(1)).catch(() => process.exit(1))"
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3001/api/health')
+          .then(r => process.exit(r.ok ? 0 : 1))
+          .catch(() => process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
-      start_interval: 5s
 
   api:
     container_name: atlas-auth-demo-api
@@ -41,7 +37,7 @@ services:
       dockerfile: Containerfile.api
     env_file: .env.production
     environment:
-      APP_ENV: production
+      APP_ENV: development
       APP_HOST: 0.0.0.0
       APP_PORT: "3000"
       REDIS_ENABLED: "false"
