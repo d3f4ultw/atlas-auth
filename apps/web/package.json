@@ -12,7 +12,8 @@
     "typecheck": "nuxt typecheck",
     "lint": "eslint .",
     "db:migrate": "pnpm exec tsx server/scripts/migrate.ts",
-    "db:migrate:down": "pnpm exec tsx server/scripts/migrate.ts down"
+    "db:migrate:down": "pnpm exec tsx server/scripts/migrate.ts down",
+    "test:logout-session-sync": "pnpm exec tsx --test test/logout-session-sync/*.test.ts && pnpm exec tsx server/scripts/assert-logout-cookie-coverage.ts"
   },
   "dependencies": {
     "@nuxt/eslint": "1.16.0",
