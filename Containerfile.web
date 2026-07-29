@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1
+# Production multi-stage build for the Nuxt/Nitro `web` workspace.
+# Builds only `apps/web` and ships the Nitro `.output` artifact.
+
+FROM docker.io/library/node:24-bookworm-slim AS builder
+
+WORKDIR /repo
+
+# Enable Corepack and pin pnpm to the exact version declared in package.json.
+RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
+
+# Dependency manifests and config files required for `pnpm install` and
+# `nuxt prepare` must be copied before source to keep layer caching effective.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/web/tsconfig.json ./apps/web/
+COPY apps/web/i18n ./apps/web/i18n
+
+# pnpm 11 blocks lifecycle scripts by default. Approve only the native
+# dependencies whose postinstall scripts are required by the Nuxt toolchain.
+RUN printf 'allowBuilds:\n  "@parcel/watcher": true\n  esbuild: true\n  sharp: true\n  unrs-resolver: true\n  vue-demi: true\n' >> pnpm-workspace.yaml
+
+# Install the workspace with the frozen lockfile.
+RUN pnpm install --frozen-lockfile
+
+# Copy only the web source needed for the production build.
+COPY apps/web/app ./apps/web/app
+COPY apps/web/assets ./apps/web/assets
+COPY apps/web/components ./apps/web/components
+COPY apps/web/composables ./apps/web/composables
+COPY apps/web/eslint.config.mjs ./apps/web/
+COPY apps/web/layouts ./apps/web/layouts
+COPY apps/web/middleware ./apps/web/middleware
+COPY apps/web/pages ./apps/web/pages
+COPY apps/web/plugins ./apps/web/plugins
+COPY apps/web/public ./apps/web/public
+COPY apps/web/server ./apps/web/server
+COPY apps/web/types ./apps/web/types
+COPY apps/web/utils ./apps/web/utils
+
+# Build the `web` workspace for production.
+ENV NODE_ENV=production
+RUN pnpm --filter web build
+
+# ---------------------------------------------------------------------------
+# Runtime image: contains only the Nitro `.output` artifact.
+# ---------------------------------------------------------------------------
+FROM docker.io/library/node:24-bookworm-slim
+
+WORKDIR /app
+
+ENV NODE_ENV=production \
+    HOST=0.0.0.0 \
+    PORT=3001 \
+    NITRO_HOST=0.0.0.0 \
+    NITRO_PORT=3001
+
+# Runtime configuration is injected through environment variables only.
+# Expected (canonical Nuxt runtime overrides): NUXT_WEB_DB_URL, NUXT_SECRET,
+# NUXT_AUTH_SERVER_BASE_URL, NUXT_API_BASE_URL, AUTH_ORIGIN,
+# NUXT_PUBLIC_WEB_URL, and applicable public values.
+
+# Ship only the built Nitro output; no source, node_modules, .env, .git, tests,
+# docs, caches, or migrations are copied into the runtime image.
+COPY --from=builder --chown=node:node /repo/apps/web/.output ./.output
+
+USER node
+
+EXPOSE 3001
+
+ENTRYPOINT ["node", ".output/server/index.mjs"]

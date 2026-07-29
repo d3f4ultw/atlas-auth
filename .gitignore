@@ -34,8 +34,12 @@ playwright-report/
 blob-report/
 test-results/
 
-# Project documentation excluded from the source repository
-/docs/
+# Project documentation excluded from the source repository, except the
+# required containerization deployment-preparation docs which are tracked.
+/docs/*
+!/docs/
+!/docs/containerization-implementation-report.md
+!/docs/manual-vps-deployment.md
 /AGENTS.md
 /authserver-rate-limiting-operational-note.md
 
@@ -59,6 +63,7 @@ target/
 !/.env
 !.env.example
 !**/.env.example
+!.env.production.example
 **/.env *
 *.secret
 *.secrets
