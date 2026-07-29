@@ -1,18 +1,14 @@
 name: Deploy Atlas Auth
-
 on:
   push:
     branches:
       - main
-
 concurrency:
   group: deploy-atlas-auth
   cancel-in-progress: true
-
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
     steps:
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
@@ -21,7 +17,6 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
           tags: tag:ci
           ping: ${{ secrets.VPS_HOST }}
-
       - name: Configure SSH
         shell: bash
         run: |
@@ -29,7 +24,6 @@ jobs:
           printf '%s\n' "${{ secrets.VPS_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
-
       - name: Deploy
         shell: bash
         run: |
