@@ -9,9 +9,14 @@
  *
  * Phase 14 will implement the actual BFF routes. For now this file
  * only provides URL construction and validation.
+ *
+ * allow: SIZE_OK — the logout-session-sync eval seam slices clearBffSession
+ * out of this file in isolation, so its cookie-matrix helpers must stay
+ * nested in the function body; extraction to a sibling module would break
+ * the sanctioned test seam (see .omo/notepads/logout-production-session-sync).
  */
 
-import { appendResponseHeader, createError, deleteCookie, getCookie, setCookie, type H3Event } from 'h3'
+import { appendResponseHeader, createError, deleteCookie, getCookie, getRequestHeader, setCookie, type H3Event } from 'h3'
 import { getToken } from '#auth'
 import { emitTiming } from '~/server/utils/timing'
 
@@ -219,7 +224,7 @@ export async function createBffSession(
 /**
  * Clears the Auth.js session cookies. Used on logout and on refresh failure.
  *
- * Clears all six cookie types defined by next-auth@4.21.1 in
+ * Covers all six cookie types defined by next-auth@4.21.1 in
  * `defaultCookies()` (see node_modules/next-auth/core/lib/cookie.js):
  *   - session-token   (JWT session — may be chunked if >4KB)
  *   - csrf-token       (CSRF protection)
@@ -228,26 +233,99 @@ export async function createBffSession(
  *   - state            (OAuth state param)
  *   - nonce            (OAuth nonce)
  *
- * Secure-prefixed variants (`__Secure-` / `__Host-`) are not used because
- * `NEXTAUTH_URL` / `AUTH_ORIGIN` is an http:// URL in local dev.
+ * The deletion target set is the union of:
+ *   1. The expected NextAuth v4 name matrix derived from the effective
+ *      `AUTH_ORIGIN` — HTTPS origins issue `__Secure-` prefixed cookies (with
+ *      `__Host-` reserved exclusively for csrf-token), HTTP origins issue
+ *      unprefixed `next-auth.*` names. Matrix names are deleted even when
+ *      absent from the request (deletion is idempotent).
+ *   2. Every valid NextAuth v4 name actually present in the incoming Cookie
+ *      header, in either prefix family — so stale/mixed cookies are cleared
+ *      even when `AUTH_ORIGIN` and the browser state disagree.
+ *
+ * Only the session-token base names may carry numeric chunk suffixes
+ * (`<name>.0`, `.1`, ...); every chunk present in the request is expired.
+ * Invalid `__Host-next-auth.*` combinations (anything except csrf-token) are
+ * never emitted.
+ *
+ * The helpers are nested inside the function body on purpose: the
+ * logout-session-sync test seam evaluates this function in isolation.
  */
 export function clearBffSession(event: H3Event): void {
-  const names = [
-    'next-auth.session-token',
-    'next-auth.csrf-token',
-    'next-auth.callback-url',
-    'next-auth.pkce.code_verifier',
-    'next-auth.state',
-    'next-auth.nonce',
-  ]
+  const baseNames = [
+    'session-token',
+    'csrf-token',
+    'callback-url',
+    'pkce.code_verifier',
+    'state',
+    'nonce',
+  ] as const
+
+  // Derive the prefix/Secure matrix from the effective AUTH_ORIGIN, falling
+  // back to the local HTTP development origin when it is missing or
+  // unparsable (useSecureCookies = false).
+  const deriveUseSecureCookies = (): boolean => {
+    try {
+      return new URL(process.env.AUTH_ORIGIN ?? 'http://localhost:3001/api/auth').protocol === 'https:'
+    } catch {
+      return false
+    }
+  }
+  const useSecureCookies = deriveUseSecureCookies()
+
+  // Valid NextAuth v4 name for a base name under a given Secure mode.
+  // `__Host-` is valid exclusively for csrf-token; every other HTTPS name
+  // uses `__Secure-`. No other `__Host-next-auth.*` combination exists.
+  const matrixName = (name: string, secure: boolean): string => {
+    if (!secure) return `next-auth.${name}`
+    return name === 'csrf-token' ? `__Host-next-auth.csrf-token` : `__Secure-next-auth.${name}`
+  }
+
+  // Session-token base names in both prefix families — the only names that
+  // may carry numeric chunk suffixes.
+  const sessionTokenBases = [
+    matrixName('session-token', false),
+    matrixName('session-token', true),
+  ] as const
+
+  // Every valid NextAuth v4 cookie name across both origin families.
+  const validNames = new Set<string>([
+    ...baseNames.map(name => matrixName(name, false)),
+    ...baseNames.map(name => matrixName(name, true)),
+  ])
+
+  const isSessionTokenChunk = (name: string): boolean =>
+    sessionTokenBases.some(
+      base => name.startsWith(`${base}.`) && /^\d+$/.test(name.slice(base.length + 1)),
+    )
+
+  // Parse the incoming Cookie header by name only — cookie values are never
+  // trusted, logged, or forwarded.
+  const incomingNames = new Set<string>()
+  const cookieHeader = getRequestHeader(event, 'cookie') ?? ''
+  for (const pair of cookieHeader.split(';')) {
+    const separator = pair.indexOf('=')
+    const name = (separator < 0 ? pair : pair.slice(0, separator)).trim()
+    if (validNames.has(name) || isSessionTokenChunk(name)) {
+      incomingNames.add(name)
+    }
+  }
+
+  // Union: the expected matrix for the effective origin (even when absent)
+  // plus every valid NextAuth name actually present on the request.
+  const targets = new Set<string>([
+    ...baseNames.map(name => matrixName(name, useSecureCookies)),
+    ...incomingNames,
+  ])
+
   const options = {
     path: '/',
     httpOnly: true,
-    secure: true,
+    secure: useSecureCookies,
     sameSite: 'lax' as const,
     maxAge: 0,
   }
-  for (const name of names) {
+  for (const name of targets) {
     deleteCookie(event, name, options)
   }
 }
