@@ -23,6 +23,24 @@ const PROFILE_CACHE_KEY = 'profile'
 const PROFILE_CACHE_TTL_MS = 30_000
 const profileCache = new Map<string, { ts: number; data: { profile: AppProfile } }>()
 
+/**
+ * Cache-only invalidator for the profile async-data store.
+ *
+ * Drops every entry in the module-level `profileCache` Map and clears the
+ * `profile` Nuxt async-data entry that `useFetch` keys under the same key.
+ * Does NOT instantiate a `useFetch` — safe to call from non-component
+ * contexts (e.g. the logout transaction, where `useProfile()` would
+ * otherwise spawn a fresh `/api/bff/profile` request just to throw it away).
+ *
+ * Used by the logout flow so the next component that calls `useProfile()`
+ * re-fetches from `/api/bff/profile` rather than handing back the previous
+ * user's cached body.
+ */
+export function clearProfile(): void {
+  profileCache.clear()
+  clearNuxtData(PROFILE_CACHE_KEY)
+}
+
 export function useProfile() {
   const { data, pending, error, refresh } = useFetch<{ profile: AppProfile }>('/api/bff/profile', {
     key: PROFILE_CACHE_KEY,
@@ -58,5 +76,5 @@ export function useProfile() {
     })
   }
 
-  return { profile, pending, error, refresh, updateProfile }
+  return { profile, pending, error, refresh, updateProfile, clear: clearProfile }
 }
