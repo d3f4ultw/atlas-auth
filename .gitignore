@@ -28,11 +28,18 @@ dist/
 # Local tooling / browser captures
 # ─────────────────────────────────────────────────────────────
 .codegraph/
+/graphify-out/
 /.omo/
 .playwright-cli/
 playwright-report/
 blob-report/
 test-results/
+
+# Local agent tooling and generated instructions
+/.claude/
+/.codex/
+/.opencode/
+/CLAUDE.md
 
 # Project documentation excluded from the source repository, except the
 # required containerization deployment-preparation docs which are tracked.
