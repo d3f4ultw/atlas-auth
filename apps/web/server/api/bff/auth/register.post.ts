@@ -1,6 +1,7 @@
 import { getRequestHeader } from 'h3'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { isRegisterAcceptedResponse } from '~/server/utils/auth-validators'
+import { clearChallengeCookie, setChallengeCookie } from '~/server/utils/authserver'
+import { isRegisterResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
 
 interface RegisterRequest {
@@ -38,8 +39,8 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await callAuthServer('/auth/register', {
-      validate: isRegisterAcceptedResponse,
+    const response = await callAuthServer('/auth/register', {
+      validate: isRegisterResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,
       body: {
@@ -50,6 +51,12 @@ export default defineEventHandler(async (event) => {
       },
     })
 
+    if (response.challenge_token) {
+      setChallengeCookie(event, response.challenge_token)
+      return { requiresEmailVerification: true }
+    }
+
+    clearChallengeCookie(event)
     return { status: 'ok' }
   } catch (err) {
     const statusMessage = getH3ErrorMessage(err)

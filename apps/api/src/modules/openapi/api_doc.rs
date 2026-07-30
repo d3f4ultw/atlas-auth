@@ -70,6 +70,7 @@ use utoipa::{Modify, OpenApi};
             crate::modules::openapi::dto::SessionListApiResponse,
             crate::modules::openapi::dto::RevokeSessionApiResponse,
             crate::modules::openapi::dto::LogoutOthersApiResponse,
+            crate::modules::openapi::dto::RegisterApiResponse,
             crate::modules::openapi::dto::PasswordResetMessageApiResponse,
             crate::modules::openapi::dto::PasswordResetVerifyApiResponse,
             crate::modules::openapi::dto::OAuthCallbackApiResponse,
@@ -84,7 +85,7 @@ use utoipa::{Modify, OpenApi};
             crate::modules::openapi::dto::ErrorResponse,
             crate::modules::openapi::dto::ErrorDetail,
             // ── Auth inner DTOs ───────────────────────────────────────
-            crate::modules::auth::dto::RegisterAcceptedResponse,
+            crate::modules::auth::dto::RegisterResponse,
             crate::modules::auth::dto::RegisterRequest,
             crate::modules::auth::dto::LoginRequest,
             crate::modules::auth::dto::RefreshRequest,

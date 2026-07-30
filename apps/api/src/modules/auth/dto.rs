@@ -120,13 +120,33 @@ pub struct LogoutOthersResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub struct RegisterAcceptedResponse {
+pub struct RegisterResponse {
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenge_token: Option<Uuid>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_response_omits_absent_challenge_token() {
+        let response = RegisterResponse {
+            message: "If this email can be registered, the next steps have been initiated."
+                .to_string(),
+            challenge_token: None,
+        };
+
+        let json = serde_json::to_value(response).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "message": "If this email can be registered, the next steps have been initiated."
+            })
+        );
+    }
 
     #[test]
     fn login_request_without_turnstile_token() {
