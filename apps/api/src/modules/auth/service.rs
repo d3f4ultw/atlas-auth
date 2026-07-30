@@ -16,8 +16,8 @@ use crate::AppState;
 
 use super::dto::{
     AuthUserResponse, ChangePasswordRequest, LoginRequest, LoginResponse, LogoutOthersResponse,
-    LogoutRequest, RefreshRequest, RegisterAcceptedResponse, RegisterRequest,
-    RevokeSessionResponse, SessionListItem, SessionListResponse, SessionResponse, TokenResponse,
+    LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse, RevokeSessionResponse,
+    SessionListItem, SessionListResponse, SessionResponse, TokenResponse,
 };
 
 pub(crate) fn create_token_response(
@@ -102,7 +102,7 @@ pub async fn register(
     req: RegisterRequest,
     ip_address: Option<&str>,
     user_agent: Option<&str>,
-) -> AppResult<RegisterAcceptedResponse> {
+) -> AppResult<RegisterResponse> {
     let email = validation::validate_email(&req.email)?;
     validation::validate_password(&req.password)?;
     let name = validation::validate_name(req.name.as_deref())?;
@@ -178,9 +178,10 @@ pub async fn register(
                 tracing::warn!("failed to write security event (auth.register.duplicate_detected)");
             }
 
-            return Ok(RegisterAcceptedResponse {
+            return Ok(RegisterResponse {
                 message: "If this email can be registered, the next steps have been initiated."
                     .into(),
+                challenge_token: None,
             });
         }
         Err(e) => return Err(e),
@@ -230,15 +231,16 @@ pub async fn register(
         tracing::error!(%err, %user.id, "email verification delivery failed on register");
         email_verification::repository::delete_token(&state.db, token_id).await?;
 
-        return Ok(RegisterAcceptedResponse {
+        return Ok(RegisterResponse {
             message: "If this email can be registered, the next steps have been initiated.".into(),
+            challenge_token: None,
         });
     }
 
-    let _challenge = two_factor::repository::create_challenge(
+    let challenge = two_factor::repository::create_challenge(
         &state.db,
         user.id,
-        "email_verification",
+        "email_verification_login",
         Utc::now() + Duration::minutes(15),
     )
     .await?;
@@ -263,8 +265,9 @@ pub async fn register(
         tracing::warn!("failed to write security event (auth.email_verification.sent)");
     }
 
-    Ok(RegisterAcceptedResponse {
+    Ok(RegisterResponse {
         message: "If this email can be registered, the next steps have been initiated.".into(),
+        challenge_token: Some(challenge.id),
     })
 }
 
@@ -1046,31 +1049,51 @@ mod tests {
     // ── NV-12: registration enumeration fix ───────────────────────
 
     #[test]
-    fn register_accepted_response_serializes_correctly() {
-        let resp = RegisterAcceptedResponse {
-            message: "If this email can be registered, the next steps have been initiated."
-                .to_string(),
+    fn register_response_serializes_correctly() {
+        let message = "If this email can be registered, the next steps have been initiated.";
+        let message_only = RegisterResponse {
+            message: message.to_string(),
+            challenge_token: None,
         };
-        let json = serde_json::to_value(&resp).unwrap();
+        let message_only_json = serde_json::to_value(&message_only).unwrap();
+        assert_eq!(message_only_json, serde_json::json!({ "message": message }));
+
+        let challenge_token =
+            uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let with_token = RegisterResponse {
+            message: message.to_string(),
+            challenge_token: Some(challenge_token),
+        };
+        let with_token_json = serde_json::to_value(&with_token).unwrap();
         assert_eq!(
-            json["message"],
-            "If this email can be registered, the next steps have been initiated."
+            with_token_json,
+            serde_json::json!({
+                "message": message,
+                "challenge_token": challenge_token.to_string(),
+            })
         );
-        // Must have exactly one key — no user, challenge, session, or token fields.
-        assert_eq!(json.as_object().unwrap().len(), 1);
+        assert_eq!(
+            with_token_json["challenge_token"].as_str().unwrap(),
+            challenge_token.to_string()
+        );
+        assert!(
+            uuid::Uuid::parse_str(with_token_json["challenge_token"].as_str().unwrap()).is_ok()
+        );
     }
 
     #[test]
-    fn register_accepted_response_has_no_leak_fields() {
-        let resp = RegisterAcceptedResponse {
-            message: "test".to_string(),
+    fn register_response_has_no_leak_fields() {
+        let resp = RegisterResponse {
+            message: "If this email can be registered, the next steps have been initiated."
+                .to_string(),
+            challenge_token: Some(
+                uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+            ),
         };
         let json = serde_json::to_value(&resp).unwrap();
         let obj = json.as_object().unwrap();
-        // Verify no user/challenge/session/token fields are present.
         for forbidden in [
             "user",
-            "challenge_token",
             "challenge_type",
             "session",
             "tokens",
@@ -1079,7 +1102,7 @@ mod tests {
         ] {
             assert!(
                 !obj.contains_key(forbidden),
-                "RegisterAcceptedResponse must not contain '{forbidden}'"
+                "RegisterResponse must not contain '{forbidden}'"
             );
         }
     }

@@ -22,6 +22,7 @@ export interface LoginResponse {
 
 export interface RegisterResponse {
   status?: 'ok'
+  requiresEmailVerification?: boolean
   error?: string
 }
 
