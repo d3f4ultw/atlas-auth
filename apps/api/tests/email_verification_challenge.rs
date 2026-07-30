@@ -139,7 +139,7 @@ async fn post_challenge(
     (status, value)
 }
 
-fn assert_register_accepted_response(body: &Value) {
+fn assert_register_message_only_response(body: &Value) {
     assert_eq!(
         body,
         &json!({
@@ -150,6 +150,41 @@ fn assert_register_accepted_response(body: &Value) {
         }),
         "registration response must match the accepted-response contract"
     );
+}
+
+fn assert_register_challenge_response(body: &Value) -> Uuid {
+    let root = body.as_object().expect("registration response object");
+    assert_eq!(root.len(), 2, "registration response leaked fields: {body}");
+    assert_eq!(body["status"], "ok", "registration response: {body}");
+
+    let data = body["data"]
+        .as_object()
+        .expect("registration response data object");
+    assert_eq!(data.len(), 2, "registration data leaked fields: {body}");
+    assert_eq!(
+        data["message"], REGISTER_ACCEPTED_MESSAGE,
+        "registration response: {body}"
+    );
+
+    for field in [
+        "user",
+        "provider",
+        "session",
+        "tokens",
+        "access_token",
+        "refresh_token",
+        "challenge_type",
+    ] {
+        assert!(
+            body.get(field).is_none() && data.get(field).is_none(),
+            "registration response leaked {field}: {body}"
+        );
+    }
+
+    let challenge_token = data["challenge_token"]
+        .as_str()
+        .expect("registration challenge_token string");
+    Uuid::parse_str(challenge_token).expect("registration challenge_token UUID")
 }
 
 /// Inserts an unverified user with a real argon2 hash of `password`.
@@ -178,6 +213,31 @@ async fn insert_user(pool: &PgPool, password: &str, verified: bool) -> (Uuid, St
         .await
         .expect("insert unverified test user")
     };
+    (user_id, email)
+}
+
+async fn insert_google_only_user(pool: &PgPool) -> (Uuid, String) {
+    let email = format!("google-only-{}@example.com", Uuid::new_v4());
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, password_hash, status) \
+         VALUES ($1, NULL, 'active') RETURNING id",
+    )
+    .bind(&email)
+    .fetch_one(pool)
+    .await
+    .expect("insert Google-only test user");
+    sqlx::query(
+        "INSERT INTO oauth_accounts \
+         (id, user_id, provider, provider_account_id, provider_email, provider_email_verified) \
+         VALUES ($1, $2, 'google', $3, $4, TRUE)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .bind(format!("google-test-{}", Uuid::new_v4()))
+    .bind(&email)
+    .execute(pool)
+    .await
+    .expect("insert Google-only OAuth account");
     (user_id, email)
 }
 
@@ -243,6 +303,17 @@ async fn session_count(pool: &PgPool, user_id: Uuid) -> i64 {
         .expect("count sessions")
 }
 
+async fn refresh_token_count(pool: &PgPool, user_id: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM refresh_tokens \
+         WHERE session_id IN (SELECT id FROM sessions WHERE user_id = $1)",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("count refresh tokens")
+}
+
 async fn token_count(pool: &PgPool, user_id: Uuid) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM email_verification_tokens WHERE user_id = $1")
         .bind(user_id)
@@ -270,7 +341,7 @@ async fn oauth_account_count(pool: &PgPool, user_id: Uuid) -> i64 {
 async fn email_verification_challenge_count(pool: &PgPool, user_id: Uuid) -> i64 {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM auth_challenges \
-         WHERE user_id = $1 AND challenge_type = 'email_verification'",
+         WHERE user_id = $1 AND challenge_type = 'email_verification_login'",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -291,11 +362,11 @@ async fn security_event_count(pool: &PgPool, event_type: &str, ip_address: &str)
 }
 
 // ---------------------------------------------------------------------------
-// 1. Register → accepted response, no session
+// 1. Register → direct-verification challenge, no session until verify
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn register_returns_accepted_response_and_creates_no_session() {
+async fn register_returns_challenge_and_direct_verification_issues_session() {
     // Given: a unique registration request and a configured delivery provider.
     let pool = require_pool!();
     let config = log_sender_config();
@@ -305,7 +376,7 @@ async fn register_returns_accepted_response_and_creates_no_session() {
 
     // When: the account is registered through the real route.
     let (status, body) = post_challenge(
-        app,
+        app.clone(),
         REGISTER_URI,
         None,
         next_addr(),
@@ -313,10 +384,10 @@ async fn register_returns_accepted_response_and_creates_no_session() {
     )
     .await;
 
-    // Then: registration returns only the accepted envelope and creates one
-    // account-window token without creating a session.
+    // Then: registration returns only the safe challenge envelope and creates
+    // one verification token plus one login challenge, but no session.
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_register_accepted_response(&body);
+    let challenge_id = assert_register_challenge_response(&body);
 
     let user_id = user_id_by_email(&pool, &email).await;
     let users = user_count_by_email(&pool, &email).await;
@@ -332,6 +403,60 @@ async fn register_returns_accepted_response_and_creates_no_session() {
         .expect("count registration token in account window");
     let challenge_count = email_verification_challenge_count(&pool, user_id).await;
     let sessions = session_count(&pool, user_id).await;
+    let refresh_tokens = refresh_token_count(&pool, user_id).await;
+    let challenge_type: String = sqlx::query_scalar(
+        "SELECT challenge_type FROM auth_challenges WHERE id = $1 AND user_id = $2",
+    )
+    .bind(challenge_id)
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("registration challenge type");
+
+    // The log sender deliberately does not expose raw codes. Re-key the one
+    // persisted token to a known test code, then exercise the real direct
+    // verification endpoint with the challenge UUID returned by registration.
+    let code = "DIRECT01";
+    sqlx::query(
+        "UPDATE email_verification_tokens SET token_hash = $1 \
+         WHERE user_id = $2 AND used_at IS NULL",
+    )
+    .bind(sha256_hex(code))
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .expect("set deterministic direct-verification code");
+
+    let (verify_status, verify_body) = post_challenge(
+        app,
+        CHALLENGE_VERIFY_URI,
+        None,
+        next_addr(),
+        json!({ "challenge_token": challenge_id, "code": code }),
+    )
+    .await;
+
+    let email_verified_after: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("verified flag after direct verification");
+    let token_used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("token used flag after direct verification");
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM auth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("challenge used flag after direct verification");
+    let sessions_after = session_count(&pool, user_id).await;
+    let refresh_tokens_after = refresh_token_count(&pool, user_id).await;
 
     cleanup_user(&pool, user_id).await;
 
@@ -343,7 +468,44 @@ async fn register_returns_accepted_response_and_creates_no_session() {
         "registration token must consume one account delivery slot"
     );
     assert_eq!(challenge_count, 1, "register must create one challenge");
+    assert_eq!(
+        challenge_type, "email_verification_login",
+        "registration must create a direct-verification challenge"
+    );
     assert_eq!(sessions, 0, "register must not create a session");
+    assert_eq!(
+        refresh_tokens, 0,
+        "register must not create a refresh token"
+    );
+
+    assert_eq!(verify_status, StatusCode::OK, "body: {verify_body}");
+    assert!(
+        verify_body["data"]["tokens"]["access_token"]
+            .as_str()
+            .is_some(),
+        "direct verification must issue an access token: {verify_body}"
+    );
+    assert!(
+        verify_body["data"].get("session").is_some(),
+        "direct verification must issue a session: {verify_body}"
+    );
+    assert!(
+        email_verified_after,
+        "direct verification must verify the email"
+    );
+    assert!(
+        token_used,
+        "direct verification must consume the code token"
+    );
+    assert!(
+        challenge_used,
+        "direct verification must consume the registration challenge"
+    );
+    assert_eq!(sessions_after, 1, "verification must create one session");
+    assert_eq!(
+        refresh_tokens_after, 1,
+        "verification must create one refresh token"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -356,8 +518,8 @@ async fn register_duplicate_email_returns_200_with_indistinguishable_response() 
     let config = log_sender_config();
     let sender = log_sender(&config);
     let app = test_app(&pool, config, sender);
-    let email = format!("test-{}@example.com", Uuid::new_v4());
-    let addr = next_addr();
+    let local_email = format!("test-{}@example.com", Uuid::new_v4());
+    let local_addr = next_addr();
     let duplicate_event_type = "auth.register.duplicate_detected";
 
     // Given: a normal registration has already returned the generic accepted response.
@@ -365,45 +527,86 @@ async fn register_duplicate_email_returns_200_with_indistinguishable_response() 
         app.clone(),
         REGISTER_URI,
         None,
-        addr,
-        json!({ "email": email, "password": "Password123" }),
+        local_addr,
+        json!({ "email": local_email, "password": "Password123" }),
     )
     .await;
     assert_eq!(first_status, StatusCode::OK, "body: {first_body}");
-    assert_register_accepted_response(&first_body);
+    assert_register_challenge_response(&first_body);
 
-    let user_id = user_id_by_email(&pool, &email).await;
-    let users_before = user_count_by_email(&pool, &email).await;
-    let sessions_before = session_count(&pool, user_id).await;
-    let oauth_accounts_before = oauth_account_count(&pool, user_id).await;
-    let tokens_before = token_count(&pool, user_id).await;
-    let account_window_tokens_before = repository::count_tokens_in_window(&pool, user_id)
-        .await
-        .expect("count registration tokens before duplicate request");
-    let challenges_before = email_verification_challenge_count(&pool, user_id).await;
+    let local_user_id = user_id_by_email(&pool, &local_email).await;
+    let local_users_before = user_count_by_email(&pool, &local_email).await;
+    let local_sessions_before = session_count(&pool, local_user_id).await;
+    let local_refresh_tokens_before = refresh_token_count(&pool, local_user_id).await;
+    let local_oauth_accounts_before = oauth_account_count(&pool, local_user_id).await;
+    let local_tokens_before = token_count(&pool, local_user_id).await;
+    let local_account_window_tokens_before =
+        repository::count_tokens_in_window(&pool, local_user_id)
+            .await
+            .expect("count registration tokens before duplicate request");
+    let local_challenges_before = email_verification_challenge_count(&pool, local_user_id).await;
     let duplicate_events_before =
-        security_event_count(&pool, duplicate_event_type, &addr.ip().to_string()).await;
+        security_event_count(&pool, duplicate_event_type, &local_addr.ip().to_string()).await;
 
     // When: the same email is submitted again from the same peer.
-    let (status, body) = post_challenge(
-        app,
+    let (local_status, local_body) = post_challenge(
+        app.clone(),
         REGISTER_URI,
         None,
-        addr,
-        json!({ "email": email, "password": "Password123" }),
+        local_addr,
+        json!({ "email": local_email, "password": "Password123" }),
     )
     .await;
 
-    let users_after = user_count_by_email(&pool, &email).await;
-    let sessions_after = session_count(&pool, user_id).await;
-    let oauth_accounts_after = oauth_account_count(&pool, user_id).await;
-    let tokens_after = token_count(&pool, user_id).await;
-    let account_window_tokens_after = repository::count_tokens_in_window(&pool, user_id)
-        .await
-        .expect("count registration tokens after duplicate request");
-    let challenges_after = email_verification_challenge_count(&pool, user_id).await;
-    let duplicate_events_after =
-        security_event_count(&pool, duplicate_event_type, &addr.ip().to_string()).await;
+    let local_users_after = user_count_by_email(&pool, &local_email).await;
+    let local_sessions_after = session_count(&pool, local_user_id).await;
+    let local_refresh_tokens_after = refresh_token_count(&pool, local_user_id).await;
+    let local_oauth_accounts_after = oauth_account_count(&pool, local_user_id).await;
+    let local_tokens_after = token_count(&pool, local_user_id).await;
+    let local_account_window_tokens_after =
+        repository::count_tokens_in_window(&pool, local_user_id)
+            .await
+            .expect("count registration tokens after duplicate request");
+    let local_challenges_after = email_verification_challenge_count(&pool, local_user_id).await;
+    let local_duplicate_events_after =
+        security_event_count(&pool, duplicate_event_type, &local_addr.ip().to_string()).await;
+
+    let (google_user_id, google_email) = insert_google_only_user(&pool).await;
+    let google_addr = next_addr();
+    let google_users_before = user_count_by_email(&pool, &google_email).await;
+    let google_sessions_before = session_count(&pool, google_user_id).await;
+    let google_refresh_tokens_before = refresh_token_count(&pool, google_user_id).await;
+    let google_oauth_accounts_before = oauth_account_count(&pool, google_user_id).await;
+    let google_tokens_before = token_count(&pool, google_user_id).await;
+    let google_account_window_tokens_before =
+        repository::count_tokens_in_window(&pool, google_user_id)
+            .await
+            .expect("count Google registration tokens before duplicate request");
+    let google_challenges_before = email_verification_challenge_count(&pool, google_user_id).await;
+    let google_duplicate_events_before =
+        security_event_count(&pool, duplicate_event_type, &google_addr.ip().to_string()).await;
+
+    let (google_status, google_body) = post_challenge(
+        app,
+        REGISTER_URI,
+        None,
+        google_addr,
+        json!({ "email": google_email, "password": "Password123" }),
+    )
+    .await;
+
+    let google_users_after = user_count_by_email(&pool, &google_email).await;
+    let google_sessions_after = session_count(&pool, google_user_id).await;
+    let google_refresh_tokens_after = refresh_token_count(&pool, google_user_id).await;
+    let google_oauth_accounts_after = oauth_account_count(&pool, google_user_id).await;
+    let google_tokens_after = token_count(&pool, google_user_id).await;
+    let google_account_window_tokens_after =
+        repository::count_tokens_in_window(&pool, google_user_id)
+            .await
+            .expect("count Google registration tokens after duplicate request");
+    let google_challenges_after = email_verification_challenge_count(&pool, google_user_id).await;
+    let google_duplicate_events_after =
+        security_event_count(&pool, duplicate_event_type, &google_addr.ip().to_string()).await;
 
     // DynEmailSender::Log writes only tracing output; there is no outgoing-email
     // persistence table. The persisted verification-token count is therefore
@@ -411,49 +614,160 @@ async fn register_duplicate_email_returns_200_with_indistinguishable_response() 
     // additional verification delivery was created.
     sqlx::query(
         "DELETE FROM security_events \
-         WHERE user_id IS NULL AND event_type = $1 AND ip_address = $2::inet",
+         WHERE user_id IS NULL AND event_type = $1 \
+           AND ip_address IN ($2::inet, $3::inet)",
     )
     .bind(duplicate_event_type)
-    .bind(addr.ip().to_string())
+    .bind(local_addr.ip().to_string())
+    .bind(google_addr.ip().to_string())
     .execute(&pool)
     .await
     .expect("cleanup duplicate-registration security event");
+    cleanup_user(&pool, local_user_id).await;
+    cleanup_user(&pool, google_user_id).await;
+
+    // Then: both duplicate account types return the same message-only body and
+    // neither duplicate creates new authentication or delivery state.
+    assert_eq!(local_status, StatusCode::OK, "body: {local_body}");
+    assert_register_message_only_response(&local_body);
+    assert_eq!(google_status, StatusCode::OK, "body: {google_body}");
+    assert_register_message_only_response(&google_body);
+    assert_eq!(
+        local_body, google_body,
+        "duplicate response JSON must be identical"
+    );
+    assert_eq!(
+        local_users_before, 1,
+        "first registration must leave one user"
+    );
+    assert_eq!(
+        local_users_after, 1,
+        "local duplicate registration must not create a user"
+    );
+    assert_eq!(
+        local_sessions_after, local_sessions_before,
+        "local duplicate must not create a session"
+    );
+    assert_eq!(
+        local_refresh_tokens_after, local_refresh_tokens_before,
+        "local duplicate must not create a refresh token"
+    );
+    assert_eq!(
+        local_oauth_accounts_after, local_oauth_accounts_before,
+        "local duplicate must not create an OAuth account link"
+    );
+    assert_eq!(
+        local_tokens_after, local_tokens_before,
+        "local duplicate must not create another verification token"
+    );
+    assert_eq!(
+        local_account_window_tokens_after, local_account_window_tokens_before,
+        "local duplicate must not consume another account delivery slot"
+    );
+    assert_eq!(
+        local_challenges_after, local_challenges_before,
+        "local duplicate must not create another email-verification challenge"
+    );
+    assert_eq!(
+        local_duplicate_events_after,
+        duplicate_events_before + 1,
+        "local duplicate registration must emit exactly one new security event"
+    );
+
+    assert_eq!(
+        google_users_before, 1,
+        "Google-only fixture must leave one user"
+    );
+    assert_eq!(
+        google_users_after, 1,
+        "Google duplicate registration must not create a user"
+    );
+    assert_eq!(
+        google_sessions_after, google_sessions_before,
+        "Google duplicate must not create a session"
+    );
+    assert_eq!(
+        google_refresh_tokens_after, google_refresh_tokens_before,
+        "Google duplicate must not create a refresh token"
+    );
+    assert_eq!(
+        google_oauth_accounts_after, google_oauth_accounts_before,
+        "Google duplicate must not create an OAuth account link"
+    );
+    assert_eq!(
+        google_tokens_after, google_tokens_before,
+        "Google duplicate must not create a verification token"
+    );
+    assert_eq!(
+        google_account_window_tokens_after, google_account_window_tokens_before,
+        "Google duplicate must not consume an account delivery slot"
+    );
+    assert_eq!(
+        google_challenges_after, google_challenges_before,
+        "Google duplicate must not create an email-verification challenge"
+    );
+    assert_eq!(
+        google_duplicate_events_after,
+        google_duplicate_events_before + 1,
+        "Google duplicate registration must emit exactly one new security event"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2a. Registration delivery failure → neutral response, user retained
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn register_delivery_failure_deletes_token_and_creates_no_challenge() {
+    let pool = require_pool!();
+    let config = AppConfig {
+        email_provider: "smtp".to_string(),
+        email_from: "no-reply@example.com".to_string(),
+        smtp_host: "127.0.0.1".to_string(),
+        smtp_port: 1,
+        smtp_secure: false,
+        ..AppConfig::default()
+    };
+    let sender = DynEmailSender::from_config(&config).expect("smtp sender");
+    let app = test_app(&pool, config, sender);
+    let email = format!("delivery-failure-{}@example.com", Uuid::new_v4());
+
+    let (status, body) = post_challenge(
+        app,
+        REGISTER_URI,
+        None,
+        next_addr(),
+        json!({ "email": email, "password": "Password123" }),
+    )
+    .await;
+
+    let user_id = user_id_by_email(&pool, &email).await;
+    let (user_count, user_status, email_verified): (i64, String, bool) = sqlx::query_as(
+        "SELECT COUNT(*), MAX(status), BOOL_OR(email_verified_at IS NOT NULL) \
+         FROM users WHERE email = $1",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .expect("read retained delivery-failure user");
+    let tokens = token_count(&pool, user_id).await;
+    let challenges = email_verification_challenge_count(&pool, user_id).await;
+    let sessions = session_count(&pool, user_id).await;
+    let refresh_tokens = refresh_token_count(&pool, user_id).await;
+
     cleanup_user(&pool, user_id).await;
 
-    // Then: normal and duplicate registration remain indistinguishable at the
-    // application response surface and the duplicate only emits its security event.
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_register_accepted_response(&body);
-    assert_eq!(first_body, body, "registration responses must be identical");
-    assert_eq!(users_before, 1, "first registration must leave one user");
+    assert_register_message_only_response(&body);
+    assert_eq!(user_count, 1, "delivery failure must retain the user row");
+    assert_eq!(user_status, "active", "retained user must remain active");
+    assert!(!email_verified, "delivery failure must not verify the user");
+    assert_eq!(tokens, 0, "delivery failure must delete the fresh token");
+    assert_eq!(challenges, 0, "delivery failure must create no challenge");
+    assert_eq!(sessions, 0, "delivery failure must create no session");
     assert_eq!(
-        users_after, 1,
-        "duplicate registration must not create a user"
-    );
-    assert_eq!(
-        sessions_after, sessions_before,
-        "duplicate must not create a session"
-    );
-    assert_eq!(
-        oauth_accounts_after, oauth_accounts_before,
-        "duplicate must not create an OAuth account link"
-    );
-    assert_eq!(
-        tokens_after, tokens_before,
-        "duplicate must not create another verification token"
-    );
-    assert_eq!(
-        account_window_tokens_after, account_window_tokens_before,
-        "duplicate must not consume another account delivery slot"
-    );
-    assert_eq!(
-        challenges_after, challenges_before,
-        "duplicate must not create another email-verification challenge"
-    );
-    assert_eq!(
-        duplicate_events_after,
-        duplicate_events_before + 1,
-        "duplicate registration must emit exactly one new security event"
+        refresh_tokens, 0,
+        "delivery failure must create no refresh token"
     );
 }
 
