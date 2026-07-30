@@ -216,8 +216,9 @@ export interface PasswordResetMessageResponse {
   message: string
 }
 
-export interface RegisterAcceptedResponse {
+export interface RegisterResponse {
   message: string
+  challenge_token?: string
 }
 
 export interface PasswordResetVerifyResponse {
@@ -228,11 +229,12 @@ export function isPasswordResetMessageResponse(v: unknown): v is PasswordResetMe
   return isRecord(v) && isString(v.message)
 }
 
-export function isRegisterAcceptedResponse(v: unknown): v is RegisterAcceptedResponse {
+export function isRegisterResponse(v: unknown): v is RegisterResponse {
   if (!isRecord(v)) return false
   if (!isString(v.message)) return false
-  if ('user' in v || 'challenge_token' in v || 'challenge_type' in v
-      || 'session' in v || 'tokens' in v || 'access_token' in v || 'refresh_token' in v) {
+  if ('challenge_token' in v && !isString(v.challenge_token)) return false
+  if ('user' in v || 'challenge_type' in v || 'session' in v
+      || 'tokens' in v || 'access_token' in v || 'refresh_token' in v) {
     return false
   }
   return true

@@ -115,6 +115,11 @@ async function onSubmit() {
   try {
     const response = await register(email.value, password.value, name.value || undefined, turnstileToken.value || undefined)
 
+    if (response.requiresEmailVerification === true) {
+      await navigateTo('/email-verification/challenge?codeSent=1')
+      return
+    }
+
     if (response.status === 'ok') {
       await navigateTo('/login?registered=1')
       return

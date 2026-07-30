@@ -49,8 +49,8 @@ pub struct LogoutOthersApiResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-pub struct RegisterAcceptedApiResponse {
-    pub data: crate::modules::auth::dto::RegisterAcceptedResponse,
+pub struct RegisterApiResponse {
+    pub data: crate::modules::auth::dto::RegisterResponse,
     pub status: String,
 }
 
