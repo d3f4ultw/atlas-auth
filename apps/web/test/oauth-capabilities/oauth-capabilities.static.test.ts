@@ -151,11 +151,24 @@ describe('composable structure', () => {
     )
   })
 
-  test('useFetch is awaited — SSR blocks until capabilities resolve', () => {
+  test('useFetch is awaited', () => {
     assert.match(
       composableSource,
       /await\s+useFetch/,
-      'useFetch must be awaited so SSR blocks until capabilities resolve',
+      'useFetch must be awaited',
+    )
+  })
+
+  test('useFetch is client-only (server: false) — SSR stays at default, client fetches real capabilities', () => {
+    assert.match(
+      composableSource,
+      /server:\s*false/,
+      'useFetch must have server: false to skip the broken SSR in-process path',
+    )
+    assert.doesNotMatch(
+      composableSource,
+      /server:\s*true/,
+      'useFetch must not have server: true',
     )
   })
 
