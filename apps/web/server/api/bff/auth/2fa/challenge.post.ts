@@ -25,7 +25,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const response = await callAuthServer('/auth/2fa/challenge/verify', {
+    const response = await callAuthServer(event, '/auth/2fa/challenge/verify', {
       validate: isAuthServerChallengeResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,

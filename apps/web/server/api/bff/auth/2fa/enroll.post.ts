@@ -11,7 +11,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const data = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/2fa/enroll', {
+      callAuthServer(event, '/auth/2fa/enroll', {
         method: 'POST',
         token,
         validate: isEnrollResponse,

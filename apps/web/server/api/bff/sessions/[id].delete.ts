@@ -15,7 +15,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     await withTokenRefresh(event, session, (token) =>
-      callAuthServer(`/auth/sessions/${id}`, {
+      callAuthServer(event, `/auth/sessions/${id}`, {
         method: 'DELETE',
         token,
         validate: isRevokeSessionResponse,

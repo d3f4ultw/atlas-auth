@@ -1,3 +1,6 @@
+use std::net::IpAddr;
+use std::time::Instant;
+
 use chrono::{Duration, Utc};
 use serde_json::json;
 
@@ -7,6 +10,8 @@ use crate::common::email::template::{
 };
 use crate::common::email::OutgoingEmail;
 use crate::common::errors::{AppError, AppResult};
+use crate::common::rate_limit::key::MfaOperation;
+use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens::{self, RAW_REFRESH_TOKEN_LEN};
 use crate::common::{self, validation};
 use crate::modules::{
@@ -107,6 +112,46 @@ pub async fn register(
     validation::validate_password(&req.password)?;
     let name = validation::validate_name(req.name.as_deref())?;
 
+    // ── Registration evidence gate (independent of IP Governor) ──────────
+    //
+    // IP evidence: flow-scoped 10/60 mirroring the Governor's canonical-IP
+    // budget for in-process observability. All attempts (valid and invalid)
+    // increment this bucket. The Governor remains authoritative.
+    //
+    // Identity evidence: Disabled — registration has no numeric identity
+    // policy. The AccountDigest key is constructed and always allows. The
+    // disabled hook serves as an explicit typed integration point that can
+    // be given a policy later without changing the failure-site wiring.
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&email);
+    let account_evidence_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Registration),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+    let account_evidence_policy = RateLimitPolicy::disabled();
+
+    // All-attempt IP evidence: increment before any further work.
+    // When ip_address is None (test-only path) the Governor still handles
+    // IP rate limiting; the evidence gate is skipped.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_evidence_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::Registration),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_evidence_policy = RateLimitPolicy::ten_per_sixty();
+
+        let ip_decision = state.rate_limiter.check_and_increment(
+            &ip_evidence_key,
+            &ip_evidence_policy,
+            Instant::now(),
+        );
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
     if state.config.turnstile_enabled {
         let token = req
             .turnstile_token
@@ -125,6 +170,14 @@ pub async fn register(
         .await?;
 
         if !verified {
+            // Account evidence: increment on anti-bot proof failure
+            // (Disabled policy — never blocks, records integration point)
+            let _ = state.rate_limiter.check_and_increment(
+                &account_evidence_key,
+                &account_evidence_policy,
+                Instant::now(),
+            );
+
             let metadata = json!({
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -160,6 +213,14 @@ pub async fn register(
     {
         Ok(u) => u,
         Err(AppError::Conflict(_)) => {
+            // Account evidence: increment on duplicate registration attempt
+            // (Disabled policy — never blocks, records integration point)
+            let _ = state.rate_limiter.check_and_increment(
+                &account_evidence_key,
+                &account_evidence_policy,
+                Instant::now(),
+            );
+
             let metadata = json!({
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -280,6 +341,22 @@ pub async fn login(
     let email = validation::validate_email(&req.email)?;
     validation::validate_password(&req.password)?;
 
+    // ── Account credential-failure bucket (independent of IP Governor) ──────
+    // Key: Composite(Flow(Login), AccountDigest(opaque_hmac))
+    // Only credential failures (unknown user, no local password, wrong
+    // password) increment this bucket.  Success clears it.  Malformed input,
+    // Turnstile, email-verification/2FA continuations, and server errors
+    // leave it untouched.
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&email);
+    let account_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Login),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+    let account_policy = RateLimitPolicy::ten_per_sixty();
+
     if state.config.turnstile_enabled {
         let token = req
             .turnstile_token
@@ -325,6 +402,16 @@ pub async fn login(
     let user = match user {
         Some(u) => u,
         None => {
+            // Account credential-failure: valid-shaped unknown identity
+            let account_decision = state.rate_limiter.check_and_increment(
+                &account_key,
+                &account_policy,
+                Instant::now(),
+            );
+            if !account_decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+
             let metadata = json!({
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -347,15 +434,35 @@ pub async fn login(
         }
     };
 
-    let password_hash = user
-        .password_hash
-        .as_deref()
-        .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+    let password_hash = match user.password_hash.as_deref() {
+        Some(hash) => hash,
+        None => {
+            // Account credential-failure: account exists but has no local password
+            let account_decision = state.rate_limiter.check_and_increment(
+                &account_key,
+                &account_policy,
+                Instant::now(),
+            );
+            if !account_decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+            return Err(AppError::Authentication("invalid credentials".into()));
+        }
+    };
 
     let valid = crypto::verify_password(&req.password, password_hash)
         .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
 
     if !valid {
+        // Account credential-failure: wrong password for a known account
+        let account_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&account_key, &account_policy, Instant::now());
+        if !account_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
         let metadata = json!({
             "ip_address": ip_address,
             "user_agent": user_agent,
@@ -376,6 +483,9 @@ pub async fn login(
         }
         return Err(AppError::Authentication("invalid credentials".into()));
     }
+
+    // Password proof succeeded — clear the matching account failure state.
+    state.rate_limiter.clear_key(&account_key);
 
     // Email verification gate — if email is not verified, issue a challenge instead of a session.
     if user.email_verified_at.is_none() {
@@ -549,6 +659,31 @@ pub async fn refresh(
         return Err(AppError::Authentication("invalid refresh token".into()));
     }
 
+    // ── Refresh IP evidence gate (independent of IP Governor) ──────────
+    //
+    // IP evidence: flow-scoped 10/60 mirroring the Governor's canonical-IP
+    // budget for in-process observability. All attempts (valid and invalid)
+    // increment this bucket. The Governor remains authoritative.
+    //
+    // When ip_address is None (test-only path) the Governor still handles
+    // IP rate limiting; the evidence gate is skipped.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_evidence_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::Refresh),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_evidence_policy = RateLimitPolicy::ten_per_sixty();
+
+        let ip_decision = state.rate_limiter.check_and_increment(
+            &ip_evidence_key,
+            &ip_evidence_policy,
+            Instant::now(),
+        );
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
     let token_hash = tokens::hash_refresh_token(&req.refresh_token);
 
     // Begin an explicit transaction so the SELECT … FOR UPDATE,
@@ -569,14 +704,40 @@ pub async fn refresh(
     let token = match token {
         Some(t) => t,
         None => {
-            // Token not found — the transaction will roll back on drop.
+            // Token not found — unresolvable raw token stays IP-only.
+            // No token_family_id is available; the transaction rolls back.
             return Err(AppError::Authentication("invalid refresh token".into()));
         }
     };
 
+    // ── Token-family identity key for refresh failures ────────────────
+    //
+    // Constructed only after safe DB row resolution exposes the opaque
+    // token_family_id UUID. Unresolvable raw tokens (None branch above)
+    // stay IP-only and never reach this point. The identity is keyed on
+    // the token-family UUID — never the raw token, hash, or bearer text.
+    let family_identity_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Refresh),
+        RateLimitKey::TokenFamily(token.token_family_id),
+    ]));
+    let family_identity_policy = RateLimitPolicy::ten_per_sixty();
+
     // --- Validate while the row is locked ------------------------
 
     if token.used_at.is_some() || token.revoked_at.is_some() || token.reuse_detected_at.is_some() {
+        // Token-family identity: increment on reuse/replay detection
+        // before the durable write — blocks the revocation cascade
+        // when this family has exhausted its failure budget.
+        let family_decision = state.rate_limiter.check_and_increment(
+            &family_identity_key,
+            &family_identity_policy,
+            Instant::now(),
+        );
+        if !family_decision.is_allowed() {
+            // Transaction rolls back on drop — no durable writes.
+            return Err(AppError::RateLimited);
+        }
+
         // Another request already consumed (or revoked) this token.
         // Perform reuse detection atomically inside the transaction.
         let _ = refresh_tokens::repository::set_reuse_detected(&mut *tx, token.id).await;
@@ -612,15 +773,38 @@ pub async fn refresh(
     }
 
     if token.expires_at < Utc::now() {
+        // Token-family identity: increment on expired token attempt.
+        let family_decision = state.rate_limiter.check_and_increment(
+            &family_identity_key,
+            &family_identity_policy,
+            Instant::now(),
+        );
+        if !family_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
         // Expired — nothing to change; the transaction rolls back on drop.
         return Err(AppError::Authentication("invalid refresh token".into()));
     }
 
     // Verify the linked session exists (inside tx for atomicity with
     // the token-state writes below).
-    let session = sessions::repository::find_session_by_id(&mut *tx, token.session_id)
-        .await?
-        .ok_or_else(|| AppError::Authentication("invalid refresh token".into()))?;
+    let session_result =
+        sessions::repository::find_session_by_id(&mut *tx, token.session_id).await?;
+    let session = match session_result {
+        Some(s) => s,
+        None => {
+            // Token-family identity: increment on missing-session token.
+            let family_decision = state.rate_limiter.check_and_increment(
+                &family_identity_key,
+                &family_identity_policy,
+                Instant::now(),
+            );
+            if !family_decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+            return Err(AppError::Authentication("invalid refresh token".into()));
+        }
+    };
 
     // --- Mutate — still inside the same transaction -----------------
 
@@ -640,6 +824,10 @@ pub async fn refresh(
 
     // Commit — only now are the writes visible to any other transaction.
     tx.commit().await?;
+
+    // Valid rotation succeeded — clear only the matching token-family
+    // failure state. Never clear the IP budget or login account bucket.
+    state.rate_limiter.clear_key(&family_identity_key);
 
     // --- Post-commit housekeeping (best-effort) --------------------
 
@@ -695,6 +883,31 @@ pub async fn logout(
             && token.revoked_at.is_none()
             && token.reuse_detected_at.is_none()
         {
+            // ── Session-mutation evidence gate (disabled) ────────────────
+            //
+            // Logout is a session-liveness mutation, not a credential-proof
+            // operation. The refresh token has already been resolved to a
+            // valid, unused token row whose session_id is available.  There
+            // is no existing numeric policy for logout, so the gate uses a
+            // disabled policy as an explicit typed integration point that can
+            // receive a limit later without changing the failure-site wiring.
+            //
+            // Key: Composite(Flow(Session), SessionId(token.session_id), Ip)
+            // No raw refresh token, token hash, email, or password material
+            // enters any limiter key, log, or response.
+            if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+                let session_mutation_key = RateLimitKey::Composite(Box::new([
+                    RateLimitKey::Flow(RateLimitFlow::Session),
+                    RateLimitKey::SessionId(token.session_id),
+                    RateLimitKey::Ip(ip_addr),
+                ]));
+                let _ = state.rate_limiter.check_and_increment(
+                    &session_mutation_key,
+                    &RateLimitPolicy::disabled(),
+                    Instant::now(),
+                );
+            }
+
             refresh_tokens::repository::revoke_refresh_token(&state.db, token.id).await?;
             sessions::repository::revoke_session(&state.db, token.session_id).await?;
 
@@ -790,6 +1003,31 @@ pub async fn revoke_session(
 ) -> AppResult<RevokeSessionResponse> {
     let claims = decode_claims_with_live_session(state, access_token).await?;
 
+    // ── Session-mutation evidence gate (disabled) ────────────────────────
+    //
+    // Single-session revocation is an authenticated session-mutation, not a
+    // credential-proof operation.  The JWT has been decoded and its session
+    // verified live, so the caller's user identity is trusted.  There is no
+    // existing numeric policy for session revocation, so the gate uses a
+    // disabled policy as an explicit typed integration point.
+    //
+    // Key: Composite(Flow(Session), UserId(claims.sub), Ip)
+    // Liveness failures (invalid/expired JWT or session) are caught by
+    // decode_claims_with_live_session before this gate runs — they never
+    // increment any credential-failure bucket.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let session_mutation_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::Session),
+            RateLimitKey::UserId(claims.sub),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let _ = state.rate_limiter.check_and_increment(
+            &session_mutation_key,
+            &RateLimitPolicy::disabled(),
+            Instant::now(),
+        );
+    }
+
     let revoked =
         sessions::repository::revoke_session_for_user(&state.db, target_session_id, claims.sub)
             .await?;
@@ -830,6 +1068,30 @@ pub async fn logout_others(
     user_agent: Option<&str>,
 ) -> AppResult<LogoutOthersResponse> {
     let claims = decode_claims_with_live_session(state, access_token).await?;
+
+    // ── Session-mutation evidence gate (disabled) ────────────────────────
+    //
+    // Logout-others is an authenticated session-mutation, not a credential-
+    // proof operation.  The JWT has been decoded and its session verified
+    // live, so the caller's user identity is trusted.  There is no existing
+    // numeric policy for this route, so the gate uses a disabled policy as
+    // an explicit typed integration point.
+    //
+    // Key: Composite(Flow(Session), UserId(claims.sub), Ip)
+    // Liveness failures are caught by decode_claims_with_live_session before
+    // this gate runs — they never increment any credential-failure bucket.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let session_mutation_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::Session),
+            RateLimitKey::UserId(claims.sub),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let _ = state.rate_limiter.check_and_increment(
+            &session_mutation_key,
+            &RateLimitPolicy::disabled(),
+            Instant::now(),
+        );
+    }
 
     let revoked_ids =
         sessions::repository::revoke_other_sessions_for_user(&state.db, claims.sub, claims.sid)
@@ -886,6 +1148,36 @@ pub async fn change_password(
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
 
+    // ── Password-change credential-proof rate-limit keys ──────────────────
+    //
+    // All keys are per-user (UserId-scoped) so multiple sessions for the
+    // same user converge on the same bucket.  They use the existing `10/60`
+    // policy (ten_per_sixty) so the budget mirrors the canonical IP Governor.
+    //
+    // • Current-password failures → PasswordChange flow (separate namespace
+    //   from the MFA flow, preventing cross-flow collision)
+    // • TOTP proof failures   → Mfa flow + MfaOperation::Totp discriminator
+    // • Recovery-code failures → Mfa flow + MfaOperation::Recovery discriminator
+    //
+    // Invalid/expired access tokens and sessions are liveness failures and
+    // never update any credential-proof bucket.
+
+    let password_failure_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::PasswordChange),
+        RateLimitKey::UserId(user.id),
+    ]));
+    let totp_failure_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user.id),
+        RateLimitKey::MfaOperation(MfaOperation::Totp),
+    ]));
+    let recovery_failure_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user.id),
+        RateLimitKey::MfaOperation(MfaOperation::Recovery),
+    ]));
+    let identity_policy = RateLimitPolicy::ten_per_sixty();
+
     let current_hash = user.password_hash.as_deref().ok_or_else(|| {
         AppError::Validation("cannot change password: no local password set".into())
     })?;
@@ -893,6 +1185,18 @@ pub async fn change_password(
     let valid = crypto::verify_password(&req.current_password, current_hash)
         .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
     if !valid {
+        // Current-password credential-proof failure: increment user-scoped
+        // PasswordChange bucket.  Exhaustion returns RateLimited to the
+        // caller; otherwise the public "incorrect password" message is
+        // preserved.
+        let decision = state.rate_limiter.check_and_increment(
+            &password_failure_key,
+            &identity_policy,
+            Instant::now(),
+        );
+        if !decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
         return Err(AppError::Authentication(
             "current password is incorrect".into(),
         ));
@@ -923,12 +1227,34 @@ pub async fn change_password(
             .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
 
         if !totp_valid {
+            // TOTP proof failure: increment user-scoped TOTP identity bucket.
+            // Exhaustion returns RateLimited; otherwise fall back to recovery.
+            let totp_decision = state.rate_limiter.check_and_increment(
+                &totp_failure_key,
+                &identity_policy,
+                Instant::now(),
+            );
+            if !totp_decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+
             // Fall back to recovery code.
             let consumed = crate::modules::two_factor::service::try_consume_recovery_code(
                 &state.db, user.id, code, ip,
             )
             .await?;
             if !consumed {
+                // Recovery-code proof failure: increment user-scoped recovery
+                // identity bucket.  Exhaustion returns RateLimited; otherwise
+                // the public "invalid totp or recovery code" message is preserved.
+                let recovery_decision = state.rate_limiter.check_and_increment(
+                    &recovery_failure_key,
+                    &identity_policy,
+                    Instant::now(),
+                );
+                if !recovery_decision.is_allowed() {
+                    return Err(AppError::RateLimited);
+                }
                 return Err(AppError::Validation("invalid totp or recovery code".into()));
             }
         }
@@ -951,6 +1277,13 @@ pub async fn change_password(
     }
 
     tx.commit().await?;
+
+    // Clear credential-proof failure buckets on successful password change.
+    // Only the matching identity keys are reset; the canonical IP Governor
+    // bucket is intentionally left consumed.
+    state.rate_limiter.clear_key(&password_failure_key);
+    state.rate_limiter.clear_key(&totp_failure_key);
+    state.rate_limiter.clear_key(&recovery_failure_key);
 
     let metadata = json!({
         "ip_address": ip,

@@ -40,7 +40,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await callAuthServer('/auth/password-reset/confirm', {
+    await callAuthServer(event, '/auth/password-reset/confirm', {
       validate: isPasswordResetMessageResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,

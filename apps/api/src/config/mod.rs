@@ -17,6 +17,13 @@ use serde::Deserialize;
 use crate::common::email::config::{EmailProvider, Sensitive, MAX_EMAIL_FROM_NAME_LEN};
 use crate::common::errors::AppError;
 
+pub mod client_ip;
+
+pub use client_ip::{
+    parse_canonical_ip, parse_trusted_cidrs, CanonicalIpError, ClientIpConfig, ClientIpConfigError,
+    ClientIpMode, IpCidr, IpCidrParseError,
+};
+
 /// Default bind host used when `APP_HOST` is not set.
 pub const DEFAULT_APP_HOST: &str = "127.0.0.1";
 /// Default bind port used when `APP_PORT` is not set.
@@ -70,6 +77,10 @@ pub const ENV_SMTP_PORT: &str = "SMTP_PORT";
 pub const ENV_SMTP_USER: &str = "SMTP_USER";
 pub const ENV_SMTP_PASS: &str = "SMTP_PASS";
 pub const ENV_SMTP_SECURE: &str = "SMTP_SECURE";
+pub const ENV_CLIENT_IP_MODE: &str = "AUTH_CLIENT_IP_MODE";
+pub const ENV_TRUSTED_BFF_CIDRS: &str = "AUTH_TRUSTED_BFF_CIDRS";
+pub const DEFAULT_CLIENT_IP_MODE: &str = client_ip::CLIENT_IP_MODE_LOCAL_DEVELOPMENT;
+pub const DEFAULT_TRUSTED_BFF_CIDRS: &str = "";
 pub const DEFAULT_JWT_ACCESS_SECRET: &str = "dev-jwt-secret-change-me-in-production";
 pub const DEFAULT_ACCESS_TOKEN_TTL_SECONDS: i64 = 900; // 15 minutes
 pub const DEFAULT_REFRESH_TOKEN_TTL_DAYS: i64 = 7;
@@ -247,6 +258,8 @@ pub struct AppConfig {
     /// TLS mode for SMTP: `true` = implicit TLS (port 465 style),
     /// `false` = STARTTLS (port 587 style).
     pub smtp_secure: bool,
+    /// Trusted client-IP extraction policy for BFF-originated requests.
+    pub client_ip: ClientIpConfig,
 }
 
 impl AppConfig {
@@ -256,10 +269,13 @@ impl AppConfig {
     /// Call [`dotenvy::dotenv()`] (or its `.ok()` variant) **before**
     /// invoking this function so `.env` values are visible to `std::env`.
     pub fn from_env() -> Result<Self, ConfigError> {
+        let app_env = read_string(ENV_APP_ENV, DEFAULT_APP_ENV.to_string())?;
+        let client_ip = read_client_ip_config(&app_env)?;
+
         Ok(Self {
             app_host: read_string(ENV_APP_HOST, DEFAULT_APP_HOST.to_string())?,
             app_port: read_u16(ENV_APP_PORT, DEFAULT_APP_PORT)?,
-            app_env: read_string(ENV_APP_ENV, DEFAULT_APP_ENV.to_string())?,
+            app_env,
             cors_allowed_origins: read_string(
                 ENV_CORS_ALLOWED_ORIGINS,
                 DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
@@ -340,10 +356,15 @@ impl AppConfig {
             smtp_user: read_string(ENV_SMTP_USER, DEFAULT_SMTP_USER.to_string())?,
             smtp_pass: Sensitive::new(read_string(ENV_SMTP_PASS, DEFAULT_SMTP_PASS.to_string())?),
             smtp_secure: read_bool(ENV_SMTP_SECURE, DEFAULT_SMTP_SECURE)?,
+            client_ip,
         })
     }
 
     pub fn validate_production(&self) -> Result<(), ConfigError> {
+        self.client_ip
+            .validate_for_environment(&self.app_env)
+            .map_err(client_ip_config_error)?;
+
         if self.app_env != "production" {
             return Ok(());
         }
@@ -452,6 +473,7 @@ impl Default for AppConfig {
             smtp_user: DEFAULT_SMTP_USER.to_string(),
             smtp_pass: Sensitive::new(DEFAULT_SMTP_PASS.to_string()),
             smtp_secure: DEFAULT_SMTP_SECURE,
+            client_ip: ClientIpConfig::local_development(),
         }
     }
 }
@@ -497,6 +519,27 @@ fn read_string(var: &'static str, default: String) -> Result<String, ConfigError
         Ok(value) => Ok(value),
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_client_ip_config(app_env: &str) -> Result<ClientIpConfig, ConfigError> {
+    let mode = read_string(ENV_CLIENT_IP_MODE, DEFAULT_CLIENT_IP_MODE.to_string())?;
+    let trusted_cidrs = read_string(ENV_TRUSTED_BFF_CIDRS, DEFAULT_TRUSTED_BFF_CIDRS.to_string())?;
+
+    ClientIpConfig::from_env_values(&mode, &trusted_cidrs, app_env).map_err(client_ip_config_error)
+}
+
+fn client_ip_config_error(error: ClientIpConfigError) -> ConfigError {
+    let var = match &error {
+        ClientIpConfigError::InvalidMode { .. }
+        | ClientIpConfigError::LocalDevelopmentOutsideDevelopment { .. } => ENV_CLIENT_IP_MODE,
+        ClientIpConfigError::InvalidCidr { .. } | ClientIpConfigError::EmptyTrustedCidrs => {
+            ENV_TRUSTED_BFF_CIDRS
+        }
+    };
+    ConfigError::InvalidValue {
+        var,
+        reason: error.to_string(),
     }
 }
 
@@ -574,7 +617,42 @@ fn read_email_from_name(var: &'static str, default: String) -> Result<Option<Str
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
+
+    static AUTH_CLIENT_IP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct AuthClientIpEnvironmentGuard {
+        _lock: MutexGuard<'static, ()>,
+        originals: [(&'static str, Option<OsString>); 3],
+    }
+
+    impl AuthClientIpEnvironmentGuard {
+        fn acquire() -> Self {
+            let lock = AUTH_CLIENT_IP_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let names = [ENV_APP_ENV, ENV_CLIENT_IP_MODE, ENV_TRUSTED_BFF_CIDRS];
+            let originals = names.map(|name| (name, std::env::var_os(name)));
+            Self {
+                _lock: lock,
+                originals,
+            }
+        }
+    }
+
+    impl Drop for AuthClientIpEnvironmentGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.originals {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
 
     // ── Redis config parsing ──────────────────────────────────────
 
@@ -816,6 +894,7 @@ mod tests {
             jwt_access_secret: "a".repeat(32),
             totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string(),
+            client_ip: ClientIpConfig::trusted_header(vec![IpCidr::parse("10.0.0.0/8").unwrap()]),
             ..AppConfig::default()
         }
     }
@@ -962,6 +1041,7 @@ mod tests {
     fn staging_bypasses_production_secret_validation() {
         let config = AppConfig {
             app_env: "staging".to_string(),
+            client_ip: ClientIpConfig::trusted_header(vec![IpCidr::parse("10.0.0.0/8").unwrap()]),
             ..AppConfig::default()
         };
 
@@ -1093,5 +1173,46 @@ mod tests {
             "AppConfig Debug leaked the SMTP password: {rendered}"
         );
         assert!(rendered.contains("Sensitive(***)"));
+    }
+
+    #[test]
+    fn auth_client_ip_configuration_loads_from_named_environment_variables() {
+        let _environment = AuthClientIpEnvironmentGuard::acquire();
+
+        // Given: explicit AuthServer trust settings in the process environment.
+        std::env::set_var(ENV_APP_ENV, "production");
+        std::env::set_var(ENV_CLIENT_IP_MODE, "trusted-header");
+        std::env::set_var(ENV_TRUSTED_BFF_CIDRS, "10.0.0.0/8, 2001:db8::/32");
+
+        // When: the typed application configuration is loaded.
+        let result = AppConfig::from_env();
+
+        // Then: the named values are returned as typed mode and CIDRs.
+        let config = result.unwrap();
+        assert_eq!(config.client_ip.mode, ClientIpMode::TrustedHeader);
+        assert_eq!(config.client_ip.trusted_cidrs.len(), 2);
+        assert!(config.client_ip.trusts_peer("10.1.2.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn auth_client_ip_production_configuration_rejects_missing_trusted_cidrs() {
+        let _environment = AuthClientIpEnvironmentGuard::acquire();
+
+        // Given: a non-development trusted-header mode without a peer allow-list.
+        std::env::set_var(ENV_APP_ENV, "production");
+        std::env::set_var(ENV_CLIENT_IP_MODE, "trusted-header");
+        std::env::set_var(ENV_TRUSTED_BFF_CIDRS, "");
+
+        // When: the typed application configuration is loaded.
+        let result = AppConfig::from_env();
+
+        // Then: startup fails at the trusted CIDR boundary.
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidValue {
+                var: ENV_TRUSTED_BFF_CIDRS,
+                ..
+            })
+        ));
     }
 }
