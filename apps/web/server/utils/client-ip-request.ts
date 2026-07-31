@@ -90,7 +90,7 @@ export function getCanonicalClientIp(event: ClientIpRequestEvent): CanonicalIp {
       clientIpMode: runtimeConfig.clientIpMode,
       trustedIngressCidrs: runtimeConfig.trustedIngressCidrs,
     },
-    process.env.APP_ENV ?? process.env.NODE_ENV ?? '',
+    runtimeConfig.appEnv ?? '',
   )
   return extractCanonicalClientIp(event, config)
 }

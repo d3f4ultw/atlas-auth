@@ -11,6 +11,9 @@ import {
   parseTrustedCidrs,
   trustedCidrContains,
 } from '../../server/utils/client-ip'
+import {
+  parseBffClientIpConfig,
+} from '../../server/utils/client-ip-request'
 import { readWebSource } from '../logout-session-sync/helpers'
 
 test('canonical IP parser accepts IPv4 and canonical IPv6 while normalizing mapped IPv6', () => {
@@ -104,10 +107,12 @@ test('Nuxt runtime config declares the server-only client-IP environment boundar
   // Given: the existing Nuxt runtime configuration source.
   const source = readWebSource('nuxt.config.ts')
 
-  // When/Then: both exact environment names map to server-only runtime keys.
+  // When/Then: exact environment names map to server-only runtime keys.
   assert.match(source, /clientIpMode:\s*process\.env\.NUXT_CLIENT_IP_MODE/)
   assert.match(source, /trustedIngressCidrs:\s*process\.env\.NUXT_TRUSTED_INGRESS_CIDRS/)
+  assert.match(source, /appEnv:\s*process\.env\.APP_ENV/)
   assert.doesNotMatch(source, /public:\s*\{[\s\S]*clientIpMode/)
+  assert.doesNotMatch(source, /public:\s*\{[\s\S]*appEnv/)
 })
 
 test('rejects_zero_prefix_trusted_cidr', () => {
@@ -125,4 +130,60 @@ test('accepts_normal_trusted_cidr', () => {
   // When: parseTrustedCidr processes it.
   // Then: it parses without throwing.
   assert.doesNotThrow(() => parseTrustedCidr('203.0.113.5/24'))
+})
+
+test('parseBffClientIpConfig rejects local-development with empty or non-development appEnv', () => {
+  // Given: local-development mode with appEnv that is not 'development'.
+  // When/Then: each missing or non-development environment value fails closed.
+  assert.throws(
+    () => parseBffClientIpConfig(
+      { clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT, trustedIngressCidrs: '' },
+      '',
+    ),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
+  )
+  assert.throws(
+    () => parseBffClientIpConfig(
+      { clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT, trustedIngressCidrs: '' },
+      'staging',
+    ),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
+  )
+  assert.throws(
+    () => parseBffClientIpConfig(
+      { clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT, trustedIngressCidrs: '' },
+      'production',
+    ),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
+  )
+})
+
+test('parseBffClientIpConfig accepts local-development with appEnv=development', () => {
+  // Given: the local-development mode with the runtime config shape used by getCanonicalClientIp.
+  const config = parseBffClientIpConfig(
+    { clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT, trustedIngressCidrs: '' },
+    'development',
+  )
+
+  // When/Then: only explicit development environment unlocks the mode.
+  assert.equal(config.mode, CLIENT_IP_MODE.LOCAL_DEVELOPMENT)
+  assert.equal(config.trustedCidrs.length, 0)
+})
+
+test('parseBffClientIpConfig passes trusted-header with valid CIDRs and any appEnv', () => {
+  // Given: trusted-header mode with valid CIDRs — works regardless of appEnv.
+  const prod = parseBffClientIpConfig(
+    { clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER, trustedIngressCidrs: '10.0.0.0/8' },
+    'production',
+  )
+  const staging = parseBffClientIpConfig(
+    { clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER, trustedIngressCidrs: '10.0.0.0/8' },
+    'staging',
+  )
+
+  // When/Then: trusted-header does not gate on appEnv; only CIDRs matter.
+  assert.equal(prod.mode, CLIENT_IP_MODE.TRUSTED_HEADER)
+  assert.equal(staging.mode, CLIENT_IP_MODE.TRUSTED_HEADER)
+  assert.equal(prod.trustedCidrs.length, 1)
+  assert.equal(staging.trustedCidrs.length, 1)
 })
