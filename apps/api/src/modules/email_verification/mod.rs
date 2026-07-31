@@ -9,10 +9,8 @@ pub mod dto;
 pub mod repository;
 pub mod service;
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{Extension, State},
     http::HeaderMap,
     routing::post,
     Json, Router,
@@ -20,7 +18,7 @@ use axum::{
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
-use crate::common::{self, response::ApiResponse};
+use crate::common::{self, middleware::CanonicalClientIp, response::ApiResponse};
 use crate::modules::openapi::dto::{
     AuthUserApiResponse, EmptyOkApiResponse, ErrorResponse, LoginApiResponse,
 };
@@ -131,11 +129,11 @@ async fn validate_bearer_session(
 )]
 pub(crate) async fn send_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::send_verification(&state, user_id, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::empty())
@@ -161,11 +159,11 @@ pub(crate) async fn send_handler(
 )]
 pub(crate) async fn resend_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::resend_verification(&state, user_id, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::empty())
@@ -194,12 +192,12 @@ pub(crate) async fn resend_handler(
 )]
 pub(crate) async fn verify_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::VerifyEmailRequest>,
 ) -> AppResult<ApiResponse<crate::modules::auth::dto::AuthUserResponse>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::verify_email(&state, user_id, &body.code, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))
@@ -226,11 +224,11 @@ pub(crate) async fn verify_handler(
 )]
 pub(crate) async fn challenge_verify_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::ChallengeVerifyRequest>,
 ) -> AppResult<ApiResponse<crate::modules::auth::dto::LoginResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::verify_challenge(
         &state,
@@ -265,11 +263,11 @@ pub(crate) async fn challenge_verify_handler(
 )]
 pub(crate) async fn challenge_resend_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::ChallengeResendRequest>,
 ) -> AppResult<ApiResponse<()>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::resend_via_challenge(&state, body.challenge_token, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::empty())

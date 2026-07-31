@@ -23,7 +23,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const data = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/2fa/disable', {
+      callAuthServer(event, '/auth/2fa/disable', {
         expectNoData: true,
         method: 'POST',
         token,

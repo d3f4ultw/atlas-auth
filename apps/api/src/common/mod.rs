@@ -4,6 +4,7 @@ pub mod errors;
 pub mod extractors;
 pub mod jwt;
 pub mod middleware;
+pub mod rate_limit;
 pub mod redis;
 pub mod response;
 pub mod tokens;

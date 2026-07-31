@@ -9,7 +9,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const status = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/2fa/status', { token, validate: isTwoFactorStatus }),
+      callAuthServer(event, '/auth/2fa/status', { token, validate: isTwoFactorStatus }),
     )
     return status
   } catch (err) {

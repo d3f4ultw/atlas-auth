@@ -1,5 +1,7 @@
 import { sendRedirect } from 'h3'
 import { buildAuthServerUrl } from '~/server/utils/authserver'
+import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
+import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 
 /**
@@ -19,7 +21,10 @@ import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/er
  */
 export default defineEventHandler(async (event) => {
   try {
+    const clientIp = getCanonicalClientIp(event)
+    const headers = buildAuthServerHeaders({}, clientIp.value)
     const response = await fetch(buildAuthServerUrl('/auth/oauth/google'), {
+      headers,
       redirect: 'manual',
     })
 
@@ -40,6 +45,10 @@ export default defineEventHandler(async (event) => {
   } catch (err) {
     if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
       throw err
+    }
+
+    if (isClientIpBoundaryError(err)) {
+      return sendBffError(event, BffErrorCode.SERVER_ERROR, 500)
     }
 
     // Network failures or unexpected upstream responses fall through to
