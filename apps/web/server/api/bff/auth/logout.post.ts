@@ -15,7 +15,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await callAuthServer('/auth/logout', {
+    await callAuthServer(event, '/auth/logout', {
       expectNoData: true,
       method: 'POST',
       body: { refresh_token: session.refreshToken },

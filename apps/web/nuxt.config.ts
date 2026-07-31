@@ -1,4 +1,13 @@
 import tailwindcss from "@tailwindcss/vite"
+import { CLIENT_IP_MODE_LOCAL_DEVELOPMENT } from './server/utils/client-ip'
+
+const clientIpRuntimeConfig = {
+  clientIpMode: process.env.NUXT_CLIENT_IP_MODE ?? CLIENT_IP_MODE_LOCAL_DEVELOPMENT,
+  trustedIngressCidrs: process.env.NUXT_TRUSTED_INGRESS_CIDRS ?? '',
+} satisfies {
+  readonly clientIpMode: string
+  readonly trustedIngressCidrs: string
+}
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
@@ -86,6 +95,8 @@ export default defineNuxtConfig({
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
     secret: process.env.NUXT_SECRET || '',
     webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
+    clientIpMode: clientIpRuntimeConfig.clientIpMode,
+    trustedIngressCidrs: clientIpRuntimeConfig.trustedIngressCidrs,
     // Public values are exposed to the browser.
     public: {
       appName: process.env.NUXT_PUBLIC_APP_NAME || 'AdvancedAuth',

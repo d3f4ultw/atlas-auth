@@ -23,7 +23,7 @@ export default defineEventHandler(async (event) => {
   try {
     const _as = performance.now()
     const user = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/me', { token, validate: isUserObject }),
+      callAuthServer(event, '/auth/me', { token, validate: isUserObject }),
     )
     emitTiming(correlationId, 'bff.auth.me.authserver_call', _as)
     emitTiming(correlationId, 'bff.auth.me.total', _start)

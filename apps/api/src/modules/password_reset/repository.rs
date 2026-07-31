@@ -252,6 +252,28 @@ pub async fn find_valid_token_pg(
     .map_err(AppError::from)
 }
 
+/// Identity-only lookup: returns the UUID of any active (not used, not
+/// expired) reset-token row for the user.  Does NOT inspect `token_hash` —
+/// this is safe for building rate-limit identity keys without validating or
+/// consuming the submitted proof.
+pub async fn find_active_token_identity_pg(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> AppResult<Option<Uuid>> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM password_reset_tokens \
+         WHERE user_id = $1 \
+           AND used_at IS NULL \
+           AND expires_at > NOW() \
+         ORDER BY created_at DESC \
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)
+}
+
 pub async fn mark_token_used_pg(pool: &PgPool, id: Uuid) -> AppResult<()> {
     sqlx::query("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1")
         .bind(id)
