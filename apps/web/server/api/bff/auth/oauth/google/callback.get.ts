@@ -4,6 +4,8 @@ import {
   createBffSession,
   setChallengeCookie,
 } from '~/server/utils/authserver'
+import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
+import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 import { emitTiming, genCorrelationId } from '~/server/utils/timing'
@@ -33,10 +35,8 @@ export default defineEventHandler(async (event) => {
 
   try {
     const callbackUrl = buildAuthServerUrl(upstreamPath)
-
-    const _forward = performance.now()
-    const upstreamResponse = await fetch(callbackUrl, {
-      method: 'GET',
+    const clientIp = getCanonicalClientIp(event)
+    const headers = buildAuthServerHeaders({
       headers: {
         Accept: 'application/json',
         'X-Correlation-Id': correlationId,
@@ -44,6 +44,12 @@ export default defineEventHandler(async (event) => {
           ? { 'user-agent': incomingUserAgent }
           : {}),
       },
+    }, clientIp.value)
+
+    const _forward = performance.now()
+    const upstreamResponse = await fetch(callbackUrl, {
+      method: 'GET',
+      headers,
       redirect: 'manual',
     })
 
@@ -119,6 +125,10 @@ export default defineEventHandler(async (event) => {
   } catch (err) {
     if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
       throw err
+    }
+
+    if (isClientIpBoundaryError(err)) {
+      return sendBffError(event, BffErrorCode.SERVER_ERROR, 500)
     }
 
     console.error('[Google OAuth callback failed]')

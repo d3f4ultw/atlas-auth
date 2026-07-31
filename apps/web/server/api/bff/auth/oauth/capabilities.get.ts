@@ -9,9 +9,9 @@ import { getH3ErrorMessage } from '~/server/utils/errors'
  * `{ google_oauth_enabled: false }` so a hidden Google option (or a
  * misconfigured AuthServer) never leaks into the UI as "available".
  */
-export default defineEventHandler(async () => {
+export default defineEventHandler(async (event) => {
   try {
-    const data = await callAuthServer('/auth/oauth/capabilities', {
+    const data = await callAuthServer(event, '/auth/oauth/capabilities', {
       validate: isOAuthCapabilities,
     })
     return { google_oauth_enabled: data.google_oauth_enabled }

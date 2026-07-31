@@ -1,16 +1,15 @@
 pub mod dto;
 pub mod service;
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{Extension, Path, State},
     http::HeaderMap,
     routing::{delete, get, post},
     Json, Router,
 };
 
 use crate::common::errors::{AppError, AppResult};
+use crate::common::middleware::CanonicalClientIp;
 use crate::common::response::ApiResponse;
 use crate::AppState;
 
@@ -50,11 +49,11 @@ pub(crate) fn rate_limited_router() -> Router<AppState> {
 )]
 pub(crate) async fn register_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::RegisterRequest>,
 ) -> AppResult<ApiResponse<dto::RegisterResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     let resp = service::register(&state, body, Some(&ip), ua.as_deref()).await?;
@@ -78,11 +77,11 @@ pub(crate) async fn register_handler(
 )]
 pub(crate) async fn login_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::LoginRequest>,
 ) -> AppResult<ApiResponse<dto::LoginResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     let resp = service::login(&state, body, Some(&ip), ua.as_deref()).await?;
@@ -105,11 +104,11 @@ pub(crate) async fn login_handler(
 )]
 pub(crate) async fn refresh_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::RefreshRequest>,
 ) -> AppResult<ApiResponse<dto::TokenResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     let resp = service::refresh(&state, body, Some(&ip), ua.as_deref()).await?;
@@ -137,14 +136,14 @@ pub(crate) async fn refresh_handler(
 )]
 async fn change_password_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::ChangePasswordRequest>,
 ) -> AppResult<ApiResponse<()>> {
     let token = extract_bearer_token(&headers).ok_or_else(|| {
         AppError::Authentication("missing or invalid Authorization header".into())
     })?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     service::change_password(&state, body, &token, Some(&ip), ua.as_deref()).await?;
@@ -168,11 +167,11 @@ async fn change_password_handler(
 )]
 async fn logout_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::LogoutRequest>,
 ) -> AppResult<ApiResponse<()>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     service::logout(&state, body, Some(&ip), ua.as_deref()).await?;
@@ -259,14 +258,14 @@ async fn list_sessions_handler(
 )]
 async fn revoke_session_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Path(session_id): Path<uuid::Uuid>,
 ) -> AppResult<ApiResponse<dto::RevokeSessionResponse>> {
     let token = extract_bearer_token(&headers).ok_or_else(|| {
         AppError::Authentication("missing or invalid Authorization header".into())
     })?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     let resp =
@@ -288,13 +287,13 @@ async fn revoke_session_handler(
 )]
 async fn logout_others_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<dto::LogoutOthersResponse>> {
     let token = extract_bearer_token(&headers).ok_or_else(|| {
         AppError::Authentication("missing or invalid Authorization header".into())
     })?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
 
     let resp = service::logout_others(&state, &token, Some(&ip), ua.as_deref()).await?;

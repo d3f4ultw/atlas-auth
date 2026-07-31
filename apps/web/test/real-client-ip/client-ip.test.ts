@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  CLIENT_IP_MODE,
+  ClientIpCidrParseError,
+  ClientIpConfigError,
+  ClientIpParseError,
+  parseCanonicalIp,
+  parseClientIpConfig,
+  parseTrustedCidr,
+  parseTrustedCidrs,
+  trustedCidrContains,
+} from '../../server/utils/client-ip'
+import { readWebSource } from '../logout-session-sync/helpers'
+
+test('canonical IP parser accepts IPv4 and canonical IPv6 while normalizing mapped IPv6', () => {
+  // Given: native IPv4, expanded IPv6, and an IPv4-mapped IPv6 literal.
+  const ipv4 = parseCanonicalIp('192.0.2.7')
+  const ipv6 = parseCanonicalIp('2001:0db8:0:0:0:0:0:7')
+  const mapped = parseCanonicalIp('::ffff:192.0.2.7')
+
+  // When/Then: typed results preserve family and use canonical text.
+  assert.deepEqual(ipv4, { family: 4, value: '192.0.2.7', bits: 3221225991n })
+  assert.equal(ipv6.value, '2001:db8::7')
+  assert.deepEqual(mapped, ipv4)
+})
+
+test('canonical IP parser rejects empty, padded, multi-value, malformed, and unspecified input', () => {
+  // Given: values that cannot identify exactly one usable address.
+  const invalidValues = [
+    '',
+    ' 192.0.2.7',
+    '192.0.2.7 ',
+    '192.0.2.7,198.51.100.8',
+    'not-an-ip',
+    '0.0.0.0',
+    '::',
+    '::ffff:0.0.0.0',
+  ]
+
+  // When/Then: every ambiguous or unusable literal throws the typed parser error.
+  for (const value of invalidValues) {
+    assert.throws(() => parseCanonicalIp(value), ClientIpParseError)
+  }
+})
+
+test('trusted CIDR membership handles IPv4, IPv6, and mapped IPv4 input', () => {
+  // Given: one IPv4 and one IPv6 trusted network.
+  const ipv4Cidr = parseTrustedCidr('192.0.2.0/24')
+  const ipv6Cidr = parseTrustedCidr('2001:db8::/32')
+
+  // When/Then: hits, misses, and mapped input use the canonical address value.
+  assert.equal(trustedCidrContains(ipv4Cidr, parseCanonicalIp('192.0.2.7')), true)
+  assert.equal(trustedCidrContains(ipv4Cidr, parseCanonicalIp('::ffff:192.0.2.7')), true)
+  assert.equal(trustedCidrContains(ipv4Cidr, parseCanonicalIp('198.51.100.7')), false)
+  assert.equal(trustedCidrContains(ipv6Cidr, parseCanonicalIp('2001:db8:1::7')), true)
+  assert.equal(trustedCidrContains(ipv6Cidr, parseCanonicalIp('2001:db9::7')), false)
+})
+
+test('trusted CIDR parser trims list separators but rejects blank entries and malformed values', () => {
+  // Given: comma-separated configuration with outer whitespace.
+  const parsed = parseTrustedCidrs(' 192.0.2.0/24, 2001:db8::/32 ')
+
+  // When/Then: valid entries are typed, while ambiguity is rejected.
+  assert.equal(parsed.length, 2)
+  assert.equal(parsed[0]?.network.value, '192.0.2.0')
+  assert.equal(parsed[1]?.network.value, '2001:db8::')
+  assert.throws(() => parseTrustedCidrs('192.0.2.0/24,'), ClientIpCidrParseError)
+  assert.throws(() => parseTrustedCidrs('192.0.2.0/24, ,2001:db8::/32'), ClientIpCidrParseError)
+  assert.throws(() => parseTrustedCidr('192.0.2.0/99'), ClientIpCidrParseError)
+})
+
+test('client IP config accepts only explicit local development fallback and requires trusted CIDRs otherwise', () => {
+  // Given: development fallback and non-development trusted-header inputs.
+  const local = parseClientIpConfig({
+    mode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+    trustedCidrs: '',
+    appEnv: 'development',
+  })
+  const trusted = parseClientIpConfig({
+    mode: CLIENT_IP_MODE.TRUSTED_HEADER,
+    trustedCidrs: '10.0.0.0/8,2001:db8::/32',
+    appEnv: 'production',
+  })
+
+  // When/Then: only the explicit development mode may omit trusted CIDRs.
+  assert.equal(local.mode, CLIENT_IP_MODE.LOCAL_DEVELOPMENT)
+  assert.equal(trusted.mode, CLIENT_IP_MODE.TRUSTED_HEADER)
+  assert.throws(
+    () => parseClientIpConfig({ mode: CLIENT_IP_MODE.TRUSTED_HEADER, trustedCidrs: '', appEnv: 'production' }),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'empty-trusted-cidrs',
+  )
+  assert.throws(
+    () => parseClientIpConfig({ mode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT, trustedCidrs: '', appEnv: 'staging' }),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
+  )
+  assert.throws(
+    () => parseClientIpConfig({ mode: 'unexpected', trustedCidrs: '', appEnv: 'development' }),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'invalid-mode',
+  )
+})
+
+test('Nuxt runtime config declares the server-only client-IP environment boundary', () => {
+  // Given: the existing Nuxt runtime configuration source.
+  const source = readWebSource('nuxt.config.ts')
+
+  // When/Then: both exact environment names map to server-only runtime keys.
+  assert.match(source, /clientIpMode:\s*process\.env\.NUXT_CLIENT_IP_MODE/)
+  assert.match(source, /trustedIngressCidrs:\s*process\.env\.NUXT_TRUSTED_INGRESS_CIDRS/)
+  assert.doesNotMatch(source, /public:\s*\{[\s\S]*clientIpMode/)
+})
+
+test('rejects_zero_prefix_trusted_cidr', () => {
+  // Given: native IPv4 /0, native IPv6 /0, unspecified IPv4 /0, and unspecified IPv6 /0.
+  // When: parseTrustedCidr evaluates each.
+  // Then: all are rejected with ClientIpCidrParseError — zero prefix and unspecified independently.
+  assert.throws(() => parseTrustedCidr('192.0.2.1/0'), ClientIpCidrParseError)
+  assert.throws(() => parseTrustedCidr('2001:db8::1/0'), ClientIpCidrParseError)
+  assert.throws(() => parseTrustedCidr('0.0.0.0/0'), ClientIpCidrParseError)
+  assert.throws(() => parseTrustedCidr('::/0'), ClientIpCidrParseError)
+})
+
+test('accepts_normal_trusted_cidr', () => {
+  // Given: a typical IPv4 /24 CIDR.
+  // When: parseTrustedCidr processes it.
+  // Then: it parses without throwing.
+  assert.doesNotThrow(() => parseTrustedCidr('203.0.113.5/24'))
+})

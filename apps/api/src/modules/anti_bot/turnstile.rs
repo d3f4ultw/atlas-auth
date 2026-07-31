@@ -30,20 +30,18 @@ struct TurnstileResponse {
 /// solved, `Ok(false)` when the token is invalid or expired, and
 /// `Err(AppError::Internal)` when the HTTP call itself fails.
 ///
-/// `ip` is forwarded as the `remoteip` parameter when present, which
-/// helps Cloudflare with bot-detection accuracy.
+/// `canonical_ip` is forwarded as the `remoteip` parameter when present,
+/// which helps Cloudflare with bot-detection accuracy. Callers obtain this
+/// value from the validated AuthServer request identity extension before
+/// adapting it to this string-based provider boundary.
 pub async fn verify_turnstile(
     client: &Client,
     verify_url: &str,
     secret_key: &str,
     token: &str,
-    ip: Option<&str>,
+    canonical_ip: Option<&str>,
 ) -> AppResult<bool> {
-    let mut form = vec![("secret", secret_key), ("response", token)];
-
-    if let Some(remote_ip) = ip {
-        form.push(("remoteip", remote_ip));
-    }
+    let form = build_turnstile_form(secret_key, token, canonical_ip);
 
     let resp = client
         .post(verify_url)
@@ -57,6 +55,20 @@ pub async fn verify_turnstile(
     })?;
 
     Ok(body.success)
+}
+
+fn build_turnstile_form<'a>(
+    secret_key: &'a str,
+    token: &'a str,
+    canonical_ip: Option<&'a str>,
+) -> Vec<(&'a str, &'a str)> {
+    let mut form = vec![("secret", secret_key), ("response", token)];
+
+    if let Some(remote_ip) = canonical_ip {
+        form.push(("remoteip", remote_ip));
+    }
+
+    form
 }
 
 #[cfg(test)]
@@ -103,5 +115,19 @@ mod tests {
         let json = r#"{"success": false, "error-codes": ["missing-input-secret"]}"#;
         let resp: TurnstileResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.error_codes, vec!["missing-input-secret"]);
+    }
+
+    #[test]
+    fn canonical_ip_is_forwarded_as_turnstile_remoteip() {
+        let form = build_turnstile_form("secret", "challenge", Some("2001:db8::7"));
+
+        assert_eq!(
+            form,
+            vec![
+                ("secret", "secret"),
+                ("response", "challenge"),
+                ("remoteip", "2001:db8::7"),
+            ]
+        );
     }
 }

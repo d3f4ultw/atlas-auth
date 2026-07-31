@@ -11,7 +11,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/sessions/logout-others', {
+      callAuthServer(event, '/auth/sessions/logout-others', {
         method: 'POST',
         token,
         validate: isLogoutOthersResponse,

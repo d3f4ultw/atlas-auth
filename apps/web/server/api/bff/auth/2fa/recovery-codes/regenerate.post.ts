@@ -19,7 +19,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const data = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/2fa/recovery-codes/regenerate', {
+      callAuthServer(event, '/auth/2fa/recovery-codes/regenerate', {
         method: 'POST',
         token,
         body: { code: body.code },

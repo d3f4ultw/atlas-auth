@@ -9,7 +9,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const { sessions } = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/sessions', { token, validate: isSessionListResponse }),
+      callAuthServer(event, '/auth/sessions', { token, validate: isSessionListResponse }),
     )
     return { sessions }
   } catch (err) {

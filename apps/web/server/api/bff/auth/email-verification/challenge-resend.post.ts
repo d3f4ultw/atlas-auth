@@ -14,7 +14,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await callAuthServer('/auth/email-verification/challenge/resend', {
+    await callAuthServer(event, '/auth/email-verification/challenge/resend', {
       expectNoData: true,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,
