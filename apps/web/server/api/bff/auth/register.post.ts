@@ -39,7 +39,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const response = await callAuthServer('/auth/register', {
+    const response = await callAuthServer(event, '/auth/register', {
       validate: isRegisterResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,

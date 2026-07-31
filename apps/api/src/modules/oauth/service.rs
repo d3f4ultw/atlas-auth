@@ -10,6 +10,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
+use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::{self, tokens};
 use crate::modules::auth::dto::{AuthUserResponse, SessionResponse};
 use crate::modules::{oauth_accounts, refresh_tokens, security_events, sessions, users};
@@ -180,6 +181,19 @@ pub async fn handle_google_callback(
     super::repository::mark_oauth_state_used(&state.db, stored_state.id).await?;
     emit_timing(cid, "oauth.callback.state_lookup", t_state);
 
+    // ── OAuth state-linked identity bucket (independent of IP Governor) ─────────
+    // Key: Composite(Flow(OAuth), ChallengeId(stored_state.id))
+    // Only provider-exchange, userinfo, email-verification, and account-linking
+    // failures after safe state resolution increment this bucket. Success clears
+    // it. Malformed query, missing code, disabled provider, invalid/expired/
+    // replayed state, DB errors, 2FA challenge errors, and session/token errors
+    // leave it untouched.
+    let oauth_state_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::OAuth),
+        RateLimitKey::ChallengeId(stored_state.id),
+    ]));
+    let oauth_failure_policy = RateLimitPolicy::ten_per_sixty();
+
     let t_code = Instant::now();
     let client = build_google_client!(state);
 
@@ -187,7 +201,14 @@ pub async fn handle_google_callback(
         .exchange_code(AuthorizationCode::new(code))
         .request_async(&state.oauth_client)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to exchange authorization code: {e}")))?;
+        .map_err(|e| {
+            let _ = state.rate_limiter.check_and_increment(
+                &oauth_state_key,
+                &oauth_failure_policy,
+                Instant::now(),
+            );
+            AppError::Internal(format!("failed to exchange authorization code: {e}"))
+        })?;
     emit_timing(cid, "oauth.callback.code_exchange", t_code);
 
     let access_token = token_response.access_token().secret();
@@ -199,10 +220,22 @@ pub async fn handle_google_callback(
         .bearer_auth(access_token)
         .send()
         .await
-        .map_err(|e| AppError::Internal(format!("failed to fetch Google userinfo: {e}")))?;
+        .map_err(|e| {
+            let _ = state.rate_limiter.check_and_increment(
+                &oauth_state_key,
+                &oauth_failure_policy,
+                Instant::now(),
+            );
+            AppError::Internal(format!("failed to fetch Google userinfo: {e}"))
+        })?;
 
     let status = userinfo_response.status();
     if !status.is_success() {
+        let _ = state.rate_limiter.check_and_increment(
+            &oauth_state_key,
+            &oauth_failure_policy,
+            Instant::now(),
+        );
         return Err(AppError::Internal(format!(
             "Google userinfo request failed with status {}",
             status
@@ -210,6 +243,11 @@ pub async fn handle_google_callback(
     }
 
     let userinfo: GoogleUserInfo = userinfo_response.json().await.map_err(|e| {
+        let _ = state.rate_limiter.check_and_increment(
+            &oauth_state_key,
+            &oauth_failure_policy,
+            Instant::now(),
+        );
         AppError::Internal(format!("failed to parse Google userinfo response: {e}"))
     })?;
     emit_timing(cid, "oauth.callback.userinfo", t_info);
@@ -232,14 +270,32 @@ pub async fn handle_google_callback(
             tracing::warn!("failed to write security event (auth.oauth.google.email_not_verified)");
         }
 
+        let _ = state.rate_limiter.check_and_increment(
+            &oauth_state_key,
+            &oauth_failure_policy,
+            Instant::now(),
+        );
+
         return Err(AppError::Validation(
             "Google email is not verified — cannot link account".into(),
         ));
     }
 
     let t_user = Instant::now();
-    let (user, account_action) =
-        link_or_create_user(&state.db, &userinfo, ip_address, user_agent).await?;
+    let (user, account_action) = link_or_create_user(&state.db, &userinfo, ip_address, user_agent)
+        .await
+        .inspect_err(|e| {
+            // Provider link failure: account exists with a password (hybrid).
+            // Only Conflict (hybrid-account) counts against this OAuth state;
+            // DB errors and internal errors pass through without increment.
+            if matches!(&e, AppError::Conflict(_)) {
+                let _ = state.rate_limiter.check_and_increment(
+                    &oauth_state_key,
+                    &oauth_failure_policy,
+                    Instant::now(),
+                );
+            }
+        })?;
     tracing::info!(
         target: "oauth",
         correlation_id = cid.unwrap_or("none"),
@@ -281,6 +337,9 @@ pub async fn handle_google_callback(
         };
 
         emit_timing(cid, "oauth.callback.total", _cb_start);
+
+        // OAuth success: clear only the matching state-linked identity failure bucket.
+        state.rate_limiter.clear_key(&oauth_state_key);
 
         return Ok(OAuthCallbackResponse {
             user: user_resp,
@@ -372,6 +431,9 @@ pub async fn handle_google_callback(
         account_action,
         "timing",
     );
+
+    // OAuth success: clear only the matching state-linked identity failure bucket.
+    state.rate_limiter.clear_key(&oauth_state_key);
 
     Ok(OAuthCallbackResponse {
         user: user_resp,

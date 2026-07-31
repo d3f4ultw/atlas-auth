@@ -1,5 +1,7 @@
-import { createError } from 'h3'
+import { createError, type H3Event } from 'h3'
 import { buildAuthServerUrl } from './authserver'
+import { buildAuthServerHeaders } from './auth-client-headers'
+import { getCanonicalClientIp, isClientIpBoundaryError } from './client-ip-request'
 
 export enum AuthErrorCode {
   INVALID_CREDENTIALS = 'INVALID_CREDENTIALS',
@@ -130,34 +132,31 @@ export function extractAuthMessage(body: unknown): string | undefined {
 }
 
 export async function callAuthServer<T>(
+  event: H3Event,
   path: string,
   options: DataCallAuthServerOptions<T>,
 ): Promise<T>
 export async function callAuthServer(
+  event: H3Event,
   path: string,
   options: NoDataCallAuthServerOptions,
 ): Promise<void>
 export async function callAuthServer<T>(
+  event: H3Event,
   path: string,
   options: CallAuthServerOptions<T>,
 ): Promise<T | void> {
   const url = buildAuthServerUrl(path)
-  const headers = new Headers((options.headers as HeadersInit) ?? undefined)
-
-  headers.set('Accept', 'application/json')
-  if (options.body !== undefined && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
-  }
-  if (options.token) {
-    headers.set('Authorization', `Bearer ${options.token}`)
-  }
-
-  const body =
-    options.body !== undefined && headers.get('Content-Type') === 'application/json'
-      ? JSON.stringify(options.body)
-      : (options.body as BodyInit | undefined)
 
   try {
+    const clientIp = getCanonicalClientIp(event)
+    const headers = buildAuthServerHeaders(options, clientIp.value)
+
+    const body =
+      options.body !== undefined && headers.get('Content-Type') === 'application/json'
+        ? JSON.stringify(options.body)
+        : (options.body as BodyInit | undefined)
+
     const response = await fetch(url, {
       method: options.method ?? 'GET',
       headers,
@@ -215,6 +214,12 @@ export async function callAuthServer<T>(
     }
     return payload
   } catch (err) {
+    if (isClientIpBoundaryError(err)) {
+      throw createError({
+        statusCode: 500,
+        statusMessage: AuthErrorCode.SERVER_ERROR,
+      })
+    }
     if (err instanceof TypeError) {
       throw createError({
         statusCode: 503,

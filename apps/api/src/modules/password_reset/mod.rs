@@ -2,16 +2,15 @@ pub mod dto;
 pub mod repository;
 pub mod service;
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{Extension, State},
     http::HeaderMap,
     routing::post,
     Json, Router,
 };
 
 use crate::common::errors::AppResult;
+use crate::common::middleware::CanonicalClientIp;
 use crate::common::response::ApiResponse;
 use crate::modules::openapi::dto::{
     ErrorResponse, PasswordResetMessageApiResponse, PasswordResetVerifyApiResponse,
@@ -47,11 +46,11 @@ pub fn router() -> Router<AppState> {
 )]
 pub(crate) async fn request_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::PasswordResetRequestRequest>,
 ) -> AppResult<ApiResponse<dto::PasswordResetMessageResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::request_password_reset(&state, body, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))
@@ -78,11 +77,11 @@ pub(crate) async fn request_handler(
 )]
 pub(crate) async fn verify_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::PasswordResetVerifyRequest>,
 ) -> AppResult<ApiResponse<dto::PasswordResetVerifyResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::verify_password_reset(&state, body, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))
@@ -110,11 +109,11 @@ pub(crate) async fn verify_handler(
 )]
 pub(crate) async fn confirm_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::PasswordResetConfirmRequest>,
 ) -> AppResult<ApiResponse<dto::PasswordResetMessageResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::confirm_password_reset(&state, body, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))

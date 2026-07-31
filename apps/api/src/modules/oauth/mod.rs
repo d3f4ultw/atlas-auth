@@ -2,15 +2,14 @@ pub mod dto;
 pub mod repository;
 pub mod service;
 
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Redirect};
 use axum::Router;
 
 use crate::common::errors::{AppError, AppResult};
-use crate::modules::openapi::dto::{
-    ErrorResponse, OAuthCapabilitiesApiResponse,
-};
+use crate::common::middleware::CanonicalClientIp;
+use crate::modules::openapi::dto::{ErrorResponse, OAuthCapabilitiesApiResponse};
 use crate::AppState;
 
 use self::dto::{OAuthCallbackQuery, OAuthCallbackResponse};
@@ -74,6 +73,7 @@ async fn initiate_handler(State(state): State<AppState>) -> AppResult<Redirect> 
 )]
 async fn callback_handler(
     State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     Query(query): Query<OAuthCallbackQuery>,
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
@@ -90,11 +90,7 @@ async fn callback_handler(
         .code
         .ok_or_else(|| AppError::Validation("missing oauth authorization code".into()))?;
 
-    let ip_address = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim())
-        .filter(|s| !s.is_empty());
+    let ip_address = client_ip.to_string();
 
     let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
 
@@ -103,9 +99,15 @@ async fn callback_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let response =
-        service::handle_google_callback(&state, code, query.state, correlation_id, ip_address, user_agent)
-            .await?;
+    let response = service::handle_google_callback(
+        &state,
+        code,
+        query.state,
+        correlation_id,
+        Some(&ip_address),
+        user_agent,
+    )
+    .await?;
 
     Ok(Json(response))
 }

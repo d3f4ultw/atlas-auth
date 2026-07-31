@@ -8,6 +8,8 @@
 // would force each helper to become `pub(crate)`, creating artificial module
 // boundaries for a single domain concept.
 
+use std::time::Instant;
+
 use chrono::{Duration, Utc};
 use rand::distributions::Alphanumeric;
 use rand::rngs::OsRng;
@@ -19,14 +21,16 @@ use uuid::Uuid;
 
 use crate::common::crypto;
 use crate::common::errors::{AppError, AppResult};
+use crate::common::rate_limit::key::MfaOperation;
+use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 
 use crate::modules::auth::dto::LoginResponse;
 use crate::modules::{security_events, users};
 use crate::AppState;
 
 use super::dto::{
-    ChallengeStatusResponse, ConfirmResponse, EnrollResponse,
-    RecoveryCodesRegenerateResponse, StatusResponse,
+    ChallengeStatusResponse, ConfirmResponse, EnrollResponse, RecoveryCodesRegenerateResponse,
+    StatusResponse,
 };
 use super::repository::{self, ChallengeRow};
 
@@ -214,7 +218,27 @@ pub async fn confirm(
         .check_current(code)
         .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
 
+    // ── Identity key: constructed after safe user resolution ──────────────
+    // Enrollment confirmation — TotpConfirm budget.  Only incremented on
+    // invalid TOTP; cleared on successful enrollment.
+    // Uses five_per_sixty() — 5 failed attempts per identity per 60 s.
+    let confirm_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(MfaOperation::TotpConfirm),
+    ]));
+
     if !valid {
+        // ── Invalid proof: increment identity failure counter ──────────
+        let decision = state.rate_limiter.check_and_increment(
+            &confirm_key,
+            &RateLimitPolicy::five_per_sixty(),
+            Instant::now(),
+        );
+        if !decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
         if let Err(_e) = security_events::repository::create_security_event(
             &state.db,
             Some(user_id),
@@ -262,6 +286,9 @@ pub async fn confirm(
     {
         tracing::warn!("failed to write security event (auth.2fa.enabled)");
     }
+
+    // ── Successful proof clears matching identity failure state ────────
+    state.rate_limiter.clear_key(&confirm_key);
 
     Ok(ConfirmResponse { recovery_codes })
 }
@@ -346,7 +373,46 @@ pub async fn disable(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<()> {
-    let recovery_used = verify_totp_or_recovery_code(state, user_id, code, ip, ua).await?;
+    // ── Identity keys: scoped to this function for clear-on-success ──────
+    // Both use five_per_sixty policy — 5 failed attempts per identity per 60 s.
+    //
+    // Combined TOTP-or-recovery proof gate for the shared `code` field,
+    // which may contain either a TOTP code or a recovery code.  The
+    // `MfaOperation::Recovery` discriminator identifies the endpoint
+    // proof gate, not the submitted proof type — do not interpret it
+    // as method detection.
+    let disable_recovery_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(MfaOperation::Recovery),
+    ]));
+    let disable_password_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(MfaOperation::Password),
+    ]));
+
+    let recovery_used = match verify_totp_or_recovery_code(state, user_id, code, ip, ua).await {
+        Ok(recovery_used) => recovery_used,
+        Err(AppError::Validation(msg)) => {
+            // Only the exact invalid-proof outcome (both TOTP and recovery
+            // failed) increments the recovery identity bucket.  All other
+            // errors — "TOTP not enabled", missing user, crypto/config
+            // failures, DB errors — pass through without any increment.
+            if msg == "invalid TOTP or recovery code" {
+                let decision = state.rate_limiter.check_and_increment(
+                    &disable_recovery_key,
+                    &RateLimitPolicy::five_per_sixty(),
+                    Instant::now(),
+                );
+                if !decision.is_allowed() {
+                    return Err(AppError::RateLimited);
+                }
+            }
+            return Err(AppError::Validation(msg));
+        }
+        Err(e) => return Err(e),
+    };
 
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
@@ -361,6 +427,15 @@ pub async fn disable(
         let pw_valid = crypto::verify_password(pw, password_hash)
             .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
         if !pw_valid {
+            // ── Invalid proof: password gate failure ────────────────
+            let decision = state.rate_limiter.check_and_increment(
+                &disable_password_key,
+                &RateLimitPolicy::five_per_sixty(),
+                Instant::now(),
+            );
+            if !decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
             return Err(AppError::Validation("incorrect password".into()));
         }
     }
@@ -386,6 +461,10 @@ pub async fn disable(
     {
         tracing::warn!("failed to write security event (auth.2fa.disabled)");
     }
+
+    // ── Successful proof clears matching identity failure state ──────────
+    state.rate_limiter.clear_key(&disable_recovery_key);
+    state.rate_limiter.clear_key(&disable_password_key);
 
     Ok(())
 }
@@ -415,7 +494,25 @@ pub async fn regenerate_recovery_codes(
         .check_current(code)
         .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
 
+    // ── Identity key: uses five_per_sixty() — 5 failed attempts per identity
+    //    per 60 s. TotpRegenerate budget for recovery-code regeneration.
+    //    Cleared on successful regeneration.
+    let regen_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(MfaOperation::TotpRegenerate),
+    ]));
+
     if !valid {
+        // ── Invalid proof: increment identity failure counter ──────────
+        let decision = state.rate_limiter.check_and_increment(
+            &regen_key,
+            &RateLimitPolicy::five_per_sixty(),
+            Instant::now(),
+        );
+        if !decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
         return Err(AppError::Validation(
             "invalid TOTP code — recovery codes cannot be used to regenerate recovery codes".into(),
         ));
@@ -444,6 +541,9 @@ pub async fn regenerate_recovery_codes(
     {
         tracing::warn!("failed to write security event (auth.2fa.recovery_codes_regenerated)");
     }
+
+    // ── Successful proof clears matching identity failure state ──────────
+    state.rate_limiter.clear_key(&regen_key);
 
     Ok(RecoveryCodesRegenerateResponse { recovery_codes })
 }
@@ -492,6 +592,16 @@ pub async fn verify_challenge(
         ));
     }
 
+    // ── Volatile cross-challenge user bucket ───────────────────────────
+    // Per-user challenge-attempt budget (5/60). Converges failed attempts
+    // across different challenge IDs for the same user. Does NOT replace
+    // the persistent per-challenge counter or row lock.
+    let challenge_attempt_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(challenge.user_id),
+        RateLimitKey::MfaOperation(MfaOperation::ChallengeAttempt),
+    ]));
+
     let user = users::repository::find_user_by_id(&state.db, challenge.user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
@@ -533,6 +643,20 @@ pub async fn verify_challenge(
             repository::find_usable_recovery_code(&mut *tx, challenge.user_id, &code_hash).await?;
 
         let Some(recovery_row) = row else {
+            // ── Volatile cross-challenge guard: check/increment before ──
+            // any persistent counter mutation. Exhaustion aborts the
+            // transaction without consuming the challenge or incrementing
+            // the persistent counter.
+            let attempt_decision = state.rate_limiter.check_and_increment(
+                &challenge_attempt_key,
+                &RateLimitPolicy::five_per_sixty(),
+                Instant::now(),
+            );
+            if !attempt_decision.is_allowed() {
+                tx.rollback().await?;
+                return Err(AppError::RateLimited);
+            }
+
             repository::increment_challenge_failed_attempts(&mut *tx, challenge_id).await?;
             let new_attempt_count = locked.failed_attempts + 1;
             if new_attempt_count >= MAX_FAILED_ATTEMPTS {
@@ -600,6 +724,10 @@ pub async fn verify_challenge(
     }
 
     tx.commit().await?;
+
+    // ── Successful proof clears volatile challenge-attempt state ────────
+    state.rate_limiter.clear_key(&challenge_attempt_key);
+
     crate::modules::auth::service::issue_session_and_tokens(state, &user, ip, ua).await
 }
 
@@ -856,7 +984,10 @@ mod tests {
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["valid"], false);
-        assert!(json.get("type").is_none(), "type field must be absent when valid=false");
+        assert!(
+            json.get("type").is_none(),
+            "type field must be absent when valid=false"
+        );
     }
 
     // ── Sensitive<Uuid> debug redaction ──────────────────────────────

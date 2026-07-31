@@ -14,8 +14,11 @@ use axum::{extract::DefaultBodyLimit, Router};
 use sqlx::PgPool;
 use tower_http::{cors::AllowOrigin, trace::TraceLayer};
 
+use std::sync::Arc;
+
 use crate::common::email::DynEmailSender;
 use crate::common::middleware;
+use crate::common::rate_limit::{HmacSha256Digest, VolatileRateLimiter};
 use crate::common::redis::RedisClient;
 use crate::config::AppConfig;
 
@@ -34,6 +37,7 @@ use crate::config::AppConfig;
 /// multiplexed connection.
 /// `reqwest::Client` is an `Arc`-based clone so sharing it across
 /// handlers is essentially free.
+/// `VolatileRateLimiter` wraps an `Arc<Mutex<...>>` so cloning is cheap.
 #[derive(Debug, Clone)]
 pub struct AppState {
     /// Loaded, validated application configuration.
@@ -50,6 +54,10 @@ pub struct AppState {
     pub oauth_client: reqwest::Client,
     /// Provider-dispatched email sender built from `EMAIL_PROVIDER`.
     pub email_sender: DynEmailSender,
+    /// Phase 2 bounded volatile rate limiter for identity + IP buckets.
+    /// Keyed on the JWT access secret for opaque account digests.
+    /// Constructed once at boot; all state is process-local.
+    pub rate_limiter: Arc<VolatileRateLimiter>,
 }
 
 impl AppState {
@@ -63,6 +71,8 @@ impl AppState {
         email_sender: DynEmailSender,
     ) -> Self {
         let jwt_access_secret = config.jwt_access_secret.clone();
+        let digest_provider = Box::new(HmacSha256Digest::new(&jwt_access_secret));
+        let rate_limiter = Arc::new(VolatileRateLimiter::new(digest_provider));
         Self {
             config,
             db,
@@ -70,6 +80,7 @@ impl AppState {
             redis,
             oauth_client,
             email_sender,
+            rate_limiter,
         }
     }
 }
@@ -82,9 +93,11 @@ impl AppState {
 ///    sub-routers before they are merged) — only affects login, register,
 ///    refresh, OAuth, password-reset, 2FA challenge-verify, and
 ///    email-verification.
-/// 2. `TraceLayer` — observes every request and emits the default HTTP span.
-/// 3. `CorsLayer` — handles preflight `OPTIONS` and injects CORS headers.
-/// 4. `DefaultBodyLimit` (innermost) — caps request bodies at 1 MiB.
+/// 2. `attach_canonical_client_ip` — resolves trusted client identity; applied
+///    only to the `protected` router (all non-health routes).
+/// 3. `TraceLayer` — observes every request and emits the default HTTP span.
+/// 4. `CorsLayer` — handles preflight `OPTIONS` and injects CORS headers.
+/// 5. `DefaultBodyLimit` — caps request bodies at 1 MiB (outermost).
 ///
 /// Rate-limited sub-routers each clone the `AppState` — cheap because
 /// `PgPool` and `reqwest::Client` are `Arc`-backed.
@@ -92,6 +105,7 @@ pub fn build_app(state: AppState) -> Router {
     let cors = build_cors_layer(&state.config);
     let openapi_enabled = state.config.openapi_enabled;
     let openapi_swagger_ui_enabled = state.config.openapi_swagger_ui_enabled;
+    let client_ip_config = state.config.client_ip.clone();
 
     let governor_10_60 = middleware::make_governor_layer(10, 6);
     let governor_5_60 = middleware::make_governor_layer(5, 12);
@@ -138,9 +152,8 @@ pub fn build_app(state: AppState) -> Router {
             .with_state(state.clone())
             .layer(middleware::make_governor_layer(5, 12));
 
-    // Non-rate-limited sub-routers
-    let main = Router::new()
-        .merge(modules::health::router())
+    // Protected application routes — canonical-IP enforced (outermost for these routes)
+    let protected = Router::new()
         .merge(modules::auth::router())
         .merge(modules::two_factor::router())
         .merge(modules::security_events::router())
@@ -148,9 +161,8 @@ pub fn build_app(state: AppState) -> Router {
             openapi_enabled,
             openapi_swagger_ui_enabled,
         ))
-        .with_state(state);
-
-    main.merge(auth_rl)
+        .with_state(state.clone())
+        .merge(auth_rl)
         .merge(password_reset_rl)
         .merge(two_factor_rl)
         .merge(oauth_rl)
@@ -158,6 +170,15 @@ pub fn build_app(state: AppState) -> Router {
         .merge(email_verification_verify_rl)
         .merge(email_verification_challenge_verify_rl)
         .merge(email_verification_challenge_resend_rl)
+        .layer(axum::middleware::from_fn_with_state(
+            client_ip_config,
+            middleware::attach_canonical_client_ip,
+        ));
+
+    // Health routes — shared middleware only, NO canonical-IP layer
+    Router::new()
+        .merge(modules::health::router().with_state(state))
+        .merge(protected)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .layer(DefaultBodyLimit::max(1024 * 1024))
