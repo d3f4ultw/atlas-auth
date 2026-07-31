@@ -218,12 +218,14 @@ export async function callAuthServer<T>(
       throw createError({
         statusCode: 500,
         statusMessage: AuthErrorCode.SERVER_ERROR,
+        cause: err,
       })
     }
     if (err instanceof TypeError) {
       throw createError({
         statusCode: 503,
         statusMessage: AuthErrorCode.NETWORK_ERROR,
+        cause: err,
       })
     }
     throw err
