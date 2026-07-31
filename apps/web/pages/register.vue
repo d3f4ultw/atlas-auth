@@ -41,19 +41,11 @@ const turnstileOptions = computed(() => ({
   },
 }))
 
-interface OAuthCapabilities {
-  readonly google_oauth_enabled: boolean
-}
-
 const {
-  data: oauthCapabilities,
-  pending: oauthCapabilitiesPending,
-} = await useFetch<OAuthCapabilities>('/api/bff/auth/oauth/capabilities', {
-  default: () => ({ google_oauth_enabled: false }),
-})
-
-const googleOAuthEnabled = computed(() => oauthCapabilities.value?.google_oauth_enabled === true)
-const showGoogleOAuthSection = computed(() => oauthCapabilitiesPending.value || googleOAuthEnabled.value)
+  googleOAuthEnabled,
+  showGoogleOAuthSection,
+  oauthCapabilitiesPending,
+} = await useOAuthCapabilities()
 
 const errorMessages: Record<string, string> = {
   INVALID_CREDENTIALS: t('auth.register.errors.invalidCredentials'),
