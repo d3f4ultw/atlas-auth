@@ -1,9 +1,15 @@
 /**
  * Shared OAuth-capabilities source of truth for login and register pages.
  *
- * Both pages read the same public BFF endpoint and share the same Nuxt
- * payload entry through an explicit stable key so that SSR hydration always
- * matches the server payload and neither page issues a duplicate request.
+ * Fetched client‑side only (`server: false`) because the SSR in‑process
+ * handler path cannot construct a valid client IP for the upstream
+ * AuthServer, which causes `callAuthServer` to fail closed and return
+ * `{ google_oauth_enabled: false }` even when the real endpoint returns
+ * `true`.  The browser request travels through the full Cloudflare → nginx
+ * → Nuxt path and succeeds reliably.
+ *
+ * Both pages share a single explicit stable key so that navigating between
+ * them does not issue a duplicate request.
  *
  * Fail-closed: any upstream or network failure resolves to
  * `{ google_oauth_enabled: false }` so a hidden Google option never leaks
@@ -20,6 +26,7 @@ export async function useOAuthCapabilities() {
     pending: oauthCapabilitiesPending,
   } = await useFetch<OAuthCapabilities>('/api/bff/auth/oauth/capabilities', {
     key: 'oauth-capabilities',
+    server: false,
     default: () => ({ google_oauth_enabled: false }),
   })
 
