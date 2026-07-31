@@ -14,6 +14,7 @@ RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/web/tsconfig.json ./apps/web/
 COPY apps/web/i18n ./apps/web/i18n
+COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
 
 # pnpm 11 blocks lifecycle scripts by default. Approve only the native
 # dependencies whose postinstall scripts are required by the Nuxt toolchain.
