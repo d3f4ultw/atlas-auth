@@ -22,19 +22,11 @@ const turnstileToken = ref('')
 const turnstileRef = ref<{ reset: () => void } | null>(null)
 const isTurnstileEnabled = computed(() => Boolean(runtimeConfig.public.turnstileSiteKey))
 
-interface OAuthCapabilities {
-  readonly google_oauth_enabled: boolean
-}
-
 const {
-  data: oauthCapabilities,
-  pending: oauthCapabilitiesPending,
-} = await useFetch<OAuthCapabilities>('/api/bff/auth/oauth/capabilities', {
-  default: () => ({ google_oauth_enabled: false }),
-})
-
-const googleOAuthEnabled = computed(() => oauthCapabilities.value?.google_oauth_enabled === true)
-const showGoogleOAuthSection = computed(() => oauthCapabilitiesPending.value || googleOAuthEnabled.value)
+  googleOAuthEnabled,
+  showGoogleOAuthSection,
+  oauthCapabilitiesPending,
+} = await useOAuthCapabilities()
 
 const turnstileOptions = computed(() => ({
   action: 'login',
