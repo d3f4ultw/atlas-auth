@@ -13,6 +13,8 @@ import {
 } from '../../server/utils/client-ip'
 import {
   parseBffClientIpConfig,
+  ClientIpBoundaryError,
+  isClientIpBoundaryError,
 } from '../../server/utils/client-ip-request'
 import { readWebSource } from '../logout-session-sync/helpers'
 
@@ -186,4 +188,20 @@ test('parseBffClientIpConfig passes trusted-header with valid CIDRs and any appE
   assert.equal(staging.mode, CLIENT_IP_MODE.TRUSTED_HEADER)
   assert.equal(prod.trustedCidrs.length, 1)
   assert.equal(staging.trustedCidrs.length, 1)
+})
+
+test('isClientIpBoundaryError walks the cause chain to detect wrapped h3 errors', () => {
+  // Given: a ClientIpBoundaryError wrapped in an h3-style createError chain.
+  const original = new ClientIpBoundaryError('missing-peer')
+  const wrapped = new Error('SERVER_ERROR')
+  Object.defineProperty(wrapped, 'statusCode', { value: 500 })
+  Object.defineProperty(wrapped, 'statusMessage', { value: 'SERVER_ERROR' })
+  Object.defineProperty(wrapped, 'cause', { value: original })
+
+  // When/Then: isClientIpBoundaryError reaches through the cause to the original.
+  assert.equal(isClientIpBoundaryError(wrapped), true)
+  assert.equal(isClientIpBoundaryError(original), true)
+  assert.equal(isClientIpBoundaryError(new Error('unrelated')), false)
+  assert.equal(isClientIpBoundaryError('not an error'), false)
+  assert.equal(isClientIpBoundaryError(null), false)
 })
