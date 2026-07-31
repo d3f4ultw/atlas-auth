@@ -95,6 +95,11 @@ export default defineNuxtConfig({
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
     secret: process.env.NUXT_SECRET || '',
     webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
+    // Deployment environment (development | staging | production). Read
+    // from `APP_ENV` or `NODE_ENV` at build/dev time; overridable at
+    // runtime via `NUXT_APP_ENV` for container/test environments that
+    // cannot set `APP_ENV` in the process environment.
+    appEnv: process.env.APP_ENV ?? process.env.NODE_ENV ?? '',
     clientIpMode: clientIpRuntimeConfig.clientIpMode,
     trustedIngressCidrs: clientIpRuntimeConfig.trustedIngressCidrs,
     // Public values are exposed to the browser.
