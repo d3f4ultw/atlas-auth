@@ -14,7 +14,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const response = await callAuthServer('/auth/refresh', {
+    const response = await callAuthServer(event, '/auth/refresh', {
       validate: isTokenResponse,
       method: 'POST',
       body: { refresh_token: session.refreshToken },

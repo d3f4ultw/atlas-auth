@@ -20,7 +20,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     const data = await withTokenRefresh(event, session, (token) =>
-      callAuthServer('/auth/2fa/confirm', {
+      callAuthServer(event, '/auth/2fa/confirm', {
         method: 'POST',
         token,
         body: { code: body.code },

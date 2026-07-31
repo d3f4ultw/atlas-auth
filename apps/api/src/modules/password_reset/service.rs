@@ -1,3 +1,6 @@
+use std::net::IpAddr;
+use std::time::Instant;
+
 use chrono::Utc;
 use rand::distributions::Distribution;
 use rand::rngs::OsRng;
@@ -11,6 +14,7 @@ use crate::common::email::template::{
 };
 use crate::common::email::OutgoingEmail;
 use crate::common::errors::{AppError, AppResult};
+use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::validation;
 use crate::modules::{refresh_tokens, security_events, sessions, users};
 use crate::AppState;
@@ -76,8 +80,48 @@ pub async fn request_password_reset(
 ) -> AppResult<PasswordResetMessageResponse> {
     let email = validation::validate_email(&req.email)?;
 
+    // ── Account digest signal (Disabled — typed integration point) ──────────
+    // The account digest is constructed at the authoritative validate_email
+    // boundary and genuinely wired through the limiter with a Disabled policy.
+    // Request is enumeration-safe and always returns 200 OK — Disabled ensures
+    // no behavior change while keeping the typed integration point live.
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&email);
+    let account_signal_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+    let _ = state.rate_limiter.check_and_increment(
+        &account_signal_key,
+        &RateLimitPolicy::disabled(),
+        Instant::now(),
+    );
+
     let generic_message =
         "If an account with that email exists, a reset code has been sent.".to_string();
+
+    // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
+    // Increments before any DB work. Mirrors the Governor's canonical-IP
+    // budget for in-process observability at the password-reset flow level.
+    // When ip_address is None (test-only path) the Governor still handles
+    // IP rate limiting; the evidence gate is skipped.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::ten_per_sixty();
+
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
 
     let user = match users::repository::find_user_by_email(&state.db, &email).await {
         Ok(Some(u)) => u,
@@ -270,6 +314,31 @@ pub async fn verify_password_reset(
 ) -> AppResult<PasswordResetVerifyResponse> {
     let email = validation::validate_email(&req.email)?;
 
+    // ── Account digest: constructed at the validate_email boundary. ──────────
+    // Provides the account-dimension identity for the reset-token proof flow.
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&email);
+
+    // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::ten_per_sixty();
+
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
+    // Malformed input stays IP-only — no identity key constructed.
     if req.code.len() != RESET_CODE_LEN || !req.code.chars().all(|c| c.is_ascii_digit()) {
         return Ok(PasswordResetVerifyResponse { valid: false });
     }
@@ -277,22 +346,63 @@ pub async fn verify_password_reset(
     let user = match users::repository::find_user_by_email(&state.db, &email).await {
         Ok(Some(u)) => u,
         _ => {
+            // Unresolvable email stays IP-only — no identity keys constructed.
             return Ok(PasswordResetVerifyResponse { valid: false });
         }
     };
 
+    // ── Separate identity keys ──────────────────────────────────────────────
+    // Account dimension: email-based, constructed from opaque digest.
+    // Reset-identity dimension: opaque token UUID (PG), UserId fallback.
+    // Raw email and reset code never enter any key.
+    let account_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+
+    let identity_policy = RateLimitPolicy::ten_per_sixty();
+
     let code_hash = hash_reset_code(&req.code);
 
-    let valid = if let Some(ref redis_client) = state.redis {
+    // ── Identity-key / validity: exact match → matched row UUID;
+    // identity-only lookup as fallback when no exact row resolves. ─────
+    let (reset_identity_key, valid) = if let Some(ref redis_client) = state.redis {
         let mut conn = redis_client.clone();
-        repository::find_valid_token_redis(&mut conn, user.id, &code_hash).await?
+        let key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+            RateLimitKey::UserId(user.id),
+        ]));
+        let valid = repository::find_valid_token_redis(&mut conn, user.id, &code_hash).await?;
+        (key, valid)
     } else {
-        repository::find_valid_token_pg(&state.db, user.id, &code_hash)
-            .await?
-            .is_some()
+        let token = repository::find_valid_token_pg(&state.db, user.id, &code_hash).await?;
+        if let Some(ref matched) = token {
+            let key = RateLimitKey::Composite(Box::new([
+                RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                RateLimitKey::ChallengeId(matched.id),
+            ]));
+            (key, true)
+        } else {
+            let key = match repository::find_active_token_identity_pg(&state.db, user.id).await? {
+                Some(active_id) => RateLimitKey::Composite(Box::new([
+                    RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                    RateLimitKey::ChallengeId(active_id),
+                ])),
+                None => RateLimitKey::Composite(Box::new([
+                    RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                    RateLimitKey::UserId(user.id),
+                ])),
+            };
+            (key, false)
+        }
     };
 
     if valid {
+        // ── Successful proof clears both identity failure keys. ──────────────
+        // IP capacity remains consumed — never replenished on success.
+        state.rate_limiter.clear_key(&account_key);
+        state.rate_limiter.clear_key(&reset_identity_key);
+
         let metadata = json!({
             "ip_address": ip_address,
             "user_agent": user_agent,
@@ -311,6 +421,23 @@ pub async fn verify_password_reset(
             tracing::warn!("failed to write security event (auth.password_reset.verify_success)");
         }
     } else {
+        // ── Invalid proof: increment both account and reset-identity counters.
+        let account_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&account_key, &identity_policy, Instant::now());
+        if !account_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+        let identity_decision = state.rate_limiter.check_and_increment(
+            &reset_identity_key,
+            &identity_policy,
+            Instant::now(),
+        );
+        if !identity_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
         let metadata = json!({
             "ip_address": ip_address,
             "user_agent": user_agent,
@@ -342,6 +469,30 @@ pub async fn confirm_password_reset(
     let email = validation::validate_email(&req.email)?;
     validation::validate_password(&req.new_password)?;
 
+    // ── Account digest: constructed at the validate_email boundary. ──────────
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&email);
+
+    // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::ten_per_sixty();
+
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
+    // Malformed input stays IP-only — no identity key constructed.
     if req.code.len() != RESET_CODE_LEN || !req.code.chars().all(|c| c.is_ascii_digit()) {
         let validation_msg = "invalid or expired reset code".to_string();
         return Err(AppError::Validation(validation_msg));
@@ -353,31 +504,79 @@ pub async fn confirm_password_reset(
 
     // Google-only accounts have no password_hash — reject the reset
     // with the same generic error used for invalid/expired codes.
+    // Unresolvable / no-password paths stay IP-only — no identity keys.
     if user.password_hash.is_none() {
         return Err(AppError::Validation("invalid or expired reset code".into()));
     }
 
+    // ── Separate identity keys ──────────────────────────────────────────────
+    // Account dimension: email-based, constructed from opaque digest.
+    // Reset-identity dimension: opaque token UUID (PG), UserId fallback.
+    let account_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+
+    let identity_policy = RateLimitPolicy::ten_per_sixty();
+
     let code_hash = hash_reset_code(&req.code);
 
-    let valid = if let Some(ref redis_client) = state.redis {
+    // ── Identity-key / validity: exact match → matched row UUID;
+    // identity-only lookup as fallback when no exact row resolves. ─────
+    let (reset_identity_key, valid) = if let Some(ref redis_client) = state.redis {
         let mut conn = redis_client.clone();
+        let key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+            RateLimitKey::UserId(user.id),
+        ]));
         let valid = repository::find_valid_token_redis(&mut conn, user.id, &code_hash).await?;
         if valid {
             let _ = repository::delete_reset_token_redis(&mut conn, user.id).await;
         }
-        valid
+        (key, valid)
     } else {
         let token = repository::find_valid_token_pg(&state.db, user.id, &code_hash).await?;
-        if let Some(ref token) = token {
-            repository::mark_token_used_pg(&state.db, token.id).await?;
+        if let Some(ref matched) = token {
+            let key = RateLimitKey::Composite(Box::new([
+                RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                RateLimitKey::ChallengeId(matched.id),
+            ]));
+            repository::mark_token_used_pg(&state.db, matched.id).await?;
             repository::mark_all_tokens_for_user_used_pg(&state.db, user.id).await?;
-            true
+            (key, true)
         } else {
-            false
+            let key = match repository::find_active_token_identity_pg(&state.db, user.id).await? {
+                Some(active_id) => RateLimitKey::Composite(Box::new([
+                    RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                    RateLimitKey::ChallengeId(active_id),
+                ])),
+                None => RateLimitKey::Composite(Box::new([
+                    RateLimitKey::Flow(RateLimitFlow::PasswordReset),
+                    RateLimitKey::UserId(user.id),
+                ])),
+            };
+            (key, false)
         }
     };
 
     if !valid {
+        // ── Invalid proof: increment both account and reset-identity counters.
+        let account_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&account_key, &identity_policy, Instant::now());
+        if !account_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+        let identity_decision = state.rate_limiter.check_and_increment(
+            &reset_identity_key,
+            &identity_policy,
+            Instant::now(),
+        );
+        if !identity_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
         return Err(AppError::Validation("invalid or expired reset code".into()));
     }
 
@@ -395,6 +594,11 @@ pub async fn confirm_password_reset(
     repository::delete_all_reservations_for_user(&mut *tx, user.id).await?;
 
     tx.commit().await?;
+
+    // ── Successful proof clears both identity failure keys. ──────────────────
+    // IP capacity remains consumed — never replenished on success.
+    state.rate_limiter.clear_key(&account_key);
+    state.rate_limiter.clear_key(&reset_identity_key);
 
     let metadata = json!({
         "ip_address": ip_address,

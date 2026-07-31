@@ -57,7 +57,7 @@ export default defineEventHandler(async (event) => {
 
   try {
     await withTokenRefresh(event, session, async (token) => {
-      await callAuthServer('/auth/change-password', {
+      await callAuthServer(event, '/auth/change-password', {
         method: 'POST',
         body: {
           current_password: body.currentPassword,

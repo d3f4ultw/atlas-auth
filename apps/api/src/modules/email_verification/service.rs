@@ -1,3 +1,6 @@
+use std::net::IpAddr;
+use std::time::Instant;
+
 use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
@@ -7,6 +10,7 @@ use crate::common::email::template::{
 };
 use crate::common::email::{DynEmailSender, OutgoingEmail};
 use crate::common::errors::{AppError, AppResult};
+use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens;
 use crate::modules::auth::dto::{AuthUserResponse, LoginResponse};
 use crate::modules::{security_events, users};
@@ -56,6 +60,26 @@ pub async fn send_verification(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<()> {
+    // ── All-attempt IP evidence (5/60, flow-scoped) ────────────────────────
+    // Mirrors the Governor's canonical-IP budget. Delivery is already
+    // gated by the existing 20-min window / 180s cooldown / per-challenge
+    // cap, so no identity bucket is needed. When ip_address is None
+    // (test-only path) the Governor still handles IP rate limiting.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::five_per_sixty();
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
@@ -181,6 +205,23 @@ pub async fn verify_email(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<AuthUserResponse> {
+    // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::ten_per_sixty();
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
+    // Malformed input stays IP-only — no identity keys constructed.
     if code.len() > MAX_CODE_INPUT_LEN {
         return Err(invalid_code_error());
     }
@@ -192,6 +233,24 @@ pub async fn verify_email(
     if user.email_verified_at.is_some() {
         return Err(AppError::Validation("email already verified".into()));
     }
+
+    // ── Identity keys: constructed after safe user resolution ──────────────
+    // Account dimension (cross-IP protection via opaque digest) and user
+    // dimension (per-user). These are only incremented on incorrect-proof
+    // and cleared on successful proof. Raw email never enters any key.
+    let account_digest = state
+        .rate_limiter
+        .digest_provider()
+        .digest_normalized_email(&user.email);
+    let account_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+        RateLimitKey::AccountDigest(account_digest),
+    ]));
+    let user_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+        RateLimitKey::UserId(user_id),
+    ]));
+    let identity_policy = RateLimitPolicy::ten_per_sixty();
 
     let code_hash = tokens::sha256_hex(code);
 
@@ -216,6 +275,25 @@ pub async fn verify_email(
     if !tokens::constant_time_eq(&code_hash, &token.token_hash) {
         repository::increment_failed_attempts(&mut *tx, token.id).await?;
         tx.commit().await?;
+
+        // ── Invalid proof: increment identity failure counters ──────────────
+        // Only the incorrect-code branch incurs identity state. Expired,
+        // consumed, missing, or locked tokens stay IP-only.
+        let account_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&account_key, &identity_policy, Instant::now());
+        if !account_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+        let user_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&user_key, &identity_policy, Instant::now());
+        if !user_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
         return Err(invalid_code_error());
     }
 
@@ -236,6 +314,12 @@ pub async fn verify_email(
     )
     .await?;
     tx.commit().await?;
+
+    // ── Successful proof clears matching identity failure state ────────────
+    // IP capacity is never replenished — only the volatile identity keys
+    // assigned to this user are cleared.
+    state.rate_limiter.clear_key(&account_key);
+    state.rate_limiter.clear_key(&user_key);
 
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
@@ -260,6 +344,23 @@ pub async fn verify_challenge(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<LoginResponse> {
+    // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::ten_per_sixty();
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
+    // Malformed input stays IP-only — no identity keys constructed.
     if code.len() > MAX_CODE_INPUT_LEN {
         return Err(invalid_code_error());
     }
@@ -271,6 +372,7 @@ pub async fn verify_challenge(
                 AppError::Validation("challenge not found, expired, or already used".into())
             })?;
 
+    // Unknown or wrong-type challenges stay IP-only.
     if max_resends_for_challenge_type(&challenge.challenge_type).is_none() {
         return Err(AppError::Validation(
             "challenge not found, expired, or already used".into(),
@@ -289,6 +391,19 @@ pub async fn verify_challenge(
     if user.email_verified_at.is_some() {
         return Err(AppError::Validation("email already verified".into()));
     }
+
+    // ── Identity keys: constructed after safe challenge+user resolution ────
+    // Challenge dimension (per-challenge) and user dimension (per-account).
+    // Only incremented on incorrect proof; cleared on success.
+    let challenge_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+        RateLimitKey::ChallengeId(challenge_id),
+    ]));
+    let user_key = RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+        RateLimitKey::UserId(challenge.user_id),
+    ]));
+    let identity_policy = RateLimitPolicy::ten_per_sixty();
 
     let code_hash = tokens::sha256_hex(code);
 
@@ -328,6 +443,25 @@ pub async fn verify_challenge(
     if !tokens::constant_time_eq(&code_hash, &token.token_hash) {
         repository::increment_failed_attempts(&mut *tx, token.id).await?;
         tx.commit().await?;
+
+        // ── Invalid proof: increment identity failure counters ──────────────
+        // Only the incorrect-code branch incurs identity state. Expired,
+        // consumed, missing, locked challenges/tokens stay IP-only.
+        let challenge_decision = state.rate_limiter.check_and_increment(
+            &challenge_key,
+            &identity_policy,
+            Instant::now(),
+        );
+        if !challenge_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+        let user_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&user_key, &identity_policy, Instant::now());
+        if !user_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
 
         let metadata = json!({
             "ip_address": ip_address,
@@ -372,6 +506,12 @@ pub async fn verify_challenge(
 
     tx.commit().await?;
 
+    // ── Successful proof clears matching identity failure state ────────────
+    // IP capacity is never replenished — only the volatile identity keys
+    // assigned to this challenge + user are cleared.
+    state.rate_limiter.clear_key(&challenge_key);
+    state.rate_limiter.clear_key(&user_key);
+
     let fresh_user = users::repository::find_user_by_id(&state.db, challenge.user_id)
         .await?
         .ok_or_else(|| AppError::Internal("user missing after email verification".into()))?;
@@ -400,6 +540,24 @@ pub async fn resend_via_challenge(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<()> {
+    // ── All-attempt IP evidence (5/60, flow-scoped) ────────────────────────
+    // Mirrors the Governor's canonical-IP budget. Delivery is gated by the
+    // existing durable controls, so no identity bucket is needed.
+    if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
+        let ip_key = RateLimitKey::Composite(Box::new([
+            RateLimitKey::Flow(RateLimitFlow::EmailVerification),
+            RateLimitKey::Ip(ip_addr),
+        ]));
+        let ip_policy = RateLimitPolicy::five_per_sixty();
+        let ip_decision =
+            state
+                .rate_limiter
+                .check_and_increment(&ip_key, &ip_policy, Instant::now());
+        if !ip_decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+    }
+
     let challenge =
         crate::modules::two_factor::repository::find_valid_challenge(&state.db, challenge_id)
             .await?

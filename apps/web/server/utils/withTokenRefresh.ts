@@ -62,14 +62,11 @@ async function refreshAndRetry<T>(
 ): Promise<T> {
   let refreshError: unknown
   try {
-    const response = await callAuthServer(
-      '/auth/refresh',
-      {
-        method: 'POST',
-        body: { refresh_token: session.refreshToken },
-        validate: isTokenResponse,
-      },
-    )
+    const response = await callAuthServer(event, '/auth/refresh', {
+      method: 'POST',
+      body: { refresh_token: session.refreshToken },
+      validate: isTokenResponse,
+    })
 
     const tokens = {
       accessToken: response.access_token,

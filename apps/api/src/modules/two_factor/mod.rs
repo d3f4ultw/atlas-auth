@@ -7,10 +7,8 @@ pub mod dto;
 pub mod repository;
 pub mod service;
 
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{Extension, State},
     http::HeaderMap,
     routing::{get, post},
     Json, Router,
@@ -18,7 +16,7 @@ use axum::{
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
-use crate::common::{self, response::ApiResponse};
+use crate::common::{self, middleware::CanonicalClientIp, response::ApiResponse};
 use crate::modules::openapi::dto::{
     EmptyOkApiResponse, ErrorResponse, RecoveryCodesRegenerateApiResponse,
     TwoFactorChallengeVerifyApiResponse, TwoFactorConfirmApiResponse, TwoFactorEnrollApiResponse,
@@ -44,10 +42,7 @@ pub fn router() -> Router<AppState> {
             "/auth/2fa/recovery-codes/regenerate",
             post(regenerate_handler),
         )
-        .route(
-            "/auth/challenge/status",
-            post(challenge_status_handler),
-        )
+        .route("/auth/challenge/status", post(challenge_status_handler))
 }
 
 /// Returns only the challenge-verify route for per-IP rate limiting
@@ -149,11 +144,11 @@ async fn status_handler(
 )]
 async fn enroll_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<dto::EnrollResponse>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::enroll(&state, user_id, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))
@@ -178,12 +173,12 @@ async fn enroll_handler(
 )]
 async fn confirm_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::ConfirmRequest>,
 ) -> AppResult<ApiResponse<dto::ConfirmResponse>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::confirm(&state, user_id, &body.code, Some(&ip), ua.as_deref()).await?;
     Ok(ApiResponse::ok(resp))
@@ -208,12 +203,12 @@ async fn confirm_handler(
 )]
 async fn disable_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::DisableRequest>,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::disable(
         &state,
@@ -273,11 +268,11 @@ async fn regenerate_handler(
 )]
 pub(crate) async fn challenge_verify_handler(
     State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
     Json(body): Json<dto::ChallengeVerifyRequest>,
 ) -> AppResult<ApiResponse<dto::ChallengeVerifyResponse>> {
-    let ip = addr.ip().to_string();
+    let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::verify_challenge(
         &state,

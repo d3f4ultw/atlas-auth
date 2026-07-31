@@ -22,7 +22,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const response = await callAuthServer('/auth/challenge/status', {
+    const response = await callAuthServer(event, '/auth/challenge/status', {
       validate: isChallengeStatusResponse,
       method: 'POST',
       body: { challenge_token: challengeToken },

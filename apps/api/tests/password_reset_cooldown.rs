@@ -298,8 +298,13 @@ async fn first_delivery_returns_generic_200_and_retains_one_unused_row() {
     let config = log_config();
     let sender = DynEmailSender::from_config(&config).expect("log sender");
 
-    // When: the public password-reset request is submitted.
+    // When: the public password-reset request is submitted, with recency bounds
+    // captured around the operation. created_at is PostgreSQL NOW() at transaction
+    // start, so it must fall inside this window; the previous assertion sampled
+    // Utc::now() long after the insert and was load-dependent.
+    let before_request = Utc::now();
     let result = post_reset(test_app(&pool, config, sender), &user.email, next_addr()).await;
+    let after_request = Utc::now();
     let row: (DateTime<Utc>, Option<DateTime<Utc>>) =
         sqlx::query_as("SELECT created_at, used_at FROM password_reset_tokens WHERE user_id = $1")
             .bind(user.id)
@@ -314,7 +319,20 @@ async fn first_delivery_returns_generic_200_and_retains_one_unused_row() {
     // Then: the exact generic envelope accompanies one fresh unused row.
     assert_generic_response(result.0, result.1);
     assert_eq!(count, 1);
-    assert!(row.0 > Utc::now() - ChronoDuration::seconds(5));
+    // created_at was written by PostgreSQL during the request window. PostgreSQL stores
+    // this timestamp with sub-second precision; the 1s tolerance exists only to absorb
+    // possible clock skew between the application process and the PostgreSQL server,
+    // plus minimal scheduling delay around the request boundaries. It is NOT a widened
+    // recency window — a stale leftover row (minutes/hours old) still fails the lower bound.
+    let created_at = row.0;
+    assert!(
+        created_at >= before_request - ChronoDuration::seconds(1),
+        "created_at {created_at} predates the request window ({before_request})"
+    );
+    assert!(
+        created_at <= after_request + ChronoDuration::seconds(1),
+        "created_at {created_at} is later than the request window ({after_request})"
+    );
     assert!(row.1.is_none());
     // Cycle authority confirms one delivered send, no lock, no pending reservation.
     assert_eq!(cycle_count, 1);
