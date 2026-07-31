@@ -70,12 +70,19 @@ target/
 !/.env
 !.env.example
 !**/.env.example
-!.env.production.example
 **/.env *
 *.secret
 *.secrets
 secrets/
 credentials/
+
+# Local VPS deployment files
+/.env.production
+/compose.vps.yaml
+/dump.rdb
+/.env.production.example
+/apps/api/.env.example
+/apps/web/.env.example
 
 # Private keys and local credential stores
 *.pem
