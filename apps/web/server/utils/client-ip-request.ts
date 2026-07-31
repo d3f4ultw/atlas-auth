@@ -96,9 +96,17 @@ export function getCanonicalClientIp(event: ClientIpRequestEvent): CanonicalIp {
 }
 
 export function isClientIpBoundaryError(error: unknown): boolean {
-  return error instanceof ClientIpBoundaryError
-    || error instanceof ClientIpConfigError
-    || error instanceof ClientIpParseError
+  let current = error
+  while (current instanceof Error) {
+    if (current instanceof ClientIpBoundaryError
+      || current instanceof ClientIpConfigError
+      || current instanceof ClientIpParseError) {
+      return true
+    }
+    // Walk the cause chain (h3 createError wraps the original error as cause).
+    current = current.cause
+  }
+  return false
 }
 
 function assertNever(value: never): never {
