@@ -21,6 +21,13 @@ const isGoogleOAuthRedirecting = ref(false)
 const turnstileToken = ref('')
 const turnstileRef = ref<{ reset: () => void } | null>(null)
 const isTurnstileEnabled = computed(() => Boolean(runtimeConfig.public.turnstileSiteKey))
+const isAppMounted = ref(false)
+
+onMounted(() => {
+  window.setTimeout(() => {
+    isAppMounted.value = true
+  }, 0)
+})
 
 const {
   googleOAuthEnabled,
@@ -218,7 +225,7 @@ async function onSubmit() {
         class="mt-6"
       />
 
-      <div v-if="showGoogleOAuthSection" class="mt-6 min-h-[5.5rem] space-y-4">
+      <div v-if="isAppMounted && showGoogleOAuthSection" class="mt-6 min-h-[5.5rem] space-y-4">
         <USkeleton
           v-if="oauthCapabilitiesPending"
           class="h-10 w-full rounded-lg"
@@ -247,7 +254,7 @@ async function onSubmit() {
         </div>
       </div>
 
-      <form :class="showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
+      <form :class="isAppMounted && showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
         <div class="flex flex-col gap-2">
           <label for="login-email" class="text-sm font-medium text-foreground">
             {{ $t('auth.fields.email') }}
@@ -303,14 +310,12 @@ async function onSubmit() {
           </UInput>
         </div>
 
-        <ClientOnly>
-          <NuxtTurnstile
-            v-if="isTurnstileEnabled"
-            ref="turnstileRef"
-            v-model="turnstileToken"
-            :options="turnstileOptions"
-          />
-        </ClientOnly>
+        <NuxtTurnstile
+          v-if="isAppMounted && isTurnstileEnabled"
+          ref="turnstileRef"
+          v-model="turnstileToken"
+          :options="turnstileOptions"
+        />
 
         <UButton
           type="submit"
