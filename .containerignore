@@ -48,6 +48,8 @@ apps/web/.env.example
 # Test / coverage artifacts
 coverage
 test-results
+tests
+playwright.config.ts
 
 # Editor / OS
 .DS_Store
@@ -55,6 +57,7 @@ test-results
 .idea
 
 # Local workspace metadata
+.agents
 .omo
 .codegraph
 .playwright-cli

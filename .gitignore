@@ -34,8 +34,11 @@ dist/
 playwright-report/
 blob-report/
 test-results/
+tests/
+playwright.config.ts
 
 # Local agent tooling and generated instructions
+/.agents/
 /.claude/
 /.codex/
 /.opencode/
