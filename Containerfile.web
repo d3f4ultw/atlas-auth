@@ -26,6 +26,7 @@ RUN pnpm install --frozen-lockfile
 
 # Copy only the web source needed for the production build.
 COPY apps/web/app ./apps/web/app
+COPY apps/web/app.vue ./apps/web/app.vue
 COPY apps/web/assets ./apps/web/assets
 COPY apps/web/components ./apps/web/components
 COPY apps/web/composables ./apps/web/composables
