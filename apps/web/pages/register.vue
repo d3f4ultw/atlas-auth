@@ -22,6 +22,14 @@ const turnstileRef = ref<{ reset: () => void } | null>(null)
 const hasMinimumPasswordLength = computed(() => password.value.length >= 8)
 const hasUppercasePasswordLetter = computed(() => /[A-Z]/.test(password.value))
 const isTurnstileEnabled = computed(() => Boolean(runtimeConfig.public.turnstileSiteKey))
+const isAppMounted = ref(false)
+
+onMounted(() => {
+  window.setTimeout(() => {
+    isAppMounted.value = true
+  }, 0)
+})
+
 const canRegister = computed(() =>
   /^\S+@\S+$/.test(email.value)
   && hasMinimumPasswordLength.value
@@ -164,7 +172,7 @@ async function onSubmit() {
         role="alert"
       />
 
-      <div v-if="showGoogleOAuthSection" class="mt-6 min-h-[5.5rem] space-y-4">
+      <div v-if="isAppMounted && showGoogleOAuthSection" class="mt-6 min-h-[5.5rem] space-y-4">
         <USkeleton
           v-if="oauthCapabilitiesPending"
           class="h-10 w-full rounded-lg"
@@ -193,7 +201,7 @@ async function onSubmit() {
         </div>
       </div>
 
-      <form :class="showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
+      <form :class="isAppMounted && showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
         <div class="flex flex-col gap-2">
           <label for="register-name" class="text-sm font-medium text-foreground">
             {{ $t('auth.register.name') }}

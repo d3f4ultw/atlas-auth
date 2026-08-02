@@ -1,5 +1,6 @@
 import { computed, reactive, ref } from 'vue'
 import type { Ref } from 'vue'
+import { refreshAuthMe } from '~/composables/useAuthMe'
 
 export type PasswordChangeVerificationMode = 'authenticator' | 'backup'
 
@@ -168,6 +169,7 @@ export function usePasswordChangeForm(
         newPassword.value,
         twoFactorEnabled.value ? verificationCode.value : undefined,
       )
+      await refreshAuthMe()
       if (twoFactorEnabled.value === true) {
         await refreshTwoFactorStatus()
       }

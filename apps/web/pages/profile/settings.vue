@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { refreshAuthMe } from '~/composables/useAuthMe'
+
 definePageMeta({
   layout: 'authenticated',
   middleware: 'auth',
@@ -51,20 +53,10 @@ onMounted(() => {
   isHydrated.value = true
 })
 
-interface AuthMeUser {
-  readonly email?: string
-  readonly has_password?: boolean
-  readonly email_verified_at?: string | null
-}
-
-interface AuthMeResponse {
-  readonly user?: AuthMeUser
-}
-
 const {
   data: authMeData,
   pending: authMePending,
-} = useFetch<AuthMeResponse>('/api/bff/auth/me')
+} = useAuthMe()
 
 type EmailVerificationState = 'loading' | 'verified' | 'unverified'
 
@@ -120,6 +112,7 @@ async function saveProfile() {
     const updatedDisplayName = result.profile.display_name ?? ''
     localProfile.value.display_name = updatedDisplayName
     await refreshProfile()
+    await refreshAuthMe()
     // Re-apply the response value after the refresh in case the 30s cache
     // briefly served stale data and the watchEffect wrote it back.
     localProfile.value.display_name = updatedDisplayName

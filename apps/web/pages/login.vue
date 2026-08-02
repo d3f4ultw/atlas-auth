@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { LoginResponse } from '~/composables/useWebAuth'
+import { clearAuthMe } from '~/composables/useAuthMe'
 
 definePageMeta({
   layout: 'auth',
@@ -137,6 +138,7 @@ async function onSubmit() {
 
     if (response.authenticated && response.user) {
       isCompleting.value = true
+      clearAuthMe()
 
       // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
