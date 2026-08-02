@@ -1,16 +1,9 @@
 <script setup lang="ts">
-import { appendResponseHeader } from 'h3'
 import { nextTick } from 'vue'
-
-interface MeResponse {
-  user?: unknown
-  authenticated?: boolean
-}
 
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
 const { refresh } = useAuth()
-const event = useRequestEvent()
 const { preferences } = usePreferences()
 const { locale, setLocale } = useI18n()
 const collapsed = ref(false)
@@ -93,19 +86,7 @@ const requiresAuth = computed(() => {
 })
 
 if (requiresAuth.value) {
-  const setCookies: string[] = []
-  const { data, error } = await useFetch<MeResponse>('/api/bff/auth/me', {
-    key: `auth-verify-${route.fullPath}`,
-    onResponse({ response }) {
-      setCookies.push(...(response.headers.getSetCookie?.() ?? []))
-    },
-  })
-
-  if (event) {
-    for (const cookie of setCookies) {
-      appendResponseHeader(event, 'set-cookie', cookie)
-    }
-  }
+  const { data, error } = await useAuthMe()
 
   if (!error.value && data.value?.authenticated === false) {
     if (import.meta.client) {

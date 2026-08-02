@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { clearAuthMe } from '~/composables/useAuthMe'
+
 import type { VerifyEmailResponse, ResendEmailResponse } from '~/composables/useWebAuth'
 
 type ChallengeBootstrapState = 'checking' | 'valid' | 'error'
@@ -46,6 +48,27 @@ const RESEND_COOLDOWN_SECONDS = 180
 const resendCooldownRemaining = ref(0)
 let resendCooldownTimer: ReturnType<typeof setInterval> | null = null
 
+const {
+  data: challengeBootstrap,
+  error: challengeBootstrapError,
+  refresh: refreshChallengeBootstrap,
+} = await useAsyncData<unknown>('email-verification-challenge-bootstrap', async () => {
+  if (import.meta.server) {
+    const event = useRequestEvent()
+    if (!event) throw new Error('SSR request context unavailable')
+
+    const getChallengeStatus = event.context.getChallengeStatus as (() => Promise<unknown>) | undefined
+    if (!getChallengeStatus) throw new Error('SSR challenge status helper unavailable')
+    return getChallengeStatus()
+  }
+
+  return $fetch('/api/bff/auth/challenge', {
+    credentials: 'same-origin',
+  })
+}, {
+  server: true,
+})
+
 function startResendCooldown(seconds: number) {
   if (resendCooldownTimer) {
     clearInterval(resendCooldownTimer)
@@ -79,46 +102,45 @@ const resendCooldownLabel = computed(() => {
   return `${m}:${String(s).padStart(2, '0')}`
 })
 
-onMounted(async () => {
-  await checkBootstrap()
-  if (bootstrapState.value === 'valid' && route.query.codeSent === '1') {
-    startResendCooldown(RESEND_COOLDOWN_SECONDS)
-  }
-})
-
 onBeforeUnmount(() => {
   if (resendCooldownTimer) clearInterval(resendCooldownTimer)
 })
 
-async function checkBootstrap() {
+async function applyChallengeBootstrap(response: unknown): Promise<void> {
+  if (!isValidChallengeStatusResponse(response)) {
+    bootstrapState.value = 'error'
+    return
+  }
+
+  if (response.valid && response.type === 'email_verification_login') {
+    bootstrapState.value = 'valid'
+    return
+  }
+
+  if (response.valid && response.type === 'totp') {
+    await navigateTo('/login', { replace: true })
+    return
+  }
+
+  if (!response.valid) {
+    await navigateTo('/login', { replace: true })
+    return
+  }
+
+  bootstrapState.value = 'error'
+}
+
+async function checkBootstrap(): Promise<void> {
   bootstrapState.value = 'checking'
 
   try {
-    const response = await $fetch<unknown>('/api/bff/auth/challenge', {
-      credentials: 'same-origin',
-    })
-
-    if (!isValidChallengeStatusResponse(response)) {
+    await refreshChallengeBootstrap()
+    if (challengeBootstrapError.value) {
       bootstrapState.value = 'error'
       return
     }
 
-    if (response.valid && response.type === 'email_verification_login') {
-      bootstrapState.value = 'valid'
-      return
-    }
-
-    if (response.valid && response.type === 'totp') {
-      await navigateTo('/login', { replace: true })
-      return
-    }
-
-    if (!response.valid) {
-      await navigateTo('/login', { replace: true })
-      return
-    }
-
-    bootstrapState.value = 'error'
+    await applyChallengeBootstrap(challengeBootstrap.value)
   }
   catch {
     bootstrapState.value = 'error'
@@ -127,6 +149,17 @@ async function checkBootstrap() {
 
 async function onRetry() {
   await checkBootstrap()
+}
+
+if (challengeBootstrapError.value) {
+  bootstrapState.value = 'error'
+}
+else {
+  await applyChallengeBootstrap(challengeBootstrap.value)
+}
+
+if (import.meta.client && bootstrapState.value === 'valid' && route.query.codeSent === '1') {
+  startResendCooldown(RESEND_COOLDOWN_SECONDS)
 }
 
 const errorMessages: Record<string, string> = {
@@ -272,6 +305,7 @@ async function onSubmit() {
 
     if (response.authenticated && response.user) {
       isCompleting.value = true
+      clearAuthMe()
 
       // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
