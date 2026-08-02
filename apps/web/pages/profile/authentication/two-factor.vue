@@ -17,15 +17,7 @@ const {
 const { toast, toastClass } = useScopedToast('two-factor')
 const { t, locale } = useI18n()
 
-interface AuthMeUser {
-  has_password?: boolean
-}
-
-interface AuthMeResponse {
-  user?: AuthMeUser
-}
-
-const { data: meData, pending: mePending } = useFetch<AuthMeResponse>('/api/bff/auth/me')
+const { data: meData, pending: mePending } = useAuthMe()
 
 const hasPassword = computed<boolean | null>(() => {
   if (mePending.value) return null

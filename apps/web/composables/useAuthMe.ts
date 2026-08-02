@@ -1,0 +1,53 @@
+import { appendResponseHeader } from 'h3'
+
+export const AUTH_ME_KEY = 'auth-me'
+
+export interface AuthMeUser {
+  readonly id?: string
+  readonly email?: string
+  readonly name?: string
+  readonly has_password?: boolean
+  readonly email_verified_at?: string | null
+}
+
+export interface AuthMeResponse {
+  readonly user?: AuthMeUser
+  readonly authenticated?: boolean
+}
+
+/**
+ * Shared authenticated-user data for the current Nuxt request/app instance.
+ *
+ * The stable async-data key deduplicates the layout, navigation, and page
+ * consumers. The auth-refresh plugin intentionally remains a separate fresh
+ * `$fetch` verifier and must not use this cached entry.
+ */
+export function useAuthMe() {
+  const event = useRequestEvent()
+
+  const { data, pending, error, refresh } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
+    key: AUTH_ME_KEY,
+    onResponse({ response }) {
+      if (!event) return
+
+      for (const cookie of response.headers.getSetCookie?.() ?? []) {
+        appendResponseHeader(event, 'set-cookie', cookie)
+      }
+    },
+  })
+
+  return {
+    data,
+    pending,
+    error,
+    refresh,
+  }
+}
+
+export function clearAuthMe(): void {
+  clearNuxtData(AUTH_ME_KEY)
+}
+
+export function refreshAuthMe(): Promise<void> {
+  return refreshNuxtData(AUTH_ME_KEY)
+}
