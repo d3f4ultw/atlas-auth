@@ -74,6 +74,8 @@
  * `.client.ts` ensures this plugin only ships in the browser bundle.
  */
 
+import { clearAuthMe } from '~/composables/useAuthMe'
+
 interface MeResponse {
   user?: unknown
   authenticated?: boolean
@@ -119,6 +121,7 @@ export default defineNuxtPlugin(() => {
     if (result.authenticated === true) return
 
     // Session confirmed invalid — clear local state and redirect.
+    clearAuthMe()
     try {
       await refreshAuthState()
     } catch {
