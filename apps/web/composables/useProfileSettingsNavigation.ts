@@ -4,15 +4,7 @@ export function useProfileSettingsNavigation() {
   const route = useRoute()
   const { t } = useI18n()
 
-  interface AuthMeResponse {
-    user?: {
-      has_password?: boolean
-    }
-  }
-
-  const { data: meData, pending: mePending } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
-    key: 'profile-navigation-auth-me',
-  })
+  const { data: meData, pending: mePending } = useAuthMe()
   const lastConfirmedHasPassword = useState<boolean | null>('profile-navigation-has-password', () => null)
 
   watch(() => meData.value?.user?.has_password, (value) => {

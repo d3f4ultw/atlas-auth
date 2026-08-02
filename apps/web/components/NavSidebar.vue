@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from '@nuxt/ui'
+import { clearAuthMe } from '~/composables/useAuthMe'
 import { clearProfile } from '~/composables/useProfile'
 
 const runtimeConfig = useRuntimeConfig()
@@ -10,15 +11,7 @@ const emit = defineEmits<{
   (event: 'mobile-after-leave', restoreFocus: boolean): void
 }>()
 
-interface AuthMeResponse {
-  user?: {
-    has_password?: boolean
-  }
-}
-
-const { data: meData, pending: mePending } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
-  key: 'profile-navigation-auth-me',
-})
+const { data: meData, pending: mePending } = useAuthMe()
 const lastConfirmedHasPassword = useState<boolean | null>('profile-navigation-has-password', () => null)
 
 watch(() => meData.value?.user?.has_password, (value) => {
@@ -198,6 +191,7 @@ async function onLogout() {
     // race with the just-completed cleanup and would not give the
     // user any new information.
     try {
+      clearAuthMe()
       clearProfile()
       useState<boolean | null>('profile-navigation-has-password').value = null
       isNavigatingToLogin = true
