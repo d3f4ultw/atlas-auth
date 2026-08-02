@@ -8,19 +8,7 @@ const compactSettingsCardUi = {
   body: 'px-6 py-4 sm:px-7 sm:py-4',
 }
 
-interface MeUser {
-  id: string
-  email: string
-  name?: string
-  has_password?: boolean
-}
-
-interface MeResponse {
-  user?: MeUser
-  authenticated?: boolean
-}
-
-const { data: meData, pending: mePending } = useFetch<MeResponse>('/api/bff/auth/me')
+const { data: meData, pending: mePending } = useAuthMe()
 const { status: twoFactorStatus, pending: twoFactorPending } = useSecurity()
 
 const hasPassword = computed<boolean | null>(() => {

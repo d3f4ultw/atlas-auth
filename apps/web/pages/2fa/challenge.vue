@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Verify2faResponse } from '~/composables/useWebAuth'
 import type { TwoFactorStatus } from '~/composables/useSecurity'
+import { clearAuthMe } from '~/composables/useAuthMe'
 
 definePageMeta({
   layout: 'auth',
@@ -107,44 +108,81 @@ function getBffErrorCode(error: unknown): string | null {
   return getStringProperty(data, 'statusMessage') ?? getStringProperty(data, 'error')
 }
 
-async function checkChallengeBootstrap() {
+function isChallengeBootstrapResponse(value: unknown): value is ChallengeBootstrapResponse {
+  if (typeof value !== 'object' || value === null) return false
+  const response = value as Record<string, unknown>
+  if (typeof response.valid !== 'boolean') return false
+  return response.valid !== true || !('type' in response) || typeof response.type === 'string'
+}
+
+const {
+  data: challengeBootstrap,
+  error: challengeBootstrapError,
+  refresh: refreshChallengeBootstrap,
+} = await useAsyncData<unknown>('two-factor-challenge-bootstrap', async () => {
+  if (import.meta.server) {
+    const event = useRequestEvent()
+    if (!event) throw new Error('SSR request context unavailable')
+
+    const getChallengeStatus = event.context.getChallengeStatus as (() => Promise<unknown>) | undefined
+    if (!getChallengeStatus) throw new Error('SSR challenge status helper unavailable')
+    return getChallengeStatus()
+  }
+
+  return $fetch('/api/bff/auth/challenge', {
+    credentials: 'same-origin',
+  })
+}, {
+  server: true,
+})
+
+async function applyChallengeBootstrap(response: unknown): Promise<void> {
+  if (!isChallengeBootstrapResponse(response)) {
+    bootstrapState.value = 'error'
+    return
+  }
+
+  if (!response.valid) {
+    await navigateTo('/login', { replace: true })
+    return
+  }
+
+  if (response.type === 'totp') {
+    bootstrapState.value = 'valid'
+    return
+  }
+
+  if (response.type === 'email_verification_login') {
+    await navigateTo('/login', { replace: true })
+    return
+  }
+
+  bootstrapState.value = 'error'
+}
+
+async function checkChallengeBootstrap(): Promise<void> {
   bootstrapState.value = 'checking'
 
   try {
-    const response = await $fetch<ChallengeBootstrapResponse>('/api/bff/auth/challenge', {
-      credentials: 'same-origin',
-    })
-
-    if (typeof response?.valid !== 'boolean') {
+    await refreshChallengeBootstrap()
+    if (challengeBootstrapError.value) {
       bootstrapState.value = 'error'
       return
     }
 
-    if (!response.valid) {
-      await navigateTo('/login', { replace: true })
-      return
-    }
-
-    if (response.type === 'totp') {
-      bootstrapState.value = 'valid'
-      return
-    }
-
-    if (response.type === 'email_verification_login') {
-      await navigateTo('/login', { replace: true })
-      return
-    }
-
-    bootstrapState.value = 'error'
+    await applyChallengeBootstrap(challengeBootstrap.value)
   }
   catch {
     bootstrapState.value = 'error'
   }
 }
 
-onMounted(() => {
-  checkChallengeBootstrap()
-})
+if (challengeBootstrapError.value) {
+  bootstrapState.value = 'error'
+}
+else {
+  await applyChallengeBootstrap(challengeBootstrap.value)
+}
 
 async function onSubmit() {
   if (isLoading.value || isCompleting.value) return
@@ -160,6 +198,7 @@ async function onSubmit() {
 
     if (response.authenticated && response.user) {
       isCompleting.value = true
+      clearAuthMe()
 
       // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
