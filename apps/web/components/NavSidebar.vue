@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from '@nuxt/ui'
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { clearPreferences } from '~/composables/usePreferences'
 import { clearProfile } from '~/composables/useProfile'
 
 const runtimeConfig = useRuntimeConfig()
@@ -192,6 +193,7 @@ async function onLogout() {
     // user any new information.
     try {
       clearAuthMe()
+      clearPreferences()
       clearProfile()
       useState<boolean | null>('profile-navigation-has-password').value = null
       isNavigatingToLogin = true

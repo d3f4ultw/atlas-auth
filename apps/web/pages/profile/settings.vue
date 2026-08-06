@@ -1,6 +1,4 @@
 <script setup lang="ts">
-import { refreshAuthMe } from '~/composables/useAuthMe'
-
 definePageMeta({
   layout: 'authenticated',
   middleware: 'auth',
@@ -48,10 +46,6 @@ const user = computed(() => {
 
 const fetchStatus = computed(() => authStatus.value)
 const hasError = computed(() => false) // useAuth() has no error state; layout handles auth failures
-const isHydrated = ref(false)
-onMounted(() => {
-  isHydrated.value = true
-})
 
 const {
   data: authMeData,
@@ -80,7 +74,6 @@ const {
   profile,
   pending: profilePending,
   error: profileError,
-  refresh: refreshProfile,
   updateProfile,
 } = useProfile()
 
@@ -110,11 +103,6 @@ async function saveProfile() {
     // Use the PATCH response as the immediate source of truth for local
     // state so the card and modal never show a stale cached value.
     const updatedDisplayName = result.profile.display_name ?? ''
-    localProfile.value.display_name = updatedDisplayName
-    await refreshProfile()
-    await refreshAuthMe()
-    // Re-apply the response value after the refresh in case the 30s cache
-    // briefly served stale data and the watchEffect wrote it back.
     localProfile.value.display_name = updatedDisplayName
     toast.add({
       title: t('settings.displayName.toasts.updated'),
@@ -165,7 +153,6 @@ const {
   preferences,
   pending: preferencesPending,
   error: preferencesError,
-  refresh: refreshPreferences,
   updatePreferences,
 } = usePreferences()
 
@@ -323,7 +310,6 @@ async function saveLocale(locale: string) {
 
   try {
     await updatePreferences({ locale: normalizedLocale })
-    await refreshPreferences()
     await setLocale(normalizedLocale)
     localPreferences.value.locale = normalizeWebLocale(preferences.value?.locale ?? normalizedLocale)
     clearLocaleToasts()
@@ -366,7 +352,6 @@ async function saveTheme(theme: string) {
 
   try {
     await updatePreferences({ theme: submittedTheme })
-    await refreshPreferences()
     localPreferences.value.theme = preferences.value?.theme ?? submittedTheme
     clearThemeToasts()
     toast.add({
@@ -405,14 +390,12 @@ async function saveTimezone() {
   isSavingTimezone.value = true
   timezoneSaveError.value = null
 
-  // Snapshot the submitted value so we can re-apply it after the refresh —
-  // the in-memory preferences cache can still serve the pre-PATCH value for
-  // one tick, which would otherwise make the input visually revert.
+  // Snapshot the submitted value so the control remains stable while the
+  // PATCH response updates the shared preferences owner.
   const submittedTimezone = localPreferences.value.timezone
 
   try {
     await updatePreferences({ timezone: submittedTimezone })
-    await refreshPreferences()
     localPreferences.value.timezone = preferences.value?.timezone ?? submittedTimezone
     clearTimezoneToasts()
     toast.add({
@@ -508,27 +491,21 @@ async function saveTimezone() {
                   Email
                 </h2>
                 <USkeleton
-                  v-if="!isHydrated"
+                  v-if="emailVerificationState === 'loading'"
                   class="h-5 w-16 rounded-full"
                 />
-                <template v-else>
-                  <USkeleton
-                    v-if="emailVerificationState === 'loading'"
-                    class="h-5 w-16 rounded-full"
-                  />
-                  <UBadge
-                    v-else-if="emailVerificationState === 'verified'"
-                    color="success"
-                    variant="subtle"
-                    label="Verified"
-                  />
-                  <UBadge
-                    v-else
-                    color="neutral"
-                    variant="subtle"
-                    label="Not verified"
-                  />
-                </template>
+                <UBadge
+                  v-else-if="emailVerificationState === 'verified'"
+                  color="success"
+                  variant="subtle"
+                  label="Verified"
+                />
+                <UBadge
+                  v-else
+                  color="neutral"
+                  variant="subtle"
+                  label="Not verified"
+                />
               </div>
             </div>
             <div class="min-w-0">
@@ -560,19 +537,7 @@ async function saveTimezone() {
 
         <!-- Display name card -->
         <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
-          <div
-            v-if="!isHydrated"
-            class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4"
-          >
-            <h2 class="text-sm font-medium text-default">
-              Display name
-            </h2>
-            <USkeleton class="h-10 w-full rounded-lg" />
-            <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
-          </div>
-
-          <template v-else>
-            <div v-if="profilePending" class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
+          <div v-if="profilePending && !profile" class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
               <h2 class="text-sm font-medium text-default">
                 Display name
               </h2>
@@ -589,33 +554,32 @@ async function saveTimezone() {
               :description="$t('settings.displayName.errors.loadDescription')"
             />
 
-            <div v-else>
-              <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
-                <div class="min-w-0">
-                  <h2 class="text-sm font-medium text-default">
-                    {{ $t('settings.displayName.label') }}
-                  </h2>
-                </div>
-                <div class="min-w-0">
-                  <UInput
-                    id="app-profile-display-name"
-                    :model-value="localProfile.display_name"
-                    :placeholder="$t('settings.displayName.placeholder')"
-                    disabled
-                    readonly
-                    class="w-full"
-                  />
-                </div>
-                <UButton
-                  class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
-                  size="xs"
-                  @click="openDisplayNameModal"
-                >
-                  {{ $t('settings.displayName.actions.update') }}
-                </UButton>
+          <div v-else>
+            <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
+              <div class="min-w-0">
+                <h2 class="text-sm font-medium text-default">
+                  {{ $t('settings.displayName.label') }}
+                </h2>
               </div>
+              <div class="min-w-0">
+                <UInput
+                  id="app-profile-display-name"
+                  :model-value="localProfile.display_name"
+                  :placeholder="$t('settings.displayName.placeholder')"
+                  disabled
+                  readonly
+                  class="w-full"
+                />
+              </div>
+              <UButton
+                class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
+                size="xs"
+                @click="openDisplayNameModal"
+              >
+                {{ $t('settings.displayName.actions.update') }}
+              </UButton>
             </div>
-          </template>
+          </div>
         </UCard>
 
         <!-- Display name update modal -->
@@ -671,8 +635,7 @@ async function saveTimezone() {
         </UModal>
 
         <!-- Preferences group -->
-        <template v-if="!isHydrated">
-          <div class="space-y-4">
+        <div v-if="preferencesPending && !hasLoadedPreferences" class="space-y-4">
             <UCard
               v-for="label in ['Language', 'Appearance', 'Timezone']"
               :key="label"
@@ -690,40 +653,18 @@ async function saveTimezone() {
                 </div>
               </div>
             </UCard>
-          </div>
-        </template>
+        </div>
+
+        <UAlert
+          v-else-if="preferencesError"
+          role="alert"
+          color="error"
+          variant="soft"
+          :title="$t('settings.errors.preferencesLoadTitle')"
+          :description="$t('settings.errors.preferencesLoadDescription')"
+        />
 
         <template v-else>
-          <div v-if="preferencesPending && !hasLoadedPreferences" class="space-y-4">
-            <UCard
-              v-for="label in ['Language', 'Appearance', 'Timezone']"
-              :key="label"
-              :ui="compactSettingsCardUi"
-              class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
-            >
-              <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
-                <div class="min-w-0 flex-1">
-                  <h2 class="text-sm font-medium text-default">
-                    {{ label }}
-                  </h2>
-                </div>
-                <div class="flex w-full items-center sm:w-auto">
-                  <USkeleton class="h-10 w-full rounded-lg sm:w-[10rem]" />
-                </div>
-              </div>
-            </UCard>
-          </div>
-
-          <UAlert
-            v-else-if="preferencesError"
-            role="alert"
-            color="error"
-            variant="soft"
-            :title="$t('settings.errors.preferencesLoadTitle')"
-            :description="$t('settings.errors.preferencesLoadDescription')"
-          />
-
-          <template v-else>
           <!-- Language card -->
           <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
@@ -829,7 +770,6 @@ async function saveTimezone() {
             />
           </UCard>
 
-        </template>
         </template>
       </template>
 

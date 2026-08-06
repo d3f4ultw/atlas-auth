@@ -15,34 +15,53 @@ export interface PreferencesUpdatePayload {
   email_notifications?: boolean
 }
 
-// Client-only, in-memory 30s stale-window cache.
+// Client-only, in-memory cache for the current Nuxt app instance.
 // See useProfile.ts for rationale — server-side stays uncached to avoid
-// cross-request leakage between users.
+// cross-request leakage between users. Explicit clear behavior is used on
+// logout and confirmed session loss.
 const PREFERENCES_CACHE_KEY = 'preferences'
-const PREFERENCES_CACHE_TTL_MS = 30_000
-const preferencesCache = new Map<string, { ts: number; data: { preferences: UserPreferences } }>()
+const preferencesCache = new Map<string, { data: { preferences: UserPreferences } }>()
+
+function isPreferencesResponse(value: unknown): value is { preferences: UserPreferences } {
+  return Boolean(value && typeof value === 'object' && 'preferences' in value)
+}
+
+function cachePreferences(key: string, data: { preferences: UserPreferences }): void {
+  if (!import.meta.client) return
+  preferencesCache.set(key, { data })
+}
+
+export function clearPreferences(): void {
+  preferencesCache.clear()
+  clearNuxtData(PREFERENCES_CACHE_KEY)
+}
 
 export function usePreferences() {
   const { data, pending, error, refresh } = useFetch<{ preferences: UserPreferences }>('/api/bff/preferences', {
     key: PREFERENCES_CACHE_KEY,
-    getCachedData(key) {
+    getCachedData(key, nuxtApp) {
       if (!import.meta.client) return undefined
+
+      if (nuxtApp.isHydrating) {
+        const payloadData = nuxtApp.payload.data[key]
+        if (isPreferencesResponse(payloadData)) {
+          cachePreferences(key, payloadData)
+          return payloadData
+        }
+      }
+
       const entry = preferencesCache.get(key)
       if (!entry) return undefined
-      if (Date.now() - entry.ts > PREFERENCES_CACHE_TTL_MS) {
-        preferencesCache.delete(key)
-        return undefined
-      }
       // Defensive: drop on shape drift instead of handing back garbage.
-      if (!entry.data || typeof entry.data !== 'object' || !('preferences' in entry.data)) {
+      if (!isPreferencesResponse(entry.data)) {
         preferencesCache.delete(key)
         return undefined
       }
       return entry.data
     },
     transform(input) {
-      if (input && typeof input === 'object' && 'preferences' in input) {
-        preferencesCache.set(PREFERENCES_CACHE_KEY, { ts: Date.now(), data: input })
+      if (isPreferencesResponse(input)) {
+        cachePreferences(PREFERENCES_CACHE_KEY, input)
       }
       return input
     },
@@ -55,11 +74,11 @@ export function usePreferences() {
       method: 'PATCH',
       body: payload,
     })
-    // Invalidate the client-side cache so a subsequent refresh() fetches the
-    // updated value instead of returning the stale pre-PATCH entry.
-    preferencesCache.delete(PREFERENCES_CACHE_KEY)
+
+    data.value = result
+    cachePreferences(PREFERENCES_CACHE_KEY, result)
     return result
   }
 
-  return { preferences, pending, error, refresh, updatePreferences }
+  return { preferences, pending, error, refresh, updatePreferences, clear: clearPreferences }
 }
