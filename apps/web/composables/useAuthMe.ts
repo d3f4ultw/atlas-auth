@@ -25,7 +25,7 @@ export interface AuthMeResponse {
 export function useAuthMe() {
   const event = useRequestEvent()
 
-  const { data, pending, error, refresh } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
+  const authMe = useFetch<AuthMeResponse>('/api/bff/auth/me', {
     key: AUTH_ME_KEY,
     onResponse({ response }) {
       if (!event) return
@@ -35,12 +35,14 @@ export function useAuthMe() {
       }
     },
   })
+  const { data, pending, error, refresh } = authMe
 
   return {
     data,
     pending,
     error,
     refresh,
+    ready: authMe.then(() => undefined),
   }
 }
 
