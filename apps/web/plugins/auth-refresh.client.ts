@@ -75,6 +75,8 @@
  */
 
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { clearPreferences } from '~/composables/usePreferences'
+import { clearProfile } from '~/composables/useProfile'
 
 interface MeResponse {
   user?: unknown
@@ -122,6 +124,8 @@ export default defineNuxtPlugin(() => {
 
     // Session confirmed invalid — clear local state and redirect.
     clearAuthMe()
+    clearPreferences()
+    clearProfile()
     try {
       await refreshAuthState()
     } catch {
