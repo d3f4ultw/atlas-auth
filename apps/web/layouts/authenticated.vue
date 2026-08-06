@@ -73,22 +73,18 @@ useHead({
 
 const pageTitle = computed(() => PAGE_TITLES[route.path] ?? runtimeConfig.public.appName)
 const isProfileSectionRoute = computed(() => route.path.startsWith('/profile/'))
-const { settingsNavigationItems } = useProfileSettingsNavigation()
-
-function openMobileSidebar(): void {
-  mobileOpen.value = true
-}
 
 const requiresAuth = computed(() => {
   const middleware = route.meta.middleware
   const list = Array.isArray(middleware) ? middleware : [middleware]
   return list.includes('auth')
 })
+const authMe = useAuthMe()
 
 if (requiresAuth.value) {
-  const { data, error } = await useAuthMe()
+  await authMe.ready
 
-  if (!error.value && data.value?.authenticated === false) {
+  if (!authMe.error.value && authMe.data.value?.authenticated === false) {
     if (import.meta.client) {
       try {
         await refresh()
@@ -101,6 +97,13 @@ if (requiresAuth.value) {
     await navigateTo('/login')
   }
 }
+
+const { settingsNavigationItems } = useProfileSettingsNavigation()
+
+function openMobileSidebar(): void {
+  mobileOpen.value = true
+}
+
 </script>
 
 <template>

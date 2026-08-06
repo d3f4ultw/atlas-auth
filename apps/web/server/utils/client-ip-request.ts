@@ -12,6 +12,7 @@ import {
 type RequestHeaderValue = string | readonly string[] | undefined
 
 export type ClientIpRequestEvent = {
+  readonly context?: unknown
   readonly node: {
     readonly req: {
       readonly headers: Readonly<Record<string, RequestHeaderValue>>
@@ -84,6 +85,15 @@ export function extractCanonicalClientIp(
 }
 
 export function getCanonicalClientIp(event: ClientIpRequestEvent): CanonicalIp {
+  const inheritedClientIp = typeof event.context === 'object'
+    && event.context !== null
+    && 'canonicalClientIp' in event.context
+    ? (event.context as { canonicalClientIp?: unknown }).canonicalClientIp
+    : undefined
+  if (typeof inheritedClientIp === 'string') {
+    return parseCanonicalIp(inheritedClientIp)
+  }
+
   const runtimeConfig = useRuntimeConfig()
   const config = parseBffClientIpConfig(
     {
