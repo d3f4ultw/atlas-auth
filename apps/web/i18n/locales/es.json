@@ -448,6 +448,7 @@
         "mismatch": "Las contraseñas no coinciden.",
         "authenticationCode": "Escribe un código de autenticación de 6 dígitos.",
         "backupCode": "Escribe un código de respaldo de 10 caracteres.",
+        "sameAsCurrent": "La nueva contraseña debe ser diferente de tu contraseña actual.",
         "changeFailed": "No se pudo cambiar la contraseña. Inténtalo de nuevo.",
         "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
         "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",

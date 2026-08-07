@@ -2,7 +2,11 @@
  * Keeps page-local feedback from leaking into the next route through Nuxt UI's
  * global toast state.
  */
-export function useScopedToast(scope: string) {
+interface ScopedToastOptions {
+  readonly cleanupOnUnmount?: boolean
+}
+
+export function useScopedToast(scope: string, options: ScopedToastOptions = {}) {
   const toast = useToast()
   const toastClass = `page-toast--${scope}`
 
@@ -14,7 +18,9 @@ export function useScopedToast(scope: string) {
     }
   }
 
-  onBeforeUnmount(clearScopedToasts)
+  if (options.cleanupOnUnmount !== false) {
+    onBeforeUnmount(clearScopedToasts)
+  }
 
   return {
     toast,

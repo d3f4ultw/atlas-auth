@@ -4,6 +4,8 @@ import { requireSession, type AuthSession } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
 import { withTokenRefresh } from '~/server/utils/withTokenRefresh'
 
+const PASSWORD_REUSE_MESSAGE = 'new password must differ from current password'
+
 // ── Local type guards ────────────────────────────────────────────────────
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -27,6 +29,11 @@ function getAuthError(err: unknown): { statusCode: number; authMessage: string }
   return { statusCode, authMessage }
 }
 
+function isMissingSessionError(err: unknown): boolean {
+  if (!isRecord(err)) return false
+  return err.statusCode === 401 && err.statusMessage === 'Unauthorized'
+}
+
 // ── Request shape ────────────────────────────────────────────────────────
 
 interface ChangePasswordRequest {
@@ -40,7 +47,17 @@ interface ChangePasswordRequest {
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
 
-  const session: AuthSession = await requireSession(event)
+  let session: AuthSession
+  try {
+    session = await requireSession(event)
+  } catch (err) {
+    // Normalize only the exact h3 error emitted by requireSession(). Do not
+    // classify unrelated HTTP 401 responses from downstream calls here.
+    if (isMissingSessionError(err)) {
+      return sendBffError(event, BffErrorCode.SESSION_EXPIRED, 401)
+    }
+    return sendBffError(event, BffErrorCode.SERVER_ERROR, 500)
+  }
 
   const raw = await readBody(event)
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -76,6 +93,9 @@ export default defineEventHandler(async (event) => {
     const authErr = getAuthError(err)
     if (authErr !== null && authErr.statusCode === 401 && authErr.authMessage.includes('current password is incorrect')) {
       return sendBffError(event, BffErrorCode.UNAUTHORIZED, 401)
+    }
+    if (authErr !== null && authErr.statusCode === 400 && authErr.authMessage === PASSWORD_REUSE_MESSAGE) {
+      return sendBffError(event, BffErrorCode.PASSWORD_REUSE, 400)
     }
 
     // All other errors propagate through the standard mapping chain.

@@ -6,7 +6,13 @@ definePageMeta({
   middleware: 'auth',
 })
 
-const { status, pending: statusPending, fetch2faStatus } = useSecurity()
+const {
+  status,
+  pending: statusPending,
+  error: statusError,
+  fetch2faStatus,
+  clear: clearTwoFactorStatus,
+} = useSecurity()
 const {
   enrollTwoFactor,
   confirmTwoFactor,
@@ -40,8 +46,9 @@ type PageStep =
 
 const step = ref<PageStep>('loading')
 
-// SSR + client-first render must stay identical: step transitions are only
-// allowed after mount, so both render the deterministic 'loading' state.
+// Status-driven steps are SSR-safe because useSecurity() hydrates the same
+// browser-safe status payload on the client. Mounting is still tracked for
+// client-only auto-enrollment side effects.
 const isMounted = ref(false)
 
 // ─── Auto-enrollment ───────────────────────────────────────
@@ -145,6 +152,7 @@ async function handleConfirm() {
   enrollmentError.value = null
   try {
     const data = await confirmTwoFactor(code)
+    clearTwoFactorStatus()
     recoveryCodes.value = data.recovery_codes
     recoveryCodesContext.value = 'enrollment'
     step.value = 'show_recovery_codes'
@@ -161,11 +169,8 @@ function cancelEnrollment() {
 }
 
 // Sync step with status on page load and after async refreshes.
-watch([status, statusPending, isMounted], async ([s, p, mounted]) => {
-  // During SSR and hydration, keep step = 'loading' so server and client
-  // first renders match exactly. No transitions, no auto-enrollment here.
-  if (!mounted) return
-  if (p) {
+watch([status, statusPending, statusError, isMounted], async ([s, p, e, mounted]) => {
+  if (p && !s && !e) {
     // A status refresh after acknowledging recovery codes must not replace the
     // recovery-code view with the enrollment skeleton before navigation.
     if (step.value === 'loading' || step.value === 'error' || step.value === 'not_enrolled' || step.value === 'enrolled') {
@@ -173,8 +178,15 @@ watch([status, statusPending, isMounted], async ([s, p, mounted]) => {
     }
     return
   }
-  if (!s) {
-    step.value = 'error'
+
+  // Preserve known content while a refresh is in flight. The status payload
+  // remains usable, so a full-page skeleton would only add visual delay.
+  if (p && !e) return
+
+  if (e || !s) {
+    if (step.value === 'loading' || step.value === 'error' || step.value === 'not_enrolled' || step.value === 'enrolled') {
+      step.value = 'error'
+    }
     return
   }
   // Only auto-transition from idle / transient-complete states so we
@@ -185,7 +197,7 @@ watch([status, statusPending, isMounted], async ([s, p, mounted]) => {
   // Only auto-enroll on the client to avoid SSR request-cross-contamination
   // and hydration mismatches. Set the guard before calling handleEnroll() to
   // prevent concurrent re-entry.
-  if (import.meta.client && !s.enabled && !autoEnrollStarted.value && !enrollData.value && !isEnrolling.value) {
+  if (import.meta.client && mounted && !s.enabled && !autoEnrollStarted.value && !enrollData.value && !isEnrolling.value) {
     autoEnrollStarted.value = true
     handleEnroll()
   }
@@ -317,6 +329,7 @@ async function handleDisable() {
     showDisableModal.value = false
     disableCode.value = ''
     disablePassword.value = ''
+    clearTwoFactorStatus()
     step.value = 'completing_disable'
     await fetch2faStatus()
     toast.add({
@@ -357,6 +370,7 @@ async function handleRegenerate() {
   regenerateError.value = null
   try {
     const data = await regenerateRecoveryCodes(code)
+    clearTwoFactorStatus()
     recoveryCodes.value = data.recovery_codes
     recoveryCodesContext.value = 'regenerate'
     step.value = 'show_recovery_codes'
@@ -444,11 +458,12 @@ const darkHeaderCardUi = {
 const enrollDate = computed(() => {
   const at = status.value?.totp_enrolled_at
   if (!at) return ''
-  return new Date(at).toLocaleDateString(locale.value === 'es' ? 'es-MX' : 'en-US', {
+  return new Intl.DateTimeFormat(locale.value === 'es' ? 'es-MX' : 'en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
-  })
+    timeZone: 'UTC',
+  }).format(new Date(at))
 })
 </script>
 

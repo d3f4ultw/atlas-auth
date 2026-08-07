@@ -448,6 +448,7 @@
         "mismatch": "Passwords do not match.",
         "authenticationCode": "Enter a 6-digit authentication code.",
         "backupCode": "Enter a 10-character backup code.",
+        "sameAsCurrent": "New password must be different from your current password.",
         "changeFailed": "Could not change password. Please try again.",
         "unauthorized": "You are not authorized. Please sign in again.",
         "sessionExpired": "Your session has expired. Please sign in again.",

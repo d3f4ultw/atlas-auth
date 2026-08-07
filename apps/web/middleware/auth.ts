@@ -1,3 +1,5 @@
+import { clearTwoFactorStatus } from '~/composables/useSecurity'
+
 /**
  * Auth middleware — protects routes that require an authenticated session.
  *
@@ -25,6 +27,7 @@ export default defineNuxtRouteMiddleware(() => {
   const { status } = useAuth()
 
   if (status.value === 'unauthenticated') {
+    clearTwoFactorStatus()
     return navigateTo('/login')
   }
 

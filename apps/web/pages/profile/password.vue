@@ -10,6 +10,7 @@ const compactSettingsCardUi = {
 
 const { data: meData, pending: mePending } = useAuthMe()
 const { status: twoFactorStatus, pending: twoFactorPending } = useSecurity()
+useScopedToast('password')
 
 const hasPassword = computed<boolean | null>(() => {
   if (mePending.value) return null
