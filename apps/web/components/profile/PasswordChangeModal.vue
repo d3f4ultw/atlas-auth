@@ -24,6 +24,7 @@ const {
   displayedVerificationCodeError,
   hasMinimumPasswordLength,
   hasUppercaseLetter,
+  isNewPasswordSameAsCurrent,
   isAuthenticatorMode,
   isChangingPassword,
   isPasswordFormValid,
@@ -173,7 +174,7 @@ watch(open, (isOpen) => {
             :type="showConfirmPassword ? 'text' : 'password'"
             :placeholder="$t('profile.password.fields.confirmPlaceholder')"
             autocomplete="new-password"
-            :disabled="isChangingPassword"
+            :disabled="isChangingPassword || isNewPasswordSameAsCurrent"
             :ui="{ trailing: 'pe-1' }"
             class="w-full"
             @blur="passwordFieldsTouched.confirm = true"

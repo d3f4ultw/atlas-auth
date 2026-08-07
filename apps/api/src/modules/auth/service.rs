@@ -1202,6 +1202,12 @@ pub async fn change_password(
         ));
     }
 
+    if req.current_password == req.new_password {
+        return Err(AppError::Validation(
+            "new password must differ from current password".into(),
+        ));
+    }
+
     // Step-up authentication: if TOTP is enabled, require a valid code.
     let totp_status =
         crate::modules::two_factor::repository::get_user_totp_status(&state.db, user.id).await?;

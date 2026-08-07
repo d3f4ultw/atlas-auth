@@ -1,6 +1,7 @@
 import { computed, reactive, ref } from 'vue'
 import type { Ref } from 'vue'
 import { refreshAuthMe } from '~/composables/useAuthMe'
+import { useAuthSessionLoss } from '~/composables/useAuthSessionLoss'
 
 export type PasswordChangeVerificationMode = 'authenticator' | 'backup'
 
@@ -9,6 +10,7 @@ const BFF_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   SESSION_EXPIRED: 'profile.password.errors.sessionExpired',
   SESSION_REVOKED: 'profile.password.errors.sessionRevoked',
   VALIDATION_ERROR: 'profile.password.errors.validation',
+  PASSWORD_REUSE: 'profile.password.errors.sameAsCurrent',
   UPSTREAM_AUTH_ERROR: 'profile.password.errors.upstream',
   NETWORK_ERROR: 'profile.password.errors.network',
   SERVER_ERROR: 'profile.password.errors.generic',
@@ -23,13 +25,21 @@ function readString(value: Record<string, unknown>, key: string): string | null 
   return typeof candidate === 'string' ? candidate : null
 }
 
-function getBffErrorMessage(error: unknown, fallback: string, translate: (key: string) => string): string {
-  if (!isRecord(error)) return fallback
+function getBffErrorCode(error: unknown): string | null {
+  if (!isRecord(error)) return null
 
   const data = error['data']
-  const code = readString(error, 'statusMessage')
+  return readString(error, 'statusMessage')
     ?? (isRecord(data) ? readString(data, 'error') : null)
     ?? readString(error, 'message')
+}
+
+function isSessionLossCode(code: string | null): code is 'SESSION_EXPIRED' | 'SESSION_REVOKED' {
+  return code === 'SESSION_EXPIRED' || code === 'SESSION_REVOKED'
+}
+
+function getBffErrorMessage(error: unknown, fallback: string, translate: (key: string) => string): string {
+  const code = getBffErrorCode(error)
 
   return code && BFF_ERROR_MESSAGES[code] ? translate(BFF_ERROR_MESSAGES[code]) : fallback
 }
@@ -41,7 +51,10 @@ export function usePasswordChangeForm(
   const { t } = useI18n()
   const { changePassword } = useWebAuth()
   const { refresh: refreshTwoFactorStatus } = useSecurity()
-  const { toast, toastClass } = useScopedToast('password')
+  const { handleSessionLoss } = useAuthSessionLoss()
+  // The page owns toast cleanup. The modal can be remounted while auth state
+  // refreshes without removing the success feedback from the page toaster.
+  const { toast, toastClass } = useScopedToast('password', { cleanupOnUnmount: false })
 
   const currentPassword = ref('')
   const newPassword = ref('')
@@ -60,6 +73,11 @@ export function usePasswordChangeForm(
   const isAuthenticatorMode = computed(() => verificationMode.value === 'authenticator')
   const hasMinimumPasswordLength = computed(() => newPassword.value.length >= 8)
   const hasUppercaseLetter = computed(() => /[A-Z]/.test(newPassword.value))
+  const isNewPasswordSameAsCurrent = computed(() =>
+    currentPassword.value.length > 0
+    && newPassword.value.length > 0
+    && currentPassword.value === newPassword.value,
+  )
 
   const currentPasswordError = computed<string | null>(() =>
     currentPassword.value ? null : t('profile.password.errors.currentRequired'),
@@ -68,7 +86,8 @@ export function usePasswordChangeForm(
   const newPasswordError = computed<string | null>(() => {
     if (!newPassword.value) return t('profile.password.errors.newRequired')
     if (!hasMinimumPasswordLength.value) return t('profile.password.errors.minimumLength')
-    return hasUppercaseLetter.value ? null : t('profile.password.errors.uppercase')
+    if (!hasUppercaseLetter.value) return t('profile.password.errors.uppercase')
+    return newPassword.value === currentPassword.value ? t('profile.password.errors.sameAsCurrent') : null
   })
 
   const confirmPasswordError = computed<string | null>(() => {
@@ -153,6 +172,27 @@ export function usePasswordChangeForm(
     passwordChangeError.value = null
   }
 
+  async function refreshPostSuccessState(): Promise<void> {
+    try {
+      await refreshAuthMe()
+    } catch (error) {
+      if (isSessionLossCode(getBffErrorCode(error))) {
+        await handleSessionLoss()
+        return
+      }
+    }
+
+    if (twoFactorEnabled.value !== true) return
+
+    try {
+      await refreshTwoFactorStatus()
+    } catch (error) {
+      if (isSessionLossCode(getBffErrorCode(error))) {
+        await handleSessionLoss()
+      }
+    }
+  }
+
   async function submitPasswordChange(): Promise<void> {
     if (!isPasswordFormValid.value) {
       showPasswordFormErrors()
@@ -164,31 +204,41 @@ export function usePasswordChangeForm(
     passwordChangeError.value = null
 
     try {
-      await changePassword(
-        currentPassword.value,
-        newPassword.value,
-        twoFactorEnabled.value ? verificationCode.value : undefined,
-      )
-      await refreshAuthMe()
-      if (twoFactorEnabled.value === true) {
-        await refreshTwoFactorStatus()
+      try {
+        await changePassword(
+          currentPassword.value,
+          newPassword.value,
+          twoFactorEnabled.value ? verificationCode.value : undefined,
+        )
+      } catch (error) {
+        if (isSessionLossCode(getBffErrorCode(error))) {
+          await handleSessionLoss()
+          return
+        }
+
+        passwordChangeError.value = getBffErrorMessage(error, t('profile.password.errors.changeFailed'), t)
+        toast.add({
+          title: t('profile.password.toasts.changeFailed'),
+          description: passwordChangeError.value,
+          icon: 'i-lucide-circle-alert',
+          color: 'error',
+          class: toastClass,
+        })
+        return
       }
+
+      // The mutation is committed. Close the modal before refreshes can make
+      // the parent auth state temporarily unknown and remount it.
+      onSuccess()
       toast.add({
         title: t('profile.password.toasts.changed'),
         icon: 'i-lucide-check-circle-2',
         color: 'success',
         class: toastClass,
       })
-      onSuccess()
-    } catch (error) {
-      passwordChangeError.value = getBffErrorMessage(error, t('profile.password.errors.changeFailed'), t)
-      toast.add({
-        title: t('profile.password.toasts.changeFailed'),
-        description: passwordChangeError.value,
-        icon: 'i-lucide-circle-alert',
-        color: 'error',
-        class: toastClass,
-      })
+
+      // Refresh failures must not turn the committed mutation into a failure.
+      await refreshPostSuccessState()
     } finally {
       isChangingPassword.value = false
     }
@@ -203,6 +253,7 @@ export function usePasswordChangeForm(
     displayedVerificationCodeError,
     hasMinimumPasswordLength,
     hasUppercaseLetter,
+    isNewPasswordSameAsCurrent,
     isAuthenticatorMode,
     isChangingPassword,
     isPasswordFormValid,

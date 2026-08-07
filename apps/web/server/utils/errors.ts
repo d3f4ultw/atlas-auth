@@ -18,6 +18,8 @@ export enum BffErrorCode {
   SESSION_REVOKED = 'SESSION_REVOKED',
   /** Client sent malformed or missing request data. */
   VALIDATION_ERROR = 'VALIDATION_ERROR',
+  /** New password equals the verified current password. */
+  PASSWORD_REUSE = 'PASSWORD_REUSE',
   /** AuthServer rejected the request because its generic rate limit was exceeded. */
   RATE_LIMITED = 'RATE_LIMITED',
   /** Email-verification resend rejected: the 3-minute cooldown is still active. */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Verify2faResponse } from '~/composables/useWebAuth'
-import type { TwoFactorStatus } from '~/composables/useSecurity'
+import { clearTwoFactorStatus, type TwoFactorStatus } from '~/composables/useSecurity'
 import { clearAuthMe } from '~/composables/useAuthMe'
 
 definePageMeta({
@@ -199,6 +199,7 @@ async function onSubmit() {
     if (response.authenticated && response.user) {
       isCompleting.value = true
       clearAuthMe()
+      clearTwoFactorStatus()
 
       // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in

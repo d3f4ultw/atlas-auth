@@ -4,19 +4,32 @@ definePageMeta({
   middleware: 'auth',
 })
 
-const { status, pending } = useSecurity()
+const { status, pending, error, refresh } = useSecurity()
 const { t } = useI18n()
 
 const compactSettingsCardUi = {
   body: 'px-6 py-4 sm:px-7 sm:py-4',
 }
 
-const buttonLabel = computed<string>(() =>
-  status.value?.enabled === true ? t('profile.authentication.delete') : t('profile.authentication.add'),
-)
+const statusIsKnown = computed(() => status.value !== undefined && !error.value)
+const statusIsPending = computed(() => pending.value && !statusIsKnown.value)
+const statusHasError = computed(() => !pending.value && !statusIsKnown.value && Boolean(error.value))
 
-function openTwoFactorPage() {
-  navigateTo('/profile/authentication/two-factor')
+const buttonLabel = computed<string>(() => {
+  if (statusIsKnown.value && status.value) {
+    return status.value.enabled ? t('profile.authentication.delete') : t('profile.authentication.add')
+  }
+
+  return statusHasError.value ? t('common.retry') : ''
+})
+
+async function handleButton() {
+  if (status.value) {
+    await navigateTo('/profile/authentication/two-factor')
+    return
+  }
+
+  await refresh()
 }
 </script>
 
@@ -27,6 +40,15 @@ function openTwoFactorPage() {
         :ui="compactSettingsCardUi"
         class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
       >
+        <UAlert
+          v-if="statusHasError"
+          class="mb-4"
+          color="error"
+          variant="soft"
+          role="alert"
+          :title="$t('profile.authentication.twoFactor.errors.statusTitle')"
+          :description="$t('profile.authentication.twoFactor.errors.statusDescription')"
+        />
         <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between py-1">
           <div class="min-w-0 flex-1">
             <h2 class="text-sm font-semibold text-default sm:text-base">
@@ -40,12 +62,12 @@ function openTwoFactorPage() {
           <div class="flex w-full items-center justify-end sm:w-auto">
             <UButton
               type="button"
-              :disabled="pending"
-              :loading="pending"
+              :disabled="statusIsPending"
+              :loading="statusIsPending"
               class="btn-dark-secondary w-full sm:w-auto"
-              @click="openTwoFactorPage"
+              @click="handleButton"
             >
-              <span v-if="!pending">{{ buttonLabel }}</span>
+              <span>{{ buttonLabel }}</span>
             </UButton>
           </div>
         </div>

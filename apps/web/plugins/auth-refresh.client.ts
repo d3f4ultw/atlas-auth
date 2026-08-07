@@ -74,9 +74,7 @@
  * `.client.ts` ensures this plugin only ships in the browser bundle.
  */
 
-import { clearAuthMe } from '~/composables/useAuthMe'
-import { clearPreferences } from '~/composables/usePreferences'
-import { clearProfile } from '~/composables/useProfile'
+import { useAuthSessionLoss } from '~/composables/useAuthSessionLoss'
 
 interface MeResponse {
   user?: unknown
@@ -116,26 +114,15 @@ async function verifySession(): Promise<VerifyResult | null> {
 
 export default defineNuxtPlugin(() => {
   const router = useRouter()
-  const { refresh: refreshAuthState } = useAuth()
+  const { handleSessionLoss } = useAuthSessionLoss()
 
   async function handleVerifyResult(result: VerifyResult | null): Promise<void> {
     if (result === null) return
     if (result.authenticated === true) return
 
-    // Session confirmed invalid — clear local state and redirect.
-    clearAuthMe()
-    clearPreferences()
-    clearProfile()
-    try {
-      await refreshAuthState()
-    } catch {
-      // BFF has already cleared the cookie server-side.
-    }
-    try {
-      await navigateTo('/login')
-    } catch {
-      // A concurrent navigation may reject the navigateTo call.
-    }
+    // Session confirmed invalid — share one cleanup and redirect transaction
+    // with submit-time session-loss handlers.
+    await handleSessionLoss()
   }
 
   router.beforeEach((to) => {
