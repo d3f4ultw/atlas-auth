@@ -219,7 +219,6 @@ export function usePasswordChangeForm(
         passwordChangeError.value = getBffErrorMessage(error, t('profile.password.errors.changeFailed'), t)
         toast.add({
           title: t('profile.password.toasts.changeFailed'),
-          description: passwordChangeError.value,
           icon: 'i-lucide-circle-alert',
           color: 'error',
           class: toastClass,
