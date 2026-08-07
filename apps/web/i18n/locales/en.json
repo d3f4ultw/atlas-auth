@@ -378,6 +378,9 @@
     "sessions": {
       "logoutOthers": "Logout all other sessions",
       "revokeFailed": "Revoke failed",
+      "logoutOthersFailed": "Could not log out other sessions",
+      "refreshFailed": "Could not refresh sessions",
+      "retry": "Retry",
       "loadError": {
         "title": "Could not load sessions",
         "description": "We were unable to fetch your active sessions. Please try again later."
@@ -449,7 +452,7 @@
         "authenticationCode": "Enter a 6-digit authentication code.",
         "backupCode": "Enter a 10-character backup code.",
         "sameAsCurrent": "New password must be different from your current password.",
-        "changeFailed": "Could not change password. Please try again.",
+        "changeFailed": "Could not change password",
         "unauthorized": "You are not authorized. Please sign in again.",
         "sessionExpired": "Your session has expired. Please sign in again.",
         "sessionRevoked": "Your session was revoked. Please sign in again.",

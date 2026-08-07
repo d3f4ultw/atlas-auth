@@ -1,3 +1,5 @@
+import type { Ref } from 'vue'
+
 export interface SessionListItem {
   id: string
   user_agent?: string
@@ -13,45 +15,66 @@ export interface SessionsResponse {
   sessions: SessionListItem[]
 }
 
-export function useSessions() {
-  const { data, refresh, pending, error } = useFetch<SessionsResponse>('/api/bff/sessions')
+export interface RevokeSessionResponse {
+  revoked: boolean
+}
 
-  async function fetchSessions() {
-    return refresh()
-  }
+export interface LogoutOthersResponse {
+  revoked_count: number
+}
 
-  async function revokeSession(id: string) {
-    await $fetch(`/api/bff/sessions/${id}`, {
+export function useSessions(now: Readonly<Ref<Date>>) {
+  const { data, refresh, pending, error } = useFetch<SessionsResponse>('/api/bff/sessions', {
+    key: 'profile-sessions',
+  })
+
+  async function revokeSession(id: string): Promise<RevokeSessionResponse> {
+    const result = await $fetch<RevokeSessionResponse>(`/api/bff/sessions/${id}`, {
       method: 'DELETE',
     })
-    await refresh()
+
+    if (result.revoked === true && data.value) {
+      data.value = {
+        sessions: data.value.sessions.filter(session => session.id !== id),
+      }
+    }
+
+    return result
   }
 
-  async function logoutOthers() {
-    await $fetch('/api/bff/sessions/logout-others', {
+  async function logoutOthers(): Promise<LogoutOthersResponse> {
+    const result = await $fetch<LogoutOthersResponse>('/api/bff/sessions/logout-others', {
       method: 'POST',
     })
-    await refresh()
+
+    if (data.value) {
+      data.value = {
+        sessions: data.value.sessions.filter(session => session.is_current),
+      }
+    }
+
+    return result
   }
 
   const sessions = computed(() => data.value?.sessions ?? [])
+  const hasLoaded = computed(() => data.value !== undefined)
 
   const activeSessions = computed(() =>
     sessions.value.filter((session) => {
       if (session.revoked_at != null) return false
       const expiresMs = Date.parse(session.expires_at)
       if (Number.isNaN(expiresMs)) return false
-      return expiresMs > Date.now()
+      return expiresMs > now.value.getTime()
     }),
   )
 
   return {
     sessions,
     activeSessions,
+    hasLoaded,
     pending,
     error,
     refresh,
-    fetchSessions,
     revokeSession,
     logoutOthers,
   }

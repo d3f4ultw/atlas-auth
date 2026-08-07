@@ -378,6 +378,9 @@
     "sessions": {
       "logoutOthers": "Cerrar las demás sesiones",
       "revokeFailed": "No se pudo revocar la sesión",
+      "logoutOthersFailed": "No se pudieron cerrar las demás sesiones",
+      "refreshFailed": "No se pudieron actualizar las sesiones",
+      "retry": "Reintentar",
       "loadError": {
         "title": "No se pudieron cargar las sesiones",
         "description": "No pudimos obtener tus sesiones activas. Inténtalo de nuevo más tarde."
@@ -449,7 +452,7 @@
         "authenticationCode": "Escribe un código de autenticación de 6 dígitos.",
         "backupCode": "Escribe un código de respaldo de 10 caracteres.",
         "sameAsCurrent": "La nueva contraseña debe ser diferente de tu contraseña actual.",
-        "changeFailed": "No se pudo cambiar la contraseña. Inténtalo de nuevo.",
+        "changeFailed": "No se pudo cambiar la contraseña",
         "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
         "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
         "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",

@@ -10,12 +10,33 @@ definePageMeta({
   middleware: 'auth',
 })
 
-const { activeSessions, pending, error, revokeSession, logoutOthers } = useSessions()
 const { preferences } = usePreferences()
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const { handleSessionLoss } = useAuthSessionLoss()
+
+// Keep expiry filtering reactive while this CSR page remains open.
+const now = ref(new Date())
+let nowInterval: ReturnType<typeof setInterval> | null = null
+onMounted(() => {
+  nowInterval = setInterval(() => {
+    now.value = new Date()
+  }, 30_000)
+})
+onBeforeUnmount(() => {
+  if (nowInterval !== null) {
+    clearInterval(nowInterval)
+    nowInterval = null
+  }
+})
+
+const { activeSessions, pending, error, hasLoaded, refresh, revokeSession, logoutOthers } = useSessions(now)
 
 const revokingSessionId = ref<string | null>(null)
 const revokeError = ref<string | null>(null)
+const logoutOthersError = ref<string | null>(null)
+const refreshError = ref<string | null>(null)
+const mutation = ref<'revoke' | 'logout-others' | null>(null)
+const isRetrying = ref(false)
 
 const BFF_ERROR_MESSAGE_KEYS: Record<string, string> = {
   UNAUTHORIZED: 'profile.sessions.errors.unauthorized',
@@ -30,7 +51,7 @@ const BFF_ERROR_MESSAGE_KEYS: Record<string, string> = {
 
 function getBffErrorMessage(err: unknown, fallbackKey: string): string {
   if (err && typeof err === 'object') {
-    const e = err as { statusMessage?: string, statusCode?: number, data?: { error?: string }, message?: string }
+    const e = err as { statusMessage?: string, data?: { error?: string, statusMessage?: string }, message?: string }
     const code = e.statusMessage || e.data?.error || e.message
     if (code && typeof code === 'string' && BFF_ERROR_MESSAGE_KEYS[code]) {
       return t(BFF_ERROR_MESSAGE_KEYS[code])
@@ -39,25 +60,27 @@ function getBffErrorMessage(err: unknown, fallbackKey: string): string {
   return t(fallbackKey)
 }
 
-const hasOtherSessions = computed(() => activeSessions.value.some(session => !session.is_current))
-
-// Relative "Last seen" timestamps need to stay roughly current without a
-// full page reload, so a single `now` ref is updated on a 30s interval.
-// `sessionMeta` depends on `now`, so the "Last seen" rows re-render
-// automatically while the user keeps the page open.
-const now = ref(new Date())
-let nowInterval: ReturnType<typeof setInterval> | null = null
-onMounted(() => {
-  nowInterval = setInterval(() => {
-    now.value = new Date()
-  }, 30_000)
-})
-onBeforeUnmount(() => {
-  if (nowInterval !== null) {
-    clearInterval(nowInterval)
-    nowInterval = null
+function getBffErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === 'object') {
+    const e = err as { statusMessage?: string, data?: { error?: string, statusMessage?: string }, message?: string }
+    const code = e.statusMessage || e.data?.statusMessage || e.data?.error || e.message
+    return typeof code === 'string' ? code : undefined
   }
-})
+  return undefined
+}
+
+function isConfirmedSessionLoss(err: unknown): boolean {
+  return getBffErrorCode(err) === 'SESSION_REVOKED'
+}
+
+async function handleConfirmedSessionLoss(err: unknown): Promise<boolean> {
+  if (!isConfirmedSessionLoss(err)) return false
+  await handleSessionLoss()
+  return true
+}
+
+const hasOtherSessions = computed(() => activeSessions.value.some(session => !session.is_current))
+const isMutating = computed(() => mutation.value !== null)
 
 // Cache the UA parser result per raw UA string. The same UA often shows up
 // on multiple sessions (e.g. several Chrome tabs) so the cache keeps the
@@ -106,30 +129,96 @@ const sessionMeta = computed<SessionMeta[]>(() => {
       deviceIcon: DEVICE_ICON[parsedUa.deviceType],
       ipDisplay,
       ipTitle: session.ip_address,
-      loginAt: formatDateTime(session.created_at, { timezone }),
+      loginAt: formatDateTime(session.created_at, {
+        timezone,
+        locale: locale.value === 'es' ? 'es-ES' : 'en-US',
+      }),
       lastSeen: formatRelativeTime(session.last_seen_at, now.value),
-      expiresAt: formatDateTime(session.expires_at, { timezone }),
+      expiresAt: formatDateTime(session.expires_at, {
+        timezone,
+        locale: locale.value === 'es' ? 'es-ES' : 'en-US',
+      }),
     }
   })
 })
 
 async function handleRevoke(id: string) {
+  if (isMutating.value) return
+  mutation.value = 'revoke'
   revokingSessionId.value = id
   revokeError.value = null
   try {
-    await revokeSession(id)
+    const result = await revokeSession(id)
+    if (result.revoked === true) {
+      await refreshSessionsList()
+    }
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     revokeError.value = getBffErrorMessage(err, 'profile.sessions.errors.revoke')
   }
   finally {
+    mutation.value = null
     revokingSessionId.value = null
   }
 }
 
 async function handleLogoutOthers() {
-  await logoutOthers()
+  if (isMutating.value) return
+  mutation.value = 'logout-others'
+  logoutOthersError.value = null
+  try {
+    await logoutOthers()
+    await refreshSessionsList()
+  }
+  catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
+    logoutOthersError.value = getBffErrorMessage(err, 'profile.sessions.errors.logoutOthers')
+  }
+  finally {
+    mutation.value = null
+  }
 }
+
+async function refreshSessionsList(): Promise<boolean> {
+  try {
+    await refresh()
+    if (error.value) throw error.value
+    refreshError.value = null
+    return true
+  }
+  catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return false
+    refreshError.value = getBffErrorMessage(err, 'profile.sessions.errors.refresh')
+    return false
+  }
+}
+
+async function retryInitialLoad() {
+  isRetrying.value = true
+  try {
+    try {
+      await refresh()
+      if (error.value) throw error.value
+    }
+    catch (err) {
+      await handleConfirmedSessionLoss(err)
+    }
+  }
+  finally {
+    isRetrying.value = false
+  }
+}
+
+async function retrySessionRefresh() {
+  await refreshSessionsList()
+}
+
+watch(error, (value) => {
+  if (import.meta.client && value && !hasLoaded.value) {
+    void handleConfirmedSessionLoss(value)
+  }
+}, { immediate: true })
 
 const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length, 1))
 
@@ -143,7 +232,8 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
         variant="outline"
         icon="i-lucide-log-out"
         size="sm"
-        :disabled="!hasOtherSessions"
+        :loading="mutation === 'logout-others'"
+        :disabled="!hasOtherSessions || isMutating"
         @click="handleLogoutOthers"
       >
         {{ $t('profile.sessions.logoutOthers') }}
@@ -158,14 +248,42 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
       :description="revokeError || ''"
     />
 
+    <UAlert
+      v-if="logoutOthersError"
+      color="error"
+      variant="soft"
+      :title="$t('profile.sessions.logoutOthersFailed')"
+      :description="logoutOthersError"
+    />
+
+    <UAlert
+      v-if="refreshError && hasLoaded"
+      color="error"
+      variant="soft"
+      :title="$t('profile.sessions.refreshFailed')"
+      :description="refreshError"
+    >
+      <template #actions>
+        <UButton size="xs" variant="outline" :loading="pending" @click="retrySessionRefresh">
+          {{ $t('profile.sessions.retry') }}
+        </UButton>
+      </template>
+    </UAlert>
+
     <ProfileSessionListSkeleton v-if="pending" :count="skeletonSessionCount" />
 
     <UAlert
-      v-else-if="error"
+      v-else-if="error && !hasLoaded"
       color="error"
       :title="$t('profile.sessions.loadError.title')"
       :description="$t('profile.sessions.loadError.description')"
-    />
+    >
+      <template #actions>
+        <UButton size="xs" variant="outline" :loading="isRetrying" @click="retryInitialLoad">
+          {{ $t('profile.sessions.retry') }}
+        </UButton>
+      </template>
+    </UAlert>
 
     <div v-else-if="sessionMeta.length > 0" class="space-y-3">
       <ProfileSessionCard
@@ -173,6 +291,7 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
         :key="meta.session.id"
         :meta="meta"
         :revoking="revokingSessionId === meta.session.id"
+        :actions-disabled="isMutating"
         @revoke="handleRevoke"
       />
     </div>

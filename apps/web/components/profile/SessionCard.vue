@@ -16,6 +16,7 @@ interface SessionMeta {
 const props = defineProps<{
   readonly meta: SessionMeta
   readonly revoking: boolean
+  readonly actionsDisabled: boolean
 }>()
 
 const emit = defineEmits<{
@@ -105,7 +106,7 @@ const sessionCardUi = {
           size="sm"
           icon="i-lucide-trash-2"
           :loading="revoking"
-          :disabled="revoking"
+          :disabled="revoking || actionsDisabled"
           @click="emit('revoke', meta.session.id)"
         >
           {{ t('profile.sessions.revoke') }}

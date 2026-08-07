@@ -14,14 +14,14 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await withTokenRefresh(event, session, (token) =>
+    const result = await withTokenRefresh(event, session, (token) =>
       callAuthServer(event, `/auth/sessions/${id}`, {
         method: 'DELETE',
         token,
         validate: isRevokeSessionResponse,
       }),
     )
-    return { status: 'ok' }
+    return result
   } catch (err) {
     const statusMessage = getH3ErrorMessage(err)
     if (Object.values(BffErrorCode).includes(statusMessage as BffErrorCode)) {

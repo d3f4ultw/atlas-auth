@@ -994,6 +994,10 @@ pub async fn list_sessions(state: &AppState, access_token: &str) -> AppResult<Se
     Ok(SessionListResponse { sessions: items })
 }
 
+fn is_revoke_target_allowed(target_session_id: uuid::Uuid, current_session_id: uuid::Uuid) -> bool {
+    target_session_id != current_session_id
+}
+
 pub async fn revoke_session(
     state: &AppState,
     access_token: &str,
@@ -1002,6 +1006,10 @@ pub async fn revoke_session(
     user_agent: Option<&str>,
 ) -> AppResult<RevokeSessionResponse> {
     let claims = decode_claims_with_live_session(state, access_token).await?;
+
+    if !is_revoke_target_allowed(target_session_id, claims.sid) {
+        return Ok(RevokeSessionResponse { revoked: false });
+    }
 
     // ── Session-mutation evidence gate (disabled) ────────────────────────
     //
@@ -1340,6 +1348,17 @@ mod tests {
     #[test]
     fn raw_token_length_constant_is_64() {
         assert_eq!(RAW_REFRESH_TOKEN_LEN, 64);
+    }
+
+    #[test]
+    fn revoke_current_session_is_noop() {
+        let current_session_id =
+            uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let other_session_id =
+            uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+
+        assert!(!is_revoke_target_allowed(current_session_id, current_session_id));
+        assert!(is_revoke_target_allowed(other_session_id, current_session_id));
     }
 
     // ── Token hashing (no database needed) ───────────────────────
