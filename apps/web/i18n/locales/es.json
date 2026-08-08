@@ -440,6 +440,7 @@
         "useBackupCode": "Usar un código de respaldo",
         "useAuthenticatorCode": "Usar un código de autenticación",
         "cancel": "Cancelar",
+        "update": "Actualizar",
         "save": "Guardar"
       },
       "errors": {
