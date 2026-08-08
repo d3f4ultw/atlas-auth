@@ -93,7 +93,7 @@ export default defineNuxtConfig({
     // `.env` files; production must use the canonical `NUXT_*` names.
     apiBaseUrl: process.env.NUXT_API_BASE_URL || process.env.API_BASE_URL || '',
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
-    secret: process.env.NUXT_SECRET || '',
+    secret: process.env.NUXT_SECRET,
     webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
     // Deployment environment (development | staging | production). Read
     // from `APP_ENV` or `NODE_ENV` at build/dev time; overridable at

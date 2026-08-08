@@ -68,6 +68,18 @@ const sessionCardUi = {
           :label="t('profile.sessions.currentSession')"
           class="shrink-0 !bg-foreground !text-background !ring-1 !ring-foreground/20 !px-2.5 !py-1 font-semibold"
         />
+        <UButton
+          v-else
+          color="error"
+          variant="outline"
+          size="sm"
+          icon="i-lucide-trash-2"
+          :loading="revoking"
+          :disabled="revoking || actionsDisabled"
+          @click="emit('revoke', meta.session.id)"
+        >
+          {{ t('profile.sessions.revoke') }}
+        </UButton>
       </div>
     </template>
 
@@ -98,20 +110,5 @@ const sessionCardUi = {
       </div>
     </dl>
 
-    <template v-if="!meta.session.is_current" #footer>
-      <div class="flex justify-end">
-        <UButton
-          color="error"
-          variant="outline"
-          size="sm"
-          icon="i-lucide-trash-2"
-          :loading="revoking"
-          :disabled="revoking || actionsDisabled"
-          @click="emit('revoke', meta.session.id)"
-        >
-          {{ t('profile.sessions.revoke') }}
-        </UButton>
-      </div>
-    </template>
   </UCard>
 </template>

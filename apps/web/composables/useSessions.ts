@@ -59,14 +59,18 @@ export function useSessions(now: Readonly<Ref<Date>>) {
   const sessions = computed(() => data.value?.sessions ?? [])
   const hasLoaded = computed(() => data.value !== undefined)
 
-  const activeSessions = computed(() =>
-    sessions.value.filter((session) => {
+  const activeSessions = computed(() => {
+    const active = sessions.value.filter((session) => {
       if (session.revoked_at != null) return false
       const expiresMs = Date.parse(session.expires_at)
       if (Number.isNaN(expiresMs)) return false
       return expiresMs > now.value.getTime()
-    }),
-  )
+    })
+
+    // Keep the current session pinned first. Preserve AuthServer's ordering
+    // for all other active sessions so newer sessions remain below it.
+    return active.toSorted((left, right) => Number(right.is_current) - Number(left.is_current))
+  })
 
   return {
     sessions,

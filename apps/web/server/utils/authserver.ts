@@ -19,6 +19,7 @@
 import { appendResponseHeader, createError, deleteCookie, getCookie, getRequestHeader, setCookie, type H3Event } from 'h3'
 import { getToken } from '#auth'
 import { emitTiming } from '~/server/utils/timing'
+import { getRequiredServerSecret } from './server-secret'
 
 /**
  * Returns the AuthServer base URL from runtime config.
@@ -82,7 +83,7 @@ export interface AuthJwtTokens {
  * required user profile and token pair.
  */
 export async function requireSession(event: H3Event): Promise<AuthSession> {
-  const token = await getToken({ event, secret: process.env.NUXT_SECRET })
+  const token = await getToken({ event, secret: getRequiredServerSecret() })
 
   const user = token?.user as AuthJwtUser | undefined
   const tokens = token?.tokens as AuthJwtTokens | undefined
@@ -202,7 +203,7 @@ export async function createBffSession(
       cookie: csrfCookies.join('; '),
     },
     body: {
-      serverToken: process.env.NUXT_SECRET,
+      serverToken: getRequiredServerSecret(),
       user: JSON.stringify(user),
       tokens: JSON.stringify(tokens),
       csrfToken,
