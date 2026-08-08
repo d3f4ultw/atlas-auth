@@ -595,14 +595,6 @@ async function saveTimezone() {
 >
           <template #body>
             <div class="space-y-4">
-              <UAlert
-                v-if="profileSaveError"
-                role="alert"
-                color="error"
-                variant="soft"
-                :title="$t('settings.displayName.errors.saveTitle')"
-                :description="profileSaveError || ''"
-              />
               <UFormField :label="$t('settings.displayName.label')" required>
                 <UInput
                   v-model="modalDisplayName"
@@ -690,15 +682,6 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="localeSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="localeSaveError || ''"
-            />
           </UCard>
 
           <!-- Appearance / Theme card -->
@@ -723,15 +706,6 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="themeSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="themeSaveError || ''"
-            />
           </UCard>
 
           <!-- Timezone card -->
@@ -759,15 +733,6 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="timezoneSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="timezoneSaveError || ''"
-            />
           </UCard>
 
         </template>

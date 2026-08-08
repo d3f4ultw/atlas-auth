@@ -247,7 +247,7 @@ watch(open, (isOpen) => {
         :disabled="isChangingPassword || !isPasswordFormValid"
         @click="submitPasswordChange"
       >
-        {{ $t('profile.password.actions.save') }}
+        {{ $t('profile.password.actions.update') }}
       </UButton>
     </template>
   </UModal>

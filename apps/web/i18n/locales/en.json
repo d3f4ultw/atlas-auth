@@ -440,6 +440,7 @@
         "useBackupCode": "Use a backup code",
         "useAuthenticatorCode": "Use an authenticator code instead",
         "cancel": "Cancel",
+        "update": "Update",
         "save": "Save"
       },
       "errors": {

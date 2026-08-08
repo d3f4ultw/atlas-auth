@@ -17,10 +17,6 @@ COPY apps/web/i18n ./apps/web/i18n
 COPY apps/web/server/client-ip-cidr.ts apps/web/server/client-ip-parser.ts ./apps/web/server/
 COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
 
-# pnpm 11 blocks lifecycle scripts by default. Approve only the native
-# dependencies whose postinstall scripts are required by the Nuxt toolchain.
-RUN printf 'allowBuilds:\n  "@parcel/watcher": true\n  esbuild: true\n  sharp: true\n  unrs-resolver: true\n  vue-demi: true\n' >> pnpm-workspace.yaml
-
 # Install the workspace with the frozen lockfile.
 RUN pnpm install --frozen-lockfile
 
@@ -37,6 +33,7 @@ COPY apps/web/pages ./apps/web/pages
 COPY apps/web/plugins ./apps/web/plugins
 COPY apps/web/public ./apps/web/public
 COPY apps/web/server ./apps/web/server
+COPY apps/web/test ./apps/web/test
 COPY apps/web/types ./apps/web/types
 COPY apps/web/utils ./apps/web/utils
 
