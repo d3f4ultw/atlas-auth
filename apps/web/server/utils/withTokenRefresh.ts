@@ -1,8 +1,8 @@
 import { createError, type H3Event } from 'h3'
-import { AuthErrorCode, callAuthServer } from './auth-client'
+import { AuthErrorCode } from './auth-client'
 import { clearBffSession, createBffSession, type AuthSession } from './authserver'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
-import { isTokenResponse } from './auth-validators'
+import { coordinateRefresh } from './refresh-coordinator'
 
 /**
  * Wraps an AuthServer API call with automatic token-refresh-and-retry.
@@ -62,16 +62,7 @@ async function refreshAndRetry<T>(
 ): Promise<T> {
   let refreshError: unknown
   try {
-    const response = await callAuthServer(event, '/auth/refresh', {
-      method: 'POST',
-      body: { refresh_token: session.refreshToken },
-      validate: isTokenResponse,
-    })
-
-    const tokens = {
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token,
-    }
+    const tokens = await coordinateRefresh(event, session)
 
     await createBffSession(
       event,
