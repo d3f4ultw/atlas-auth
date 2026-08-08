@@ -20,6 +20,43 @@ use api::{
     build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
 };
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("received Ctrl+C; starting graceful shutdown"),
+            Err(error) => {
+                tracing::error!(%error, "failed to install Ctrl+C handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => match signal.recv().await {
+                Some(()) => tracing::info!("received SIGTERM; starting graceful shutdown"),
+                None => {
+                    tracing::error!("SIGTERM listener closed before receiving a signal");
+                    std::future::pending::<()>().await;
+                }
+            },
+            Err(error) => {
+                tracing::error!(%error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Ignore the "no .env file" case so production boots (where env
@@ -175,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await
     .context("axum::serve terminated unexpectedly")?;
 

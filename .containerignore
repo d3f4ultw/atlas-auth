@@ -61,3 +61,6 @@ playwright.config.ts
 .omo
 .codegraph
 .playwright-cli
+
+# Local reports and generated analysis
+/reports/
