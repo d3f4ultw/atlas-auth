@@ -13,11 +13,43 @@ definePageMeta({
 const { preferences } = usePreferences()
 const { t, locale } = useI18n()
 const { handleSessionLoss } = useAuthSessionLoss()
+const nuxtApp = useNuxtApp()
+
+interface SessionRenderSnapshot {
+  readonly now: string
+  readonly timezone: string
+}
+
+// Keep SSR and the first client render on the same time/timezone snapshot.
+// CSR-only entries intentionally bypass this payload-backed value and start
+// from the browser's current clock and timezone instead.
+const renderSnapshot = useState<SessionRenderSnapshot>('profile-sessions-render-snapshot', () => ({
+  now: new Date().toISOString(),
+  timezone: resolveTimezone(preferences.value?.timezone),
+}))
+
+if (import.meta.server) {
+  // The preferences request resolves during SSR after setup. Retain the same
+  // render time but update the serialized timezone before HTML is produced.
+  watch(preferences, (value) => {
+    renderSnapshot.value = {
+      ...renderSnapshot.value,
+      timezone: resolveTimezone(value?.timezone),
+    }
+  }, { flush: 'sync' })
+}
+
+const isCsrOnlyEntry = import.meta.client && !nuxtApp.isHydrating
+const hasMounted = ref(isCsrOnlyEntry)
 
 // Keep expiry filtering reactive while this CSR page remains open.
-const now = ref(new Date())
+const now = ref(isCsrOnlyEntry ? new Date() : new Date(renderSnapshot.value.now))
 let nowInterval: ReturnType<typeof setInterval> | null = null
 onMounted(() => {
+  // Hydration is complete, so displayed time may switch to the actual browser
+  // clock and timezone without affecting the hydrated DOM.
+  hasMounted.value = true
+  now.value = new Date()
   nowInterval = setInterval(() => {
     now.value = new Date()
   }, 30_000)
@@ -29,7 +61,26 @@ onBeforeUnmount(() => {
   }
 })
 
-const { activeSessions, pending, error, hasLoaded, refresh, revokeSession, logoutOthers } = useSessions(now)
+const {
+  activeSessions,
+  pending,
+  error,
+  hasLoaded: hasSessionData,
+  refresh,
+  revokeSession,
+  logoutOthers,
+} = useSessions(now)
+
+// A completed initial request may have either data or an error. Keep that
+// distinct from an in-progress first request so background refreshes retain
+// the already rendered cards.
+const hasLoaded = computed(() => hasSessionData.value || error.value != null)
+const hasInitialLoadError = computed(() => error.value != null && !hasSessionData.value)
+const displayTimezone = computed(() =>
+  hasMounted.value
+    ? resolveTimezone(preferences.value?.timezone)
+    : renderSnapshot.value.timezone,
+)
 
 const revokingSessionId = ref<string | null>(null)
 const revokeError = ref<string | null>(null)
@@ -37,6 +88,7 @@ const logoutOthersError = ref<string | null>(null)
 const refreshError = ref<string | null>(null)
 const mutation = ref<'revoke' | 'logout-others' | null>(null)
 const isRetrying = ref(false)
+const isManualRefreshing = ref(false)
 
 const BFF_ERROR_MESSAGE_KEYS: Record<string, string> = {
   UNAUTHORIZED: 'profile.sessions.errors.unauthorized',
@@ -81,6 +133,7 @@ async function handleConfirmedSessionLoss(err: unknown): Promise<boolean> {
 
 const hasOtherSessions = computed(() => activeSessions.value.some(session => !session.is_current))
 const isMutating = computed(() => mutation.value !== null)
+const isActionsBusy = computed(() => isMutating.value || isManualRefreshing.value)
 
 // Cache the UA parser result per raw UA string. The same UA often shows up
 // on multiple sessions (e.g. several Chrome tabs) so the cache keeps the
@@ -94,9 +147,6 @@ function getParsedUa(ua: string | null | undefined) {
   uaCache.set(ua, parsed)
   return parsed
 }
-
-// Resolve the timezone preference at render time (inside the computed below)
-// so the absolute date rows pick up preference changes without a page reload.
 
 const DEVICE_ICON: Record<'desktop' | 'mobile' | 'tablet' | 'unknown', string> = {
   desktop: 'i-lucide-monitor',
@@ -117,9 +167,7 @@ interface SessionMeta {
 }
 
 const sessionMeta = computed<SessionMeta[]>(() => {
-  // Re-resolved on every recompute so a timezone preference change flips
-  // the absolute date rows without remounting the page.
-  const timezone = resolveTimezone(preferences.value?.timezone)
+  const timezone = displayTimezone.value
   return activeSessions.value.map((session) => {
     const parsedUa = getParsedUa(session.user_agent)
     const ipDisplay = formatSessionIp(session.ip_address)
@@ -143,7 +191,7 @@ const sessionMeta = computed<SessionMeta[]>(() => {
 })
 
 async function handleRevoke(id: string) {
-  if (isMutating.value) return
+  if (isActionsBusy.value) return
   mutation.value = 'revoke'
   revokingSessionId.value = id
   revokeError.value = null
@@ -164,7 +212,7 @@ async function handleRevoke(id: string) {
 }
 
 async function handleLogoutOthers() {
-  if (isMutating.value) return
+  if (isActionsBusy.value) return
   mutation.value = 'logout-others'
   logoutOthersError.value = null
   try {
@@ -211,11 +259,24 @@ async function retryInitialLoad() {
 }
 
 async function retrySessionRefresh() {
+  if (isActionsBusy.value || pending.value) return
   await refreshSessionsList()
 }
 
+async function handleManualRefresh() {
+  if (isActionsBusy.value || pending.value) return
+
+  isManualRefreshing.value = true
+  try {
+    await refreshSessionsList()
+  }
+  finally {
+    isManualRefreshing.value = false
+  }
+}
+
 watch(error, (value) => {
-  if (import.meta.client && value && !hasLoaded.value) {
+  if (import.meta.client && value && !hasSessionData.value) {
     void handleConfirmedSessionLoss(value)
   }
 }, { immediate: true })
@@ -228,12 +289,23 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
   <div class="mx-auto max-w-none space-y-4">
     <div class="flex items-center justify-end gap-4">
       <UButton
+        color="neutral"
+        variant="outline"
+        icon="i-lucide-refresh-cw"
+        size="sm"
+        square
+        aria-label="Refresh sessions"
+        :loading="isManualRefreshing"
+        :disabled="isActionsBusy || pending"
+        @click="handleManualRefresh"
+      />
+      <UButton
         color="error"
         variant="outline"
         icon="i-lucide-log-out"
         size="sm"
         :loading="mutation === 'logout-others'"
-        :disabled="!hasOtherSessions || isMutating"
+        :disabled="!hasOtherSessions || isActionsBusy || pending"
         @click="handleLogoutOthers"
       >
         {{ $t('profile.sessions.logoutOthers') }}
@@ -264,16 +336,22 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
       :description="refreshError"
     >
       <template #actions>
-        <UButton size="xs" variant="outline" :loading="pending" @click="retrySessionRefresh">
+        <UButton
+          size="xs"
+          variant="outline"
+          :loading="pending"
+          :disabled="isActionsBusy || pending"
+          @click="retrySessionRefresh"
+        >
           {{ $t('profile.sessions.retry') }}
         </UButton>
       </template>
     </UAlert>
 
-    <ProfileSessionListSkeleton v-if="pending" :count="skeletonSessionCount" />
+    <ProfileSessionListSkeleton v-if="pending && !hasLoaded" :count="skeletonSessionCount" />
 
     <UAlert
-      v-else-if="error && !hasLoaded"
+      v-else-if="hasInitialLoadError"
       color="error"
       :title="$t('profile.sessions.loadError.title')"
       :description="$t('profile.sessions.loadError.description')"
@@ -291,7 +369,7 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
         :key="meta.session.id"
         :meta="meta"
         :revoking="revokingSessionId === meta.session.id"
-        :actions-disabled="isMutating"
+        :actions-disabled="isActionsBusy || pending"
         @revoke="handleRevoke"
       />
     </div>
