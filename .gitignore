@@ -53,6 +53,9 @@ playwright.config.ts
 /AGENTS.md
 /authserver-rate-limiting-operational-note.md
 
+# Local reports and generated analysis
+/reports/
+
 # ─────────────────────────────────────────────────────────────
 # Rust
 # ─────────────────────────────────────────────────────────────

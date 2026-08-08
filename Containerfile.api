@@ -25,6 +25,7 @@ RUN cargo fetch --manifest-path apps/api/Cargo.toml
 
 # Copy the full API source and build the release binary.
 COPY apps/api/src apps/api/src
+COPY apps/api/migrations apps/api/migrations
 
 RUN cargo build --release --manifest-path apps/api/Cargo.toml
 
