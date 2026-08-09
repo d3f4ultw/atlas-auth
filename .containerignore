@@ -36,6 +36,8 @@ target
 .env.*
 **/.env
 **/.env.*
+.env.web.production
+.env.api.production
 
 # Local VPS deployment files
 .env.production
