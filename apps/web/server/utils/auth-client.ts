@@ -206,12 +206,6 @@ export async function callAuthServer<T>(
       })
     }
 
-    if (payload === undefined || !options.validate(payload)) {
-      throw createError({
-        statusCode: 502,
-        statusMessage: AuthErrorCode.SERVER_ERROR,
-      })
-    }
     return payload
   } catch (err) {
     if (isClientIpBoundaryError(err)) {

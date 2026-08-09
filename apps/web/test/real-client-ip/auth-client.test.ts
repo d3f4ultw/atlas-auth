@@ -11,7 +11,6 @@ import { readWebSource } from '../logout-session-sync/helpers'
 const SHARED_AUTH_ROUTES = [
   ['server/api/bff/auth/register.post.ts', '/auth/register'],
   ['server/api/bff/auth/login.post.ts', '/auth/login'],
-  ['server/api/bff/auth/refresh.post.ts', '/auth/refresh'],
   ['server/api/bff/auth/logout.post.ts', '/auth/logout'],
   ['server/api/bff/auth/change-password.post.ts', '/auth/change-password'],
   ['server/api/bff/auth/me.get.ts', '/auth/me'],
@@ -154,12 +153,15 @@ test('every Todo 2 shared AuthServer route passes its H3 event to the client bou
   }
 })
 
-test('token refresh retries also use the event-aware shared boundary', () => {
-  // Given: the shared refresh-and-retry wrapper owns its H3 event already.
-  const source = readWebSource('server/utils/withTokenRefresh.ts')
+test('token refresh retries use the coordinator and retain the event-aware shared boundary', () => {
+  // Given: refresh ownership is centralized so concurrent requests share one rotation.
+  const wrapperSource = readWebSource('server/utils/withTokenRefresh.ts')
+  const coordinatorSource = readWebSource('server/utils/refresh-coordinator.ts')
 
-  // When/Then: refresh cannot bypass canonical-IP extraction.
-  assert.match(source, /callAuthServer\(\s*event,\s*['"]\/auth\/refresh['"]/)
+  // When/Then: the wrapper delegates to the coordinator, whose AuthServer
+  // upstream call still receives the request event and canonical-IP boundary.
+  assert.match(wrapperSource, /coordinateRefresh\(event,\s*session\)/)
+  assert.match(coordinatorSource, /callAuthServer\(event,\s*['"]\/auth\/refresh['"]/)
 })
 
 test('every other BFF shared AuthServer route also passes its H3 event', () => {
