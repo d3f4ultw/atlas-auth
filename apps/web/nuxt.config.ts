@@ -19,6 +19,14 @@ export default defineNuxtConfig({
     app: 'app',
   },
 
+  app: {
+    head: {
+      link: [
+        { rel: 'icon', href: '/favicon.ico' },
+      ],
+    },
+  },
+
   css: ['~/assets/css/main.css', '~/app/design-system/utilities.css'],
   vite: {
     plugins: [tailwindcss()],
@@ -48,7 +56,7 @@ export default defineNuxtConfig({
   },
 
   devtools: {
-    enabled: true,
+    enabled: process.env.NODE_ENV !== 'production',
   },
 
   experimental: {
@@ -80,6 +88,10 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
+    // Server-only favicon sources. `faviconFile` takes precedence over
+    // `faviconUrl`; neither key is exposed through `runtimeConfig.public`.
+    faviconFile: '',
+    faviconUrl: '',
     // Server-only values. In production, Nuxt ONLY applies runtime overrides
     // from `NUXT_`-prefixed environment variables that match these keys
     // (camelCase -> UPPER_SNAKE): NUXT_AUTH_SERVER_BASE_URL, NUXT_SECRET,

@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+APP_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+COMPOSE_FILE="compose.yaml"
+TARGET="${1:-all}"
+
+case "$TARGET" in
+  web|api|all) ;;
+  *)
+    echo "Usage: $0 [web|api|all]" >&2
+    exit 2
+    ;;
+esac
+
+cd "$APP_DIR"
+
+git pull --ff-only
+
+podman-compose \
+  -f "$COMPOSE_FILE" \
+  config >/dev/null
+
+preserve_web_rollback() {
+  local rollback_tag="localhost/atlas-auth-demo-web:rollback-$(date -u +%Y%m%d%H%M%S)"
+
+  podman tag \
+    localhost/atlas-auth-demo-web:latest \
+    "$rollback_tag"
+
+  echo "Preserved current web image as $rollback_tag"
+}
+
+wait_for_web() {
+  for attempt in {1..20}; do
+    if curl --fail --silent \
+      http://127.0.0.1:3001/api/health >/dev/null; then
+      echo "Web service is healthy"
+      return 0
+    fi
+
+    sleep 2
+  done
+
+  echo "The web service did not become healthy in time" >&2
+  podman logs --tail 50 atlas-auth-demo-web >&2 || true
+  return 1
+}
+
+build_web() {
+  podman build \
+    -f Containerfile.web \
+    -t localhost/atlas-auth-demo-web:latest \
+    .
+}
+
+build_api() {
+  podman build \
+    -f Containerfile.api \
+    -t localhost/atlas-auth-demo-api:latest \
+    .
+}
+
+deploy_web() {
+  preserve_web_rollback
+  build_web
+
+  podman-compose \
+    -f "$COMPOSE_FILE" \
+    up -d --no-build --no-deps --force-recreate web
+
+  wait_for_web
+}
+
+deploy_api() {
+  build_api
+
+  podman-compose \
+    -f "$COMPOSE_FILE" \
+    up -d --no-build --no-deps --force-recreate api
+}
+
+deploy_all() {
+  preserve_web_rollback
+  build_web
+  build_api
+
+  # Preserve the existing service order: API first, then web. Compose owns
+  # recreation; do not remove containers directly before the cutover.
+  podman-compose \
+    -f "$COMPOSE_FILE" \
+    up -d --no-build --no-deps --force-recreate api
+
+  api_ready=0
+  for attempt in {1..20}; do
+    if podman run --rm \
+      --network atlas-auth-demo-network \
+      --entrypoint node \
+      localhost/atlas-auth-demo-web:latest \
+      -e "fetch('http://10.89.1.11:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
+      api_ready=1
+      break
+    fi
+
+    sleep 2
+  done
+
+  if (( api_ready != 1 )); then
+    echo "The API did not become healthy; the web service was not recreated" >&2
+    podman logs --tail 50 atlas-auth-demo-api >&2 || true
+    return 1
+  fi
+
+  echo "API service is healthy"
+
+  podman-compose \
+    -f "$COMPOSE_FILE" \
+    up -d --no-build --no-deps --force-recreate web
+
+  wait_for_web
+}
+
+case "$TARGET" in
+  web) deploy_web ;;
+  api) deploy_api ;;
+  all) deploy_all ;;
+esac
+
+echo "Deployment target completed: $TARGET"
