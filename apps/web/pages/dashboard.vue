@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+
 definePageMeta({
   layout: 'authenticated',
   middleware: 'auth',
@@ -6,6 +8,13 @@ definePageMeta({
 
 const { data, status } = useAuth()
 const { profile, error: profileError } = useProfile()
+const { handleSessionLoss } = useAuthSessionLoss()
+
+watch(profileError, (error) => {
+  if (import.meta.client && isConfirmedSessionLoss(error)) {
+    void handleSessionLoss()
+  }
+}, { immediate: true })
 
 const user = computed(() => data.value?.user)
 const isProfileError = computed(() => !!profileError.value)

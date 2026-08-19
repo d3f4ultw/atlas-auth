@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+
 definePageMeta({
   layout: 'authenticated',
   middleware: 'auth',
 })
 
 const { toast, toastClass } = useScopedToast('settings')
+const { handleSessionLoss } = useAuthSessionLoss()
 const compactSettingsCardUi = {
   body: 'px-6 py-4 sm:px-7 sm:py-4',
 }
@@ -29,6 +32,12 @@ function getBffErrorMessage(err: unknown, fallback: string): string {
     }
   }
   return fallback
+}
+
+async function handleConfirmedSessionLoss(err: unknown): Promise<boolean> {
+  if (!import.meta.client || !isConfirmedSessionLoss(err)) return false
+  await handleSessionLoss()
+  return true
 }
 
 // Use Sidebase Auth state for identity fields (id, email, name).
@@ -112,6 +121,7 @@ async function saveProfile() {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     profileSaveError.value = getBffErrorMessage(err, t('settings.displayName.errors.saveDescription'))
     toast.add({
       title: t('settings.displayName.errors.updateTitle'),
@@ -155,6 +165,12 @@ const {
   error: preferencesError,
   updatePreferences,
 } = usePreferences()
+
+watch([profileError, preferencesError], (errors) => {
+  if (!import.meta.client) return
+  const confirmedLoss = errors.find(error => isConfirmedSessionLoss(error))
+  if (confirmedLoss) void handleSessionLoss()
+}, { immediate: true })
 
 const colorMode = useColorMode()
 const { setLocale, t } = useI18n()
@@ -321,6 +337,7 @@ async function saveLocale(locale: string) {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     localeSaveError.value = getBffErrorMessage(err, t('settings.language.errors.saveDescription'))
     clearLocaleToasts()
     toast.add({
@@ -362,6 +379,7 @@ async function saveTheme(theme: string) {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     themeSaveError.value = getBffErrorMessage(err, t('settings.appearance.errors.saveDescription'))
     clearThemeToasts()
     toast.add({
@@ -406,6 +424,7 @@ async function saveTimezone() {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     timezoneSaveError.value = getBffErrorMessage(err, t('settings.timezone.errors.saveDescription'))
     clearTimezoneToasts()
     toast.add({
@@ -425,9 +444,9 @@ async function saveTimezone() {
 
 <template>
   <UToaster :expand="false">
-    <div class="mx-auto max-w-5xl space-y-4">
+    <div class="mx-auto w-full max-w-5xl space-y-4">
       <div v-if="fetchStatus === 'loading'" class="space-y-4">
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:items-center sm:gap-4">
             <div class="flex items-center gap-2">
               <h2 class="text-sm font-medium text-default">
@@ -439,7 +458,7 @@ async function saveTimezone() {
           </div>
         </UCard>
 
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
             <h2 class="text-sm font-medium text-default">
               {{ $t('settings.displayName.label') }}
@@ -453,7 +472,7 @@ async function saveTimezone() {
           v-for="label in ['Language', 'Appearance', 'Timezone']"
           :key="label"
           :ui="compactSettingsCardUi"
-          class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+          class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
             <div class="min-w-0 flex-1">
@@ -479,7 +498,7 @@ async function saveTimezone() {
 
       <template v-else-if="user">
         <!-- Email / Identity card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <div
             :class="isGoogleManagedAccount
               ? 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4'
@@ -536,7 +555,7 @@ async function saveTimezone() {
         </UCard>
 
         <!-- Display name card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <div v-if="profilePending && !profile" class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
               <h2 class="text-sm font-medium text-default">
                 Display name
@@ -632,7 +651,7 @@ async function saveTimezone() {
               v-for="label in ['Language', 'Appearance', 'Timezone']"
               :key="label"
               :ui="compactSettingsCardUi"
-              class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+              class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto"
             >
               <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
                 <div class="min-w-0 flex-1">
@@ -658,7 +677,7 @@ async function saveTimezone() {
 
         <template v-else>
           <!-- Language card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -685,7 +704,7 @@ async function saveTimezone() {
           </UCard>
 
           <!-- Appearance / Theme card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -709,7 +728,7 @@ async function saveTimezone() {
           </UCard>
 
           <!-- Timezone card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">

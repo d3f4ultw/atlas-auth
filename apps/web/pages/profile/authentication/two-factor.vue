@@ -588,11 +588,11 @@ const enrollDate = computed(() => {
           <template #header>
             <div class="-mx-6 rounded-t-[inherit] bg-black px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
               <div class="space-y-1">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 max-lg:px-3">
                   <UIcon name="i-lucide-shield-check" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
+                  <h2 class="text-sm font-semibold text-default max-lg:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted">
+                <p class="text-sm text-muted max-lg:mt-[6px] max-lg:px-3 max-lg:whitespace-normal max-lg:break-words">
                   {{ $t('profile.authentication.twoFactor.setup.description') }}
                 </p>
               </div>
@@ -662,7 +662,7 @@ const enrollDate = computed(() => {
                 </div>
 
                 <div class="flex flex-col gap-2.5 sm:flex-row">
-                  <code class="min-w-0 flex-1 rounded-xl border border-border-subtle bg-default px-4 py-2.5 text-sm font-mono text-default break-all">
+                  <code class="two-factor-secret-key min-w-0 flex-1 rounded-xl border border-border-subtle bg-default px-4 py-2.5 text-sm font-mono text-default break-all max-lg:block max-lg:min-w-0 max-lg:w-full max-lg:max-w-full max-lg:text-xs max-lg:leading-[18px] max-lg:tracking-[-0.15px] max-lg:whitespace-nowrap max-lg:break-normal max-lg:overflow-x-auto max-lg:overflow-y-hidden">
                     {{ enrollData?.secret_display ?? '—' }}
                   </code>
                   <UButton
@@ -689,11 +689,11 @@ const enrollDate = computed(() => {
           <template #header>
             <div class="-mx-6 rounded-t-[inherit] bg-black px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
               <div class="space-y-1">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 max-lg:px-3">
                   <UIcon name="i-lucide-key-round" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
+                  <h2 class="text-sm font-semibold text-default max-lg:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted">
+                <p class="text-sm text-muted max-lg:mt-[6px] max-lg:px-3 max-lg:whitespace-normal max-lg:break-words">
                   {{ $t('profile.authentication.twoFactor.verify.description') }}
                 </p>
               </div>
@@ -723,8 +723,8 @@ const enrollDate = computed(() => {
                   placeholder="○"
                   class="w-full"
                   :ui="{
-                    root: 'flex flex-wrap items-center gap-2.5',
-                    base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors focus:border-accented',
+                    root: 'relative flex w-full items-center gap-2.5 max-lg:flex-nowrap max-lg:gap-[6px] max-lg:overflow-visible',
+                    base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors focus:border-accented max-lg:flex-[0_0_44px] max-lg:w-[44px] max-lg:min-w-[44px] max-lg:max-w-[44px] max-lg:h-[48px]',
                   }"
                   @complete="handleConfirm"
                 />
@@ -1039,5 +1039,19 @@ const enrollDate = computed(() => {
   border-radius: 2px;
   outline: 2px solid #60a5fa;
   outline-offset: 2px;
+}
+
+@media (max-width: 63.999rem) {
+  .two-factor-secret-key {
+    white-space: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .two-factor-secret-key::-webkit-scrollbar {
+    display: none;
+  }
 }
 </style>
