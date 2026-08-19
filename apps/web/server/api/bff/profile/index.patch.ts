@@ -1,4 +1,4 @@
-import { requireSession } from '~/server/utils/authserver'
+import { requireLiveSession } from '~/server/utils/require-live-session'
 import { ensureProfile, query, type AppProfile } from '~/server/utils/web-db'
 import { BffErrorCode, requireOrigin, sendBffError } from '~/server/utils/errors'
 
@@ -22,7 +22,7 @@ function isBoolean(value: unknown): value is boolean {
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
 
-  const session = await requireSession(event)
+  const session = await requireLiveSession(event)
 
   const raw = await readBody<ProfilePatchBody>(event)
 

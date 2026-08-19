@@ -231,6 +231,20 @@ async function onLogout() {
     :default-size="14"
     :min-size="12"
     :max-size="16"
+    :ui="{
+      overlay: 'bg-background',
+      content: [
+        'mobile-nav-drawer w-[calc(100vw-6rem)] max-w-64',
+        '!bg-black !ring-0 !shadow-none !border-e !border-e-[#303038]',
+        '[&>div]:!bg-black',
+        '[&>[data-slot=header]]:!bg-black [&>[data-slot=header]]:!border-b [&>[data-slot=header]]:!border-b-[#303038]',
+        '[&>[data-slot=body]]:!bg-black',
+        '[&>[data-slot=footer]]:!bg-black [&>[data-slot=footer]]:!border-t [&>[data-slot=footer]]:!border-t-[#303038]',
+        '[&_.nav-menu_ul_ul]:!border-s-[#303038]',
+        '[&_.border-default]:!border-[#303038] [&_.divide-default>*]:!border-[#303038]',
+      ].join(' '),
+      toggle: 'mobile-nav-close',
+    }"
     class="nav-sidebar bg-background"
   >
     <!-- ─── Brand header (static, non-interactive) ──────── -->
@@ -260,6 +274,12 @@ async function onLogout() {
           orientation="vertical"
           :items="getLinks(sidebarCollapsed ? 'collapsed' : 'expanded')"
           highlight-color="primary"
+          :ui="{
+            childList: 'w-fit min-w-max max-w-none',
+            childItem: 'w-fit min-w-max max-w-none',
+            childLink: '!w-fit !min-w-max !max-w-none !shrink-0 !px-4',
+            childLinkLabel: 'w-max min-w-max !max-w-none !overflow-visible !text-clip !shrink-0 whitespace-nowrap',
+          }"
           :aria-label="$t('dashboardSidebar.title')"
         />
       </div>
@@ -323,6 +343,38 @@ async function onLogout() {
   padding-inline: 0;
 }
 
+/* Keep the close action equivalent to the 44px mobile navigation trigger. */
+:global(.mobile-nav-close) {
+  flex-shrink: 0;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  justify-content: center;
+}
+
+/* Preserve a 64px usable header row while adding safe-area space only to
+   the portaled mobile drawer. */
+:global(.mobile-nav-drawer > [data-slot='header']) {
+  box-sizing: border-box;
+  height: calc(var(--ui-header-height) + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+}
+:global(.mobile-nav-drawer > [data-slot='body']) {
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+}
+:global(.mobile-nav-drawer > [data-slot='footer']) {
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 40rem) and (max-width: 63.999rem) {
+  :global(.mobile-nav-drawer > [data-slot='header']),
+  :global(.mobile-nav-drawer > [data-slot='body']),
+  :global(.mobile-nav-drawer > [data-slot='footer']) {
+    padding-inline-start: max(1.5rem, env(safe-area-inset-left, 0px));
+  }
+}
+
 /* ─── Brand header ───────────────────────────────── */
 .nav-brand {
   display: flex;
@@ -330,6 +382,19 @@ async function onLogout() {
   gap: 0.75rem;
   padding: 1.125rem 1rem;
   color: var(--color-foreground);
+}
+
+/* Mobile header geometry: remove the brand's vertical padding so its 36px
+   mark fits inside the usable 64px row, and let long branding truncate
+   before it can crowd the close action. */
+:global(.mobile-nav-drawer .nav-brand) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 0 0 0.5rem;
+}
+:global(.mobile-nav-drawer .nav-brand-text) {
+  flex: 1;
 }
 .nav-brand.is-collapsed {
   justify-content: center;
@@ -386,6 +451,12 @@ async function onLogout() {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+}
+/* The Nuxt UI slideover body remains the sole mobile scroll owner. */
+:global(.mobile-nav-drawer .nav-menu) {
+  flex: none;
+  min-height: auto;
+  overflow-y: visible;
 }
 :global(.nav-sidebar[data-collapsed='true']) .nav-menu {
   padding: 0.5rem 0;
@@ -489,6 +560,167 @@ async function onLogout() {
   z-index: -1;
   border-radius: 0.625rem;
   background-color: var(--color-surface-hover);
+}
+
+/* Desktop child navigation uses one fixed option width. These overrides are
+   scoped to the in-layout sidebar; the mobile slideover is portaled outside
+   this root and keeps its own fluid rules below. */
+@media (min-width: 64rem) {
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul) {
+    width: 154px !important;
+    min-width: 154px !important;
+    max-width: 154px !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li) {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a) {
+    display: flex !important;
+    flex-flow: row nowrap !important;
+    align-items: center !important;
+    gap: 6px !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    box-sizing: border-box !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a [data-slot='childLinkIcon']) {
+    display: inline-flex !important;
+    flex: 0 0 20px !important;
+    width: 20px !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a [data-slot='childLinkLabel']) {
+    display: block !important;
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: nowrap !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a::before) {
+    display: none !important;
+    background: transparent !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a[aria-current='page']::after),
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover::after) {
+    content: '' !important;
+    display: block !important;
+    position: absolute !important;
+    top: 3px !important;
+    bottom: 3px !important;
+    left: 0 !important;
+    right: auto !important;
+    width: var(--desktop-highlight-width, 154px) !important;
+    height: auto !important;
+    border-radius: 10px !important;
+    background: rgb(39 39 42) !important;
+    z-index: -1 !important;
+    transform: none !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover) {
+    color: white !important;
+  }
+}
+
+:global(.nav-sidebar) {
+  --desktop-highlight-width: 154px;
+}
+
+/* Mobile child links are portaled outside the sidebar root. Keep the
+   Nuxt UI child list fluid, while every option uses the same 42px row and
+   remains a single horizontal flex line. */
+:global(:root) {
+  --mobile-highlight-width: 160px;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul) {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  flex: none !important;
+  align-self: stretch !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a) {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']) {
+  display: flex !important;
+  flex-flow: row nowrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: 100% !important;
+  height: 42px !important;
+  min-height: 42px !important;
+  max-height: 42px !important;
+  box-sizing: border-box !important;
+  line-height: 20px !important;
+  overflow: visible !important;
+  padding-block: 0 !important;
+  padding-inline: 1rem !important;
+  isolation: isolate !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a [data-slot='childLinkIcon']) {
+  display: inline-flex !important;
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  align-items: center !important;
+  justify-content: center !important;
+  line-height: 20px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a [data-slot='childLinkLabel']) {
+  display: block !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  overflow: visible !important;
+  white-space: nowrap !important;
+  line-height: 20px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']) {
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover) {
+  color: white !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::before),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::before) {
+  background: transparent !important;
+  display: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::after),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::after) {
+  content: '' !important;
+  display: block !important;
+  position: absolute !important;
+  width: var(--mobile-highlight-width) !important;
+  height: auto !important;
+  left: 0 !important;
+  right: auto !important;
+  z-index: -1 !important;
+  border-radius: 10px !important;
+  background: rgb(39 39 42) !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::after) {
+  top: 3px !important;
+  bottom: 3px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::after) {
+  top: 2px !important;
+  bottom: 2px !important;
 }
 .nav-menu.is-collapsed :deep(a.is-active),
 .nav-menu.is-collapsed :deep(a[aria-current="page"]) {

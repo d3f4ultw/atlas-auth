@@ -1,9 +1,9 @@
-import { requireSession } from '~/server/utils/authserver'
+import { requireLiveSession } from '~/server/utils/require-live-session'
 import { ensureProfile } from '~/server/utils/web-db'
 import { BffErrorCode, sendBffError } from '~/server/utils/errors'
 
 export default defineEventHandler(async (event) => {
-  const session = await requireSession(event)
+  const session = await requireLiveSession(event)
 
   try {
     const profile = await ensureProfile(session.id, session.name)
