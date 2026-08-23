@@ -138,7 +138,7 @@ async fn status_handler(
     ),
     responses(
         (status = 200, description = "TOTP enrollment initiated", body = TwoFactorEnrollApiResponse,
-            example = json!({"data": {"secret_display": "JBSWY3DPEHPK3PXP", "uri": "otpauth://totp/AdvancedAuth:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=AdvancedAuth"}, "status": "ok"})),
+            example = json!({"data": {"secret_display": "JBSWY3DPEHPK3PXP", "uri": "otpauth://totp/Application:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Application"}, "status": "ok"})),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]

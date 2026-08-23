@@ -160,6 +160,7 @@ pub fn build_app(state: AppState) -> Router {
         .merge(modules::openapi::router(
             openapi_enabled,
             openapi_swagger_ui_enabled,
+            &state.config.api_name,
         ))
         .with_state(state.clone())
         .merge(auth_rl)

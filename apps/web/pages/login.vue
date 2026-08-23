@@ -2,6 +2,7 @@
 import type { LoginResponse } from '~/composables/useWebAuth'
 import { clearAuthMe } from '~/composables/useAuthMe'
 import { clearTwoFactorStatus } from '~/composables/useSecurity'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
 
 definePageMeta({
   layout: 'auth',
@@ -12,6 +13,7 @@ const { login } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const route = useRoute()
 const runtimeConfig = useRuntimeConfig()
+const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 
 const email = ref('')
@@ -147,7 +149,7 @@ async function onSubmit() {
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
       // `nuxt.config.ts`, so this explicit refresh is required.
       await refreshAuth()
-      await navigateTo('/dashboard')
+      await navigateTo(postAuthRoute)
       return
     }
 

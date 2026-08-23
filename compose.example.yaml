@@ -1,7 +1,7 @@
 services:
   web:
-    container_name: atlas-auth-demo-web
-    image: localhost/atlas-auth-demo-web
+    container_name: "${DEPLOYMENT_SLUG:?DEPLOYMENT_SLUG is required}-web"
+    image: "${DEPLOYMENT_WEB_IMAGE:?DEPLOYMENT_WEB_IMAGE is required}"
     build:
       context: .
       dockerfile: Containerfile.web
@@ -13,11 +13,10 @@ services:
       NITRO_HOST: 0.0.0.0
       NITRO_PORT: "3001"
     ports:
-      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:${DEPLOYMENT_WEB_HOST_PORT:?DEPLOYMENT_WEB_HOST_PORT is required}:3001"
     restart: always
     networks:
-      atlas-auth-demo-network:
-        ipv4_address: 10.89.1.10
+      - app_network
     healthcheck:
       test:
         - CMD-SHELL
@@ -31,8 +30,8 @@ services:
       start_period: 10s
 
   api:
-    container_name: atlas-auth-demo-api
-    image: localhost/atlas-auth-demo-api
+    container_name: "${DEPLOYMENT_SLUG:?DEPLOYMENT_SLUG is required}-api"
+    image: "${DEPLOYMENT_API_IMAGE:?DEPLOYMENT_API_IMAGE is required}"
     build:
       context: .
       dockerfile: Containerfile.api
@@ -51,9 +50,9 @@ services:
       start_period: 20s
     restart: always
     networks:
-      atlas-auth-demo-network:
-        ipv4_address: 10.89.1.11
+      - app_network
 
 networks:
-  atlas-auth-demo-network:
+  app_network:
+    name: "${DEPLOYMENT_NETWORK:?DEPLOYMENT_NETWORK is required}"
     external: true

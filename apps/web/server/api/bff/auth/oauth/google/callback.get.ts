@@ -1,16 +1,19 @@
 import { getQuery, getRequestHeader, sendRedirect } from 'h3'
 import {
   buildAuthServerUrl,
-  createBffSession,
   setChallengeCookie,
 } from '~/server/utils/authserver'
+import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 import { emitTiming, genCorrelationId } from '~/server/utils/timing'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
 
 export default defineEventHandler(async (event) => {
+  const runtimeConfig = useRuntimeConfig(event)
+  const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
   const query = getQuery(event)
   const code = query.code
   const state = query.state
@@ -118,10 +121,14 @@ export default defineEventHandler(async (event) => {
     }
 
     const _sess = performance.now()
-    await createBffSession(event, user, tokens, correlationId)
+    await finalizeBffSession(event, user, tokens, {
+      operation: 'oauth',
+      compensation: 'fresh-session',
+      correlationId,
+    })
     emitTiming(correlationId, 'bff.oauth.callback.create_session', _sess)
 
-    return sendRedirect(event, '/dashboard', 302)
+    return sendRedirect(event, postAuthRoute, 302)
   } catch (err) {
     if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
       throw err

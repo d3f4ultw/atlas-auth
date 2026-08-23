@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-APP_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-COMPOSE_FILE="compose.yaml"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_APP_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+APP_DIR="${DEPLOYMENT_APP_DIR:-$DEFAULT_APP_DIR}"
+DEPLOYMENT_ENV_FILE="${DEPLOYMENT_ENV_FILE:-$APP_DIR/.env.deployment}"
 TARGET="${1:-all}"
 
 case "$TARGET" in
@@ -13,28 +15,129 @@ case "$TARGET" in
     ;;
 esac
 
+if [[ ! -f "$DEPLOYMENT_ENV_FILE" ]]; then
+  echo "Deployment configuration not found: $DEPLOYMENT_ENV_FILE" >&2
+  echo "Copy deployment-config.example to .env.deployment and set per-product values." >&2
+  exit 1
+fi
+
+# The deployment contract contains non-secret resource identifiers only. The
+# application credentials remain in the separate web/API environment files.
+set -a
+# shellcheck disable=SC1090
+source "$DEPLOYMENT_ENV_FILE"
+set +a
+
+COMPOSE_FILE="${DEPLOYMENT_COMPOSE_FILE:-compose.yaml}"
+FAVICON_COMPOSE_FILE="${DEPLOYMENT_FAVICON_COMPOSE_FILE:-compose.favicon.yaml}"
+
 cd "$APP_DIR"
+
+require_value() {
+  local name="$1"
+  if [[ -z "${!name:-}" ]]; then
+    echo "$name is required in $DEPLOYMENT_ENV_FILE" >&2
+    exit 1
+  fi
+}
+
+require_value DEPLOYMENT_SLUG
+require_value DEPLOYMENT_PROJECT_NAME
+require_value DEPLOYMENT_WEB_IMAGE
+require_value DEPLOYMENT_API_IMAGE
+require_value DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX
+require_value DEPLOYMENT_NETWORK
+require_value DEPLOYMENT_WEB_HOST_PORT
+
+for deployment_name in DEPLOYMENT_SLUG DEPLOYMENT_PROJECT_NAME DEPLOYMENT_NETWORK; do
+  if [[ ! "${!deployment_name}" =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then
+    echo "$deployment_name must contain only lowercase letters, digits, dots, underscores, and hyphens" >&2
+    exit 1
+  fi
+done
+
+if [[ ! "$DEPLOYMENT_WEB_HOST_PORT" =~ ^[0-9]+$ ]] || (( DEPLOYMENT_WEB_HOST_PORT < 1 || DEPLOYMENT_WEB_HOST_PORT > 65535 )); then
+  echo "DEPLOYMENT_WEB_HOST_PORT must be a valid TCP port" >&2
+  exit 1
+fi
+
+if [[ -n "${DEPLOYMENT_FAVICON_HOST_PATH:-}" ]]; then
+  require_value DEPLOYMENT_FAVICON_CONTAINER_PATH
+  if [[ ! -f "$DEPLOYMENT_FAVICON_HOST_PATH" ]]; then
+    echo "Configured favicon source is not a regular file: $DEPLOYMENT_FAVICON_HOST_PATH" >&2
+    exit 1
+  fi
+  if [[ ! -f "$FAVICON_COMPOSE_FILE" ]]; then
+    echo "Favicon override file not found: $FAVICON_COMPOSE_FILE" >&2
+    exit 1
+  fi
+fi
+
+COMPOSE_ARGS=(
+  --env-file "$DEPLOYMENT_ENV_FILE"
+  -p "$DEPLOYMENT_PROJECT_NAME"
+  -f "$COMPOSE_FILE"
+)
+
+if [[ -n "${DEPLOYMENT_FAVICON_HOST_PATH:-}" ]]; then
+  COMPOSE_ARGS+=( -f "$FAVICON_COMPOSE_FILE" )
+fi
+
+compose() {
+  podman-compose "${COMPOSE_ARGS[@]}" "$@"
+}
 
 git pull --ff-only
 
-podman-compose \
-  -f "$COMPOSE_FILE" \
-  config >/dev/null
+compose config >/dev/null
+
+API_SOURCE_FINGERPRINT=""
+API_RUNTIME_FINGERPRINT=""
+
+is_deployable_fingerprint() {
+  local value="${1:-}"
+  [[ "$value" =~ ^[0-9a-f]{64}$ ]]
+}
+
+compute_api_source_fingerprint() {
+  API_SOURCE_FINGERPRINT="$(bash "$APP_DIR/scripts/api-source-fingerprint" "$APP_DIR")"
+  if ! is_deployable_fingerprint "$API_SOURCE_FINGERPRINT"; then
+    echo "The API source fingerprint is missing or malformed" >&2
+    return 1
+  fi
+  echo "API source fingerprint: $API_SOURCE_FINGERPRINT"
+}
 
 preserve_web_rollback() {
-  local rollback_tag="localhost/atlas-auth-demo-web:rollback-$(date -u +%Y%m%d%H%M%S)"
+  local rollback_tag="${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX}-$(date -u +%Y%m%d%H%M%S)"
 
   podman tag \
-    localhost/atlas-auth-demo-web:latest \
+    "$DEPLOYMENT_WEB_IMAGE" \
     "$rollback_tag"
 
   echo "Preserved current web image as $rollback_tag"
 }
 
+preserve_api_rollback() {
+  local image_prefix="${DEPLOYMENT_API_IMAGE%:*}"
+  local rollback_tag="${image_prefix}:rollback-$(date -u +%Y%m%d%H%M%S)"
+
+  podman tag \
+    "$DEPLOYMENT_API_IMAGE" \
+    "$rollback_tag"
+
+  echo "Preserved current API image as $rollback_tag"
+}
+
+show_logs() {
+  local service="$1"
+  compose logs --tail 50 "$service" >&2 || true
+}
+
 wait_for_web() {
   for attempt in {1..20}; do
     if curl --fail --silent \
-      http://127.0.0.1:3001/api/health >/dev/null; then
+      "http://127.0.0.1:${DEPLOYMENT_WEB_HOST_PORT}/api/health" >/dev/null; then
       echo "Web service is healthy"
       return 0
     fi
@@ -43,78 +146,178 @@ wait_for_web() {
   done
 
   echo "The web service did not become healthy in time" >&2
-  podman logs --tail 50 atlas-auth-demo-web >&2 || true
+  show_logs web
   return 1
 }
 
 build_web() {
   podman build \
     -f Containerfile.web \
-    -t localhost/atlas-auth-demo-web:latest \
+    -t "$DEPLOYMENT_WEB_IMAGE" \
     .
 }
 
 build_api() {
+  compute_api_source_fingerprint
+
   podman build \
+    --build-arg "API_SOURCE_FINGERPRINT=$API_SOURCE_FINGERPRINT" \
     -f Containerfile.api \
-    -t localhost/atlas-auth-demo-api:latest \
+    -t "$DEPLOYMENT_API_IMAGE" \
     .
+
+  verify_api_image_fingerprint
+}
+
+verify_api_image_fingerprint() {
+  local image_label image_env image_artifact
+
+  image_label="$(podman image inspect \
+    --format '{{ index .Config.Labels "app.api-source-fingerprint" }}' \
+    "$DEPLOYMENT_API_IMAGE" 2>/dev/null || true)"
+  image_label="${image_label//$'\r'/}"
+  image_label="${image_label//$'\n'/}"
+
+  image_env="$(podman image inspect \
+    --format '{{range .Config.Env}}{{println .}}{{end}}' \
+    "$DEPLOYMENT_API_IMAGE" 2>/dev/null \
+    | awk -F= '$1 == "API_SOURCE_FINGERPRINT" { print substr($0, index($0, "=") + 1) }' \
+    | tr -d '\r\n' || true)"
+
+  image_artifact="$(podman run --rm \
+    --entrypoint /bin/sh \
+    "$DEPLOYMENT_API_IMAGE" \
+    -c 'cat /app/api-source-fingerprint' 2>/dev/null || true)"
+  image_artifact="${image_artifact//$'\r'/}"
+  image_artifact="${image_artifact//$'\n'/}"
+
+  if ! is_deployable_fingerprint "$image_label" \
+    || ! is_deployable_fingerprint "$image_env" \
+    || ! is_deployable_fingerprint "$image_artifact"; then
+    echo "The API image is missing a valid source fingerprint" >&2
+    return 1
+  fi
+
+  if [[ "$image_label" != "$API_SOURCE_FINGERPRINT" \
+    || "$image_env" != "$API_SOURCE_FINGERPRINT" \
+    || "$image_artifact" != "$API_SOURCE_FINGERPRINT" ]]; then
+    echo "API source/image fingerprint mismatch" >&2
+    return 1
+  fi
+
+  echo "API image fingerprint verified"
+}
+
+read_api_runtime_fingerprint() {
+  podman run --rm \
+    --network "$DEPLOYMENT_NETWORK" \
+    --entrypoint node \
+    -e "EXPECTED_API_SOURCE_FINGERPRINT=$API_SOURCE_FINGERPRINT" \
+    "$DEPLOYMENT_WEB_IMAGE" \
+    -e '
+      const expected = process.env.EXPECTED_API_SOURCE_FINGERPRINT;
+      fetch("http://api:3000/api/health")
+        .then(async (response) => {
+          const body = await response.json().catch(() => ({}));
+          const actual = body?.build?.source_fingerprint;
+          if (!response.ok || actual !== expected) {
+            console.error("API runtime fingerprint validation failed");
+            process.exit(1);
+          }
+          process.stdout.write(actual);
+        })
+        .catch(() => process.exit(1));
+    '
+}
+
+check_api_endpoint() {
+  local path="$1"
+
+  podman run --rm \
+    --network "$DEPLOYMENT_NETWORK" \
+    --entrypoint node \
+    -e "API_HEALTH_PATH=$path" \
+    "$DEPLOYMENT_WEB_IMAGE" \
+    -e '
+      fetch(`http://api:3000${process.env.API_HEALTH_PATH}`)
+        .then((response) => process.exit(response.ok ? 0 : 1))
+        .catch(() => process.exit(1));
+    '
+}
+
+verify_api_runtime() {
+  for attempt in {1..20}; do
+    if API_RUNTIME_FINGERPRINT="$(read_api_runtime_fingerprint 2>/dev/null)" \
+      && [[ "$API_RUNTIME_FINGERPRINT" == "$API_SOURCE_FINGERPRINT" ]]; then
+      echo "API source/image/runtime parity verified"
+      return 0
+    fi
+
+    sleep 2
+  done
+
+  echo "The running API fingerprint did not match the source and image" >&2
+  show_logs api
+  return 1
+}
+
+inspect_api_logs() {
+  local matches
+  matches="$(compose logs --tail 50 api 2>&1 \
+    | grep -iE 'error|warn|panic|fingerprint|health|configuration' || true)"
+  if [[ -n "$matches" ]]; then
+    printf '%s\n' "$matches" >&2
+  else
+    echo "No relevant errors in the recent API logs"
+  fi
 }
 
 deploy_web() {
   preserve_web_rollback
   build_web
 
-  podman-compose \
-    -f "$COMPOSE_FILE" \
+  compose \
     up -d --no-build --no-deps --force-recreate web
 
   wait_for_web
 }
 
 deploy_api() {
+  preserve_api_rollback
   build_api
 
-  podman-compose \
-    -f "$COMPOSE_FILE" \
-    up -d --no-build --no-deps --force-recreate api
+  if ! compose \
+    up -d --no-build --no-deps --force-recreate api; then
+    show_logs api
+    return 1
+  fi
+
+  verify_api_runtime
+  check_api_endpoint /api/health/db
+  wait_for_web
+  inspect_api_logs
 }
 
 deploy_all() {
   preserve_web_rollback
+  preserve_api_rollback
   build_web
   build_api
 
   # Preserve the existing service order: API first, then web. Compose owns
   # recreation; do not remove containers directly before the cutover.
-  podman-compose \
-    -f "$COMPOSE_FILE" \
-    up -d --no-build --no-deps --force-recreate api
-
-  api_ready=0
-  for attempt in {1..20}; do
-    if podman run --rm \
-      --network atlas-auth-demo-network \
-      --entrypoint node \
-      localhost/atlas-auth-demo-web:latest \
-      -e "fetch('http://10.89.1.11:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; then
-      api_ready=1
-      break
-    fi
-
-    sleep 2
-  done
-
-  if (( api_ready != 1 )); then
+  if ! compose \
+    up -d --no-build --no-deps --force-recreate api; then
     echo "The API did not become healthy; the web service was not recreated" >&2
-    podman logs --tail 50 atlas-auth-demo-api >&2 || true
+    show_logs api
     return 1
   fi
 
-  echo "API service is healthy"
+  verify_api_runtime
+  check_api_endpoint /api/health/db
+  echo "API service is healthy and provenance-verified"
 
-  podman-compose \
-    -f "$COMPOSE_FILE" \
+  compose \
     up -d --no-build --no-deps --force-recreate web
 
   wait_for_web

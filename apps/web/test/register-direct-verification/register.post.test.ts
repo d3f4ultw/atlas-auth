@@ -5,13 +5,14 @@ import { buildRegisterRouteHarness } from './helpers'
 
 const REGISTER_MESSAGE = 'If this email can be registered, the next steps have been initiated.'
 const CHALLENGE_TOKEN = '550e8400-e29b-41d4-a716-446655440000'
+const TEST_CHALLENGE_COOKIE_NAME = 'new-product.challenge-token'
 
 test('register returns only the verification flag and sets a secure challenge cookie', async () => {
   // Given: AuthServer accepts a new registration and returns a challenge UUID.
   const harness = buildRegisterRouteHarness({
     message: REGISTER_MESSAGE,
     challenge_token: CHALLENGE_TOKEN,
-  })
+  }, undefined, { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME })
 
   // When: the BFF register route handles the validated AuthServer response.
   const result = await harness.run()
@@ -21,7 +22,7 @@ test('register returns only the verification flag and sets a secure challenge co
   assert.equal(JSON.stringify(result), '{"requiresEmailVerification":true}')
   assert.doesNotMatch(JSON.stringify(result), new RegExp(CHALLENGE_TOKEN))
   assert.deepEqual(harness.setCookieHeaders, [
-    `advanced-auth.challenge-token=${CHALLENGE_TOKEN}; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax`,
+    TEST_CHALLENGE_COOKIE_NAME + '=' + CHALLENGE_TOKEN + '; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax',
   ])
   assert.deepEqual(harness.clearCookieHeaders, [])
   assert.equal(harness.authCalls[0]?.path, '/auth/register')
@@ -34,7 +35,8 @@ for (const scenario of ['duplicate registration', 'delivery failure'] as const) 
     const staleToken = 'stale-challenge-token'
     const harness = buildRegisterRouteHarness(
       { message: REGISTER_MESSAGE },
-      `advanced-auth.challenge-token=${staleToken}`,
+      TEST_CHALLENGE_COOKIE_NAME + '=' + staleToken,
+      { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME },
     )
 
     // When: the BFF register route handles the neutral AuthServer response.
@@ -46,7 +48,7 @@ for (const scenario of ['duplicate registration', 'delivery failure'] as const) 
     assert.doesNotMatch(JSON.stringify(result), new RegExp(staleToken))
     assert.deepEqual(harness.setCookieHeaders, [])
     assert.deepEqual(harness.clearCookieHeaders, [
-      'advanced-auth.challenge-token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax',
+      TEST_CHALLENGE_COOKIE_NAME + '=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax',
     ])
     assert.equal(harness.clearCookies.length, 1)
   })

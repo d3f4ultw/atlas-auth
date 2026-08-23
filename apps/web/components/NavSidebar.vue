@@ -4,8 +4,10 @@ import { clearAuthMe } from '~/composables/useAuthMe'
 import { clearTwoFactorStatus } from '~/composables/useSecurity'
 import { clearPreferences } from '~/composables/usePreferences'
 import { clearProfile } from '~/composables/useProfile'
+import { resolveAppLogo } from '~/utils/app-logo'
 
 const runtimeConfig = useRuntimeConfig()
+const appLogo = resolveAppLogo(runtimeConfig.public.appLogo)
 const route = useRoute()
 const { t } = useI18n()
 
@@ -256,7 +258,7 @@ async function onLogout() {
         :aria-label="runtimeConfig.public.appName"
       >
         <span class="nav-brand-mark">
-          <NuxtImg src="/logo.svg" alt="" class="nav-brand-logo" aria-hidden="true" />
+          <NuxtImg v-if="appLogo" :src="appLogo" alt="" class="nav-brand-logo" aria-hidden="true" />
         </span>
         <span v-if="!sidebarCollapsed" class="nav-brand-text">
           <span class="nav-brand-name">{{ runtimeConfig.public.appName }}</span>

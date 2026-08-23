@@ -217,7 +217,7 @@ mod tests {
             user_name: name,
             verification_code: "AB12cd34",
             expires_in_minutes: 15,
-            application_name: "AdvancedAuth",
+            application_name: "Application",
         }
     }
 
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn verification_plain_contains_app_name() {
         let (_, plain, _) = render_verification_email(&verification_context(None));
-        assert!(plain.contains("AdvancedAuth"));
+        assert!(plain.contains("Application"));
     }
 
     #[test]
@@ -313,7 +313,7 @@ mod tests {
             user_name: name,
             reset_code: "38472915",
             expires_in_minutes: 15,
-            application_name: "AdvancedAuth",
+            application_name: "Application",
         }
     }
 
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn reset_plain_contains_app_name() {
         let (_, plain, _) = render_password_reset_email(&reset_context(None));
-        assert!(plain.contains("AdvancedAuth"));
+        assert!(plain.contains("Application"));
     }
 
     #[test]

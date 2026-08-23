@@ -1,6 +1,7 @@
 import { createError, type H3Event } from 'h3'
 import { AuthErrorCode } from './auth-client'
-import { clearBffSession, createBffSession, type AuthSession } from './authserver'
+import { clearBffSession, type AuthSession } from './authserver'
+import { finalizeBffSession } from './bff-session-finalization'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
 import { coordinateRefresh } from './refresh-coordinator'
 
@@ -11,8 +12,8 @@ import { coordinateRefresh } from './refresh-coordinator'
  *   1. Attempt `operation(accessToken)`.
  *   2. If AuthServer returns `ACCESS_TOKEN_EXPIRED`:
  *      a. Call `POST /auth/refresh` with the stored refresh token.
- *      b. On refresh success → rewrite the sealed cookie via
- *         `createBffSession` and retry `operation(newAccessToken)`.
+ *      b. On refresh success → rewrite the sealed cookie via the shared
+ *         finalization helper and retry `operation(newAccessToken)`.
  *      c. On refresh failure with `REFRESH_TOKEN_EXPIRED`,
  *         `REFRESH_REUSE_DETECTED`, or `SESSION_REVOKED` → call
  *         `clearBffSession` and throw a 401 with
@@ -64,10 +65,14 @@ async function refreshAndRetry<T>(
   try {
     const tokens = await coordinateRefresh(event, session)
 
-    await createBffSession(
+    await finalizeBffSession(
       event,
       { id: session.id, email: session.email, name: session.name },
       tokens,
+      {
+        operation: 'refresh',
+        compensation: 'none',
+      },
     )
 
     return operation(tokens.accessToken)

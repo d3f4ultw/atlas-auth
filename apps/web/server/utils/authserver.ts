@@ -16,9 +16,20 @@
  * the sanctioned test seam (see .omo/notepads/logout-production-session-sync).
  */
 
-import { appendResponseHeader, createError, deleteCookie, getCookie, getRequestHeader, setCookie, type H3Event } from 'h3'
+import {
+  createError,
+  deleteCookie,
+  getCookie,
+  getRequestHeader,
+  getResponseHeader,
+  setCookie,
+  setResponseHeader,
+  splitCookiesString,
+  type H3Event,
+} from 'h3'
 import { getToken } from '#auth'
 import { emitTiming } from '~/server/utils/timing'
+import { resolveAuthChallengeCookieName } from './auth-challenge-cookie'
 import { getRequiredServerSecret } from './server-secret'
 
 /**
@@ -105,18 +116,30 @@ export async function requireSession(event: H3Event): Promise<AuthSession> {
 }
 
 /**
- * Challenge cookie name. The challenge token is the AuthServer UUID that
- * links a pending login or registration to a 2FA or email-verification
- * challenge. It MUST be httpOnly and MUST NOT be exposed in response bodies
- * or query params.
+ * Resolves the request's server-configured challenge-cookie namespace.
+ * Missing or malformed configuration fails closed before h3 can read or
+ * serialize a cookie.
  */
-const CHALLENGE_COOKIE_NAME = 'advanced-auth.challenge-token'
+function getChallengeCookieName(event: H3Event): string {
+  const name = resolveAuthChallengeCookieName(
+    useRuntimeConfig(event).authChallengeCookieName,
+  )
+
+  if (!name) {
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'NUXT_AUTH_CHALLENGE_COOKIE_NAME is missing or invalid',
+    })
+  }
+
+  return name
+}
 
 /**
  * Sets a short-lived httpOnly cookie with the challenge token.
  */
 export function setChallengeCookie(event: H3Event, token: string): void {
-  setCookie(event, CHALLENGE_COOKIE_NAME, token, {
+  setCookie(event, getChallengeCookieName(event), token, {
     httpOnly: true,
     sameSite: 'lax',
     secure: true,
@@ -129,14 +152,14 @@ export function setChallengeCookie(event: H3Event, token: string): void {
  * Reads the challenge token from the httpOnly cookie.
  */
 export function getChallengeCookie(event: H3Event): string | undefined {
-  return getCookie(event, CHALLENGE_COOKIE_NAME)
+  return getCookie(event, getChallengeCookieName(event))
 }
 
 /**
  * Deletes the challenge cookie.
  */
 export function clearChallengeCookie(event: H3Event): void {
-  deleteCookie(event, CHALLENGE_COOKIE_NAME, {
+  deleteCookie(event, getChallengeCookieName(event), {
     path: '/',
     httpOnly: true,
     sameSite: 'lax',
@@ -157,13 +180,76 @@ interface CsrfResponse {
  */
 function extractSetCookies(headers: Headers): string[] {
   if (typeof headers.getSetCookie === 'function') {
-    return headers.getSetCookie()
+    return headers.getSetCookie().flatMap(cookie => splitCookiesString(cookie))
   }
   const raw = headers.get('set-cookie') ?? headers.get('Set-Cookie')
   if (!raw) {
     return []
   }
-  return [raw]
+  return splitCookiesString(raw)
+}
+
+function authJsSessionCookieBase(): string {
+  let useSecureCookies = false
+  try {
+    useSecureCookies = new URL(process.env.AUTH_ORIGIN ?? 'http://localhost:3001/api/auth').protocol === 'https:'
+  } catch {
+    // Keep the local HTTP default when AUTH_ORIGIN is malformed. The callback
+    // will still fail closed if it does not emit the corresponding cookie.
+  }
+  return useSecureCookies
+    ? '__Secure-next-auth.session-token'
+    : 'next-auth.session-token'
+}
+
+interface ParsedSetCookie {
+  readonly name: string
+  readonly value: string
+}
+
+function parseSetCookie(cookie: string): ParsedSetCookie | undefined {
+  const firstPair = cookie.split(';', 1)[0]
+  const separator = firstPair.indexOf('=')
+  if (separator <= 0) return undefined
+
+  const name = firstPair.slice(0, separator).trim()
+  const value = firstPair.slice(separator + 1).trim()
+  if (!name || !value) return undefined
+
+  const isDeletion = /(?:^|;)\s*max-age\s*=\s*0(?:;|$)/i.test(cookie)
+    || /(?:^|;)\s*expires\s*=\s*thu,\s*01\s+jan\s+1970/i.test(cookie)
+  if (isDeletion) return undefined
+
+  return { name, value }
+}
+
+/**
+ * Authenticated BFF responses require a real Auth.js session-token cookie.
+ * Auth.js may emit one cookie or contiguous numeric chunks when the JWT is
+ * large. Auxiliary cookies alone, empty/deletion cookies, and incomplete
+ * chunk sequences are not authentication success.
+ */
+export function hasUsableAuthJsSessionCookie(cookies: readonly string[]): boolean {
+  const base = authJsSessionCookieBase()
+  const parsed = cookies
+    .map(parseSetCookie)
+    .filter((cookie): cookie is ParsedSetCookie => cookie !== undefined)
+
+  if (parsed.some(cookie => cookie.name === base)) {
+    return true
+  }
+
+  const chunks = parsed
+    .filter(cookie => cookie.name.startsWith(`${base}.`))
+    .map(cookie => cookie.name.slice(base.length + 1))
+    .filter(suffix => /^\d+$/.test(suffix))
+    .map(Number)
+
+  if (chunks.length === 0 || !chunks.includes(0)) return false
+
+  const uniqueChunks = new Set(chunks)
+  const maxChunk = Math.max(...uniqueChunks)
+  return uniqueChunks.size === maxChunk + 1
 }
 
 /**
@@ -213,11 +299,26 @@ export async function createBffSession(
   })
   emitTiming(correlationId ?? 'none', 'bff.session.create.callback', _callback)
 
-  // 3. Forward every Set-Cookie header from the callback into the original
-  //    response so the browser stores the sealed session and CSRF cookies.
-  for (const cookie of extractSetCookies(callbackRes.headers)) {
-    appendResponseHeader(event, 'set-cookie', cookie)
+  // 3. Stage and validate every callback cookie before mutating the outer
+  // response. A successful HTTP callback without a session-token cookie is
+  // not an authenticated session and must fail closed.
+  const callbackCookies = extractSetCookies(callbackRes.headers)
+  if (!hasUsableAuthJsSessionCookie(callbackCookies)) {
+    console.error('[BFF Auth.js session finalization missing session cookie]')
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Auth.js session cookie missing',
+    })
   }
+
+  // Commit the complete staged set in one response-header operation. This
+  // preserves unrelated cookies already staged by the outer BFF handler and
+  // avoids per-cookie mutation before validation has succeeded.
+  const existingHeader = getResponseHeader(event, 'set-cookie')
+  const existingCookies = existingHeader === undefined || existingHeader === null
+    ? []
+    : splitCookiesString(existingHeader as string | string[])
+  setResponseHeader(event, 'set-cookie', [...existingCookies, ...callbackCookies])
 
   emitTiming(correlationId ?? 'none', 'bff.session.create.total', _start)
 }

@@ -1,0 +1,7 @@
+services:
+  web:
+    volumes:
+      - type: bind
+        source: "${DEPLOYMENT_FAVICON_HOST_PATH:?DEPLOYMENT_FAVICON_HOST_PATH is required when compose.favicon.yaml is used}"
+        target: "${DEPLOYMENT_FAVICON_CONTAINER_PATH:?DEPLOYMENT_FAVICON_CONTAINER_PATH is required when compose.favicon.yaml is used}"
+        read_only: true

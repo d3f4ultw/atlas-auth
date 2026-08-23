@@ -1,6 +1,7 @@
 import { getRequestHeader } from 'h3'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { clearChallengeCookie, createBffSession, getChallengeCookie } from '~/server/utils/authserver'
+import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
+import { clearChallengeCookie, getChallengeCookie } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, requireOrigin, sendBffError } from '~/server/utils/errors'
 import { isAuthServerChallengeResponse } from '~/server/utils/auth-validators'
 
@@ -45,8 +46,11 @@ export default defineEventHandler(async (event) => {
       refreshToken: response.tokens.refresh_token,
     }
 
-    clearChallengeCookie(event)
-    await createBffSession(event, user, tokens)
+    await finalizeBffSession(event, user, tokens, {
+      operation: 'email-verification',
+      compensation: 'fresh-session',
+      clearChallengeOnSuccess: true,
+    })
 
     return {
       user: { id: user.id, email: user.email, name: user.name },
