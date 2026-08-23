@@ -5,6 +5,8 @@
 # -----------------------------
 FROM docker.io/library/rust:1.97.1-bookworm AS builder
 
+ARG API_SOURCE_FINGERPRINT
+
 # Install build-time dependencies required for SQLx native-tls / OpenSSL.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -13,6 +15,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /repo
+
+# Keep the exact build recipe and fingerprint helper in the builder so the
+# supplied deployment value can be independently recomputed from this build
+# context.
+COPY Containerfile.api /repo/Containerfile.api
+RUN mkdir -p /repo/scripts
+COPY scripts/api-source-fingerprint /repo/scripts/api-source-fingerprint
+RUN chmod 0555 /repo/scripts/api-source-fingerprint
 
 # Copy the API manifest and lockfile first so dependency fetching is cached.
 COPY apps/api/Cargo.toml apps/api/Cargo.toml
@@ -27,12 +37,26 @@ RUN cargo fetch --manifest-path apps/api/Cargo.toml
 COPY apps/api/src apps/api/src
 COPY apps/api/migrations apps/api/migrations
 
+RUN set -eu; \
+    if ! printf '%s\n' "$API_SOURCE_FINGERPRINT" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "API_SOURCE_FINGERPRINT must be a 64-character lowercase SHA-256" >&2; \
+        exit 1; \
+    fi; \
+    computed_fingerprint="$(/repo/scripts/api-source-fingerprint /repo)"; \
+    if [ "$computed_fingerprint" != "$API_SOURCE_FINGERPRINT" ]; then \
+        echo "API source fingerprint does not match the build argument" >&2; \
+        exit 1; \
+    fi; \
+    printf '%s\n' "$computed_fingerprint" > /repo/api-source-fingerprint
+
 RUN cargo build --release --manifest-path apps/api/Cargo.toml
 
 # -----------------------------
 # Runtime stage
 # -----------------------------
 FROM docker.io/library/debian:bookworm-slim
+
+ARG API_SOURCE_FINGERPRINT
 
 # Install runtime TLS root certificates and OpenSSL shared library for SQLx native-tls.
 RUN apt-get update \
@@ -50,12 +74,16 @@ WORKDIR /app
 
 # Copy only the compiled release binary from the builder stage.
 COPY --from=builder --chown=atlas:atlas /repo/apps/api/target/release/api /app/api
+COPY --from=builder --chown=atlas:atlas /repo/api-source-fingerprint /app/api-source-fingerprint
 
 USER atlas
 
+LABEL app.api-source-fingerprint="$API_SOURCE_FINGERPRINT"
+
 ENV APP_HOST=0.0.0.0 \
     APP_PORT=3000 \
-    APP_ENV=production
+    APP_ENV=production \
+    API_SOURCE_FINGERPRINT="$API_SOURCE_FINGERPRINT"
 
 EXPOSE 3000
 

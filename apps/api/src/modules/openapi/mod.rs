@@ -13,8 +13,19 @@ pub mod dto;
 use axum::{routing::get, Json, Router};
 use utoipa::OpenApi;
 
-use crate::AppState;
+use crate::{config::DEFAULT_API_NAME, AppState};
 use api_doc::ApiDoc;
+
+fn apply_api_name(openapi: &mut utoipa::openapi::OpenApi, api_name: &str) {
+    let resolved_name = api_name.trim();
+    let resolved_name = if resolved_name.is_empty() {
+        DEFAULT_API_NAME
+    } else {
+        resolved_name
+    };
+
+    openapi.info.title = format!("{resolved_name} API");
+}
 
 /// Returns an Axum `Router` that conditionally serves the OpenAPI spec and
 /// Swagger UI based on the provided feature flags.
@@ -25,12 +36,13 @@ use api_doc::ApiDoc;
 ///   raw OpenAPI 3.x JSON is served at `GET /api-docs/openapi.json`.
 /// - When both flags are `true`, the Swagger UI is served at `/docs` (which
 ///   also serves the spec internally via `utoipa-swagger-ui`).
-pub fn router(enabled: bool, swagger_ui_enabled: bool) -> Router<AppState> {
+pub fn router(enabled: bool, swagger_ui_enabled: bool, api_name: &str) -> Router<AppState> {
     if !enabled {
         return Router::new();
     }
 
-    let openapi = ApiDoc::openapi();
+    let mut openapi = ApiDoc::openapi();
+    apply_api_name(&mut openapi, api_name);
 
     if swagger_ui_enabled {
         // SwaggerUi serves BOTH the UI at /docs AND the spec at
@@ -49,5 +61,27 @@ pub fn router(enabled: bool, swagger_ui_enabled: bool) -> Router<AppState> {
                 move || async move { Json(spec.clone()) }
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_api_name, ApiDoc};
+    use utoipa::OpenApi;
+
+    #[test]
+    fn openapi_title_uses_configured_api_name() {
+        let mut openapi = ApiDoc::openapi();
+        apply_api_name(&mut openapi, "New Product");
+
+        assert_eq!(openapi.info.title, "New Product API");
+    }
+
+    #[test]
+    fn openapi_title_uses_neutral_fallback_when_name_is_missing() {
+        let mut openapi = ApiDoc::openapi();
+        apply_api_name(&mut openapi, "   ");
+
+        assert_eq!(openapi.info.title, "Application API");
     }
 }

@@ -8,6 +8,7 @@ import {
 } from '../../server/utils/client-ip-request'
 import { buildAuthServerHeaders } from '../../server/utils/auth-client-headers'
 import { isOAuthCallbackResponse } from '../../server/utils/auth-validators'
+import { resolvePostAuthRoute } from '../../utils/post-auth-route'
 import { extractFunctionBody, readWebSource, transpileTs } from '../logout-session-sync/helpers'
 
 type HeaderValue = string | readonly string[] | undefined
@@ -67,6 +68,7 @@ function evaluateRoute(
   response: object,
   redirects: Redirect[],
   sessionCorrelationIds: string[],
+  postAuthRoute: unknown = undefined,
 ): RouteHandler {
   const relativePath = kind === 'initiation'
     ? 'server/api/bff/auth/oauth/google.get.ts'
@@ -98,9 +100,13 @@ function evaluateRoute(
       return typeof value === 'string' ? value : undefined
     },
     isOAuthCallbackResponse,
+    resolvePostAuthRoute,
+    useRuntimeConfig: () => ({ public: { postAuthRoute } }),
     emitTiming: () => undefined,
     genCorrelationId: () => 'correlation-test',
-    createBffSession: async (_event: FakeEvent, _user: unknown, _tokens: unknown, correlationId: string) => {
+    finalizeBffSession: async (_event: FakeEvent, _user: unknown, _tokens: unknown, options: { correlationId?: string }) => {
+      const correlationId = options.correlationId
+      if (!correlationId) throw new Error('missing OAuth correlation ID')
       sessionCorrelationIds.push(correlationId)
     },
     setChallengeCookie: () => undefined,
@@ -203,6 +209,73 @@ test('OAuth callback forwards canonical IP, correlation ID, User-Agent, query, a
   assert.deepEqual(sessionCorrelationIds, ['correlation-test'])
 })
 
+test('OAuth callback uses a configured internal post-auth route after creating the session', async () => {
+  const calls: FetchCall[] = []
+  const redirects: Redirect[] = []
+  const sessionCorrelationIds: string[] = []
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    calls,
+    makeResponse(200, CALLBACK_PAYLOAD),
+    redirects,
+    sessionCorrelationIds,
+    '/home',
+  )
+
+  const result = await handler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }))
+
+  assert.deepEqual(sessionCorrelationIds, ['correlation-test'])
+  assert.deepEqual(result, { location: '/home', status: 302 })
+  assert.deepEqual(redirects, [result])
+})
+
+test('OAuth callback falls back to /dashboard for an invalid configured route', async () => {
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(200, CALLBACK_PAYLOAD),
+    [],
+    [],
+    'https://evil.example',
+  )
+
+  const result = await handler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }))
+
+  assert.deepEqual(result, { location: '/dashboard', status: 302 })
+})
+
+test('OAuth callback errors never use the configured post-auth route', async () => {
+  const missingQueryHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(200, CALLBACK_PAYLOAD),
+    [],
+    [],
+    '/home',
+  )
+  const upstreamErrorHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(500, { error: 'upstream failure' }),
+    [],
+    [],
+    '/home',
+  )
+
+  assert.deepEqual(await missingQueryHandler(makeEvent('198.51.100.7', FORGED_HEADERS)), {
+    location: '/login?error=oauth',
+    status: 302,
+  })
+  assert.deepEqual(await upstreamErrorHandler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' })), {
+    location: '/login?error=oauth',
+    status: 302,
+  })
+})
+
 test('explicit local development uses only the direct peer for manual OAuth initiation', async () => {
   // Given: explicit local mode with a forged proxy/header identity.
   const calls: FetchCall[] = []
@@ -270,6 +343,7 @@ for (const kind of ['initiation', 'callback'] as const) {
       makeResponse(429, { error: 'rate limited' }),
       [],
       [],
+      '/home',
     )
 
     // When/Then: the route rethrows the typed BFF 429 instead of redirecting or remapping it.

@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 
 use crate::{common::redis, db, AppState};
 
-/// Returns the merged health router. The router is stateless, so
-/// `AppState` is only used in the generic parameter to match the
-/// outer router's type and keep the `.merge(...)` call site uniform.
+/// Returns the merged health router. Liveness includes immutable build
+/// metadata from `AppState`; readiness handlers use the same state for their
+/// existing database and Redis checks.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
@@ -46,13 +46,13 @@ pub fn router() -> Router<AppState> {
         (status = 200, description = "Service is running", body = String)
     )
 )]
-async fn health() -> impl IntoResponse {
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // The shape is fixed by the public API contract; do not route
     // through `ApiResponse` (which would drop the `service` field).
-    let body: Value = json!({
+    let body = with_build_info(json!({
         "status": "ok",
         "service": "advanced-auth-api",
-    });
+    }), &state.config.api_source_fingerprint);
     Json(body)
 }
 
@@ -67,8 +67,8 @@ async fn health() -> impl IntoResponse {
         (status = 200, description = "Service is running", body = String)
     )
 )]
-async fn api_health() -> impl IntoResponse {
-    health().await
+async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
+    health(State(state)).await
 }
 
 /// Readiness probe that confirms the Postgres pool can serve a query.
@@ -92,11 +92,11 @@ async fn api_health() -> impl IntoResponse {
 async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
     match db::check_pool(&state.db).await {
         Ok(_) => {
-            let body: Value = json!({
+            let body = with_build_info(json!({
                 "status": "ok",
                 "service": "advanced-auth-api",
                 "database": "connected",
-            });
+            }), &state.config.api_source_fingerprint);
             (StatusCode::OK, Json(body))
         }
         Err(err) => {
@@ -105,11 +105,11 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
             // payload generic so we do not leak connection strings or
             // database internals to anonymous probers.
             tracing::error!(error = %err, "database readiness check failed");
-            let body: Value = json!({
+            let body = with_build_info(json!({
                 "status": "error",
                 "service": "advanced-auth-api",
                 "database": "disconnected",
-            });
+            }), &state.config.api_source_fingerprint);
             (StatusCode::SERVICE_UNAVAILABLE, Json(body))
         }
     }
@@ -134,34 +134,66 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
 async fn health_redis(State(state): State<AppState>) -> impl IntoResponse {
     match &state.redis {
         None => {
-            let body: Value = json!({
+            let body = with_build_info(json!({
                 "status": "ok",
                 "service": "advanced-auth-api",
                 "redis": "disabled",
-            });
+            }), &state.config.api_source_fingerprint);
             (StatusCode::OK, Json(body))
         }
         Some(client) => {
             let mut c = client.clone();
             match redis::ping(&mut c).await {
                 Ok(()) => {
-                    let body: Value = json!({
+                    let body = with_build_info(json!({
                         "status": "ok",
                         "service": "advanced-auth-api",
                         "redis": "connected",
-                    });
+                    }), &state.config.api_source_fingerprint);
                     (StatusCode::OK, Json(body))
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Redis readiness check failed");
-                    let body: Value = json!({
+                    let body = with_build_info(json!({
                         "status": "error",
                         "service": "advanced-auth-api",
                         "redis": "unavailable",
-                    });
+                    }), &state.config.api_source_fingerprint);
                     (StatusCode::SERVICE_UNAVAILABLE, Json(body))
                 }
             }
         }
+    }
+}
+
+fn with_build_info(mut body: Value, source_fingerprint: &str) -> Value {
+    body.as_object_mut()
+        .expect("health payloads must be JSON objects")
+        .insert(
+            "build".to_string(),
+            json!({
+                "source_fingerprint": source_fingerprint,
+            }),
+        );
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_payload_preserves_existing_fields_and_adds_fingerprint() {
+        let body = with_build_info(
+            json!({
+                "status": "ok",
+                "service": "advanced-auth-api",
+            }),
+            &"a".repeat(64),
+        );
+
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "advanced-auth-api");
+        assert_eq!(body["build"]["source_fingerprint"], "a".repeat(64));
     }
 }

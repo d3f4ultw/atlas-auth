@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# The manifest is intentionally limited to the files copied into or used by
+# Containerfile.api. It contains content hashes only, so mtimes, absolute
+# paths, generated output, and runtime configuration cannot affect it.
+readonly FINGERPRINT_SCHEMA="atlas-api-source-fingerprint:v1"
+readonly ROOT="$(cd -- "${1:-.}" && pwd -P)"
+
+if [[ "$#" -gt 1 ]]; then
+  echo "usage: $0 [repository-root]" >&2
+  exit 2
+fi
+
+cd -- "$ROOT"
+
+required_files=(
+  "Containerfile.api"
+  "scripts/api-source-fingerprint"
+  "apps/api/Cargo.toml"
+  "apps/api/Cargo.lock"
+)
+
+for path in "${required_files[@]}"; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "required fingerprint input is not a regular file: $path" >&2
+    exit 1
+  fi
+done
+
+manifest_dir="$(mktemp -d)"
+manifest_file="$manifest_dir/manifest"
+trap 'rm -rf -- "$manifest_dir"' EXIT
+
+{
+  printf '%s\0' "${required_files[@]}"
+  find apps/api/src apps/api/migrations -type f ! -type l -print0
+} | LC_ALL=C sort -z > "$manifest_dir/paths"
+
+printf '%s\0' "$FINGERPRINT_SCHEMA" > "$manifest_file"
+
+while IFS= read -r -d '' path; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "fingerprint input is not a regular file: $path" >&2
+    exit 1
+  fi
+
+  digest="$(sha256sum -- "$path")"
+  digest="${digest%% *}"
+  printf '%s\0%s\n' "$path" "$digest" >> "$manifest_file"
+done < "$manifest_dir/paths"
+
+sha256sum -- "$manifest_file" | cut -d ' ' -f 1

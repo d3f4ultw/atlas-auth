@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+import { resolveAppLogo } from '~/utils/app-logo'
 
 definePageMeta({
   layout: 'authenticated',
@@ -7,6 +8,8 @@ definePageMeta({
 })
 
 const { data, status } = useAuth()
+const runtimeConfig = useRuntimeConfig()
+const appLogo = resolveAppLogo(runtimeConfig.public.appLogo)
 const { profile, error: profileError } = useProfile()
 const { handleSessionLoss } = useAuthSessionLoss()
 
@@ -27,7 +30,7 @@ const greeting = computed(() => {
 <template>
   <div class="space-y-6">
     <div class="flex items-center gap-3">
-      <NuxtImg src="/logo.svg" alt="Logo" class="size-8 rounded-lg" />
+      <NuxtImg v-if="appLogo" :src="appLogo" :alt="runtimeConfig.public.appName" class="size-8 rounded-lg" />
       <h1 class="text-2xl font-semibold text-default">
         Dashboard
       </h1>

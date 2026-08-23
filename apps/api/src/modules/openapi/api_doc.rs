@@ -9,7 +9,7 @@ use utoipa::{Modify, OpenApi};
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "AdvancedAuth API",
+        title = "Application API",
         description = "Production-grade authentication API with JWT, OAuth, 2FA, and security audit logging.",
         version = "1.0.0",
     ),

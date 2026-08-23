@@ -14,7 +14,7 @@ test('withTokenRefresh uses the shared coordinator and keeps per-request session
 
   assert.match(source, /import\s*\{\s*coordinateRefresh\s*\}\s*from\s*'\.\/refresh-coordinator'/)
   assert.match(source, /const tokens = await coordinateRefresh\(event, session\)/)
-  assert.match(source, /await createBffSession\(/)
+  assert.match(source, /await finalizeBffSession\(/)
   assert.match(source, /return operation\(tokens\.accessToken\)/)
   assert.doesNotMatch(source, /callAuthServer\(event, '\/auth\/refresh'/)
 })
@@ -24,7 +24,7 @@ test('explicit auth refresh uses the same coordinator and emits its own BFF sess
 
   assert.match(source, /import\s*\{\s*coordinateRefresh\s*\}\s*from\s*'~\/server\/utils\/refresh-coordinator'/)
   assert.match(source, /const tokens = await coordinateRefresh\(event, session\)/)
-  assert.match(source, /await createBffSession\(event, /)
+  assert.match(source, /await finalizeBffSession\(event, /)
   assert.doesNotMatch(source, /callAuthServer\(event, '\/auth\/refresh'/)
 })
 

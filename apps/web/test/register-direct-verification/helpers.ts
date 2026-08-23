@@ -7,8 +7,6 @@ import {
 } from '../logout-session-sync/helpers'
 import { isRegisterResponse } from '../../server/utils/auth-validators'
 
-const CHALLENGE_COOKIE_NAME = 'advanced-auth.challenge-token'
-
 export interface CookieCall {
   readonly name: string
   readonly value: string
@@ -22,6 +20,10 @@ interface RegisterResponseFixture {
 
 interface RegisterCallOptions {
   readonly validate?: (value: unknown) => boolean
+}
+
+export interface RegisterRouteHarnessOptions {
+  readonly challengeCookieName: string
 }
 
 export interface RegisterAuthCall {
@@ -62,7 +64,9 @@ function evaluateSnippet<T>(snippet: string, scope: Readonly<Record<string, unkn
 export function buildRegisterRouteHarness(
   response: RegisterResponseFixture,
   cookieHeader?: string,
+  options?: RegisterRouteHarnessOptions,
 ): RegisterRouteHarness {
+  const challengeCookieName = options?.challengeCookieName ?? 'test-product.challenge-token'
   const snippet = transpileTs(
     extractFunctionBody(readWebSource('server/api/bff/auth/register.post.ts'), 'async (event) =>'),
   )
@@ -84,7 +88,7 @@ export function buildRegisterRouteHarness(
     EMAIL_RE: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
     PASSWORD_MIN_LENGTH: 8,
     NAME_MAX_LENGTH: 100,
-    callAuthServer: async (path: string, options: RegisterCallOptions): Promise<RegisterResponseFixture> => {
+    callAuthServer: async (_target: FakeH3Event, path: string, options: RegisterCallOptions): Promise<RegisterResponseFixture> => {
       authCalls.push({ path, options })
       if (!options.validate?.(response)) {
         throw new Error('fixture rejected by the route validator')
@@ -99,7 +103,7 @@ export function buildRegisterRouteHarness(
         path: '/',
         maxAge: 900,
       } as const
-      const call = { name: CHALLENGE_COOKIE_NAME, value: token, options }
+      const call = { name: challengeCookieName, value: token, options }
       setCookies.push(call)
       setCookieHeaders.push(serializeCookie(call.name, call.value, call.options))
     },
@@ -111,7 +115,7 @@ export function buildRegisterRouteHarness(
         path: '/',
         maxAge: 0,
       } as const
-      const call = { name: CHALLENGE_COOKIE_NAME, value: '', options }
+      const call = { name: challengeCookieName, value: '', options }
       clearCookies.push(call)
       clearCookieHeaders.push(serializeCookie(call.name, call.value, call.options))
     },

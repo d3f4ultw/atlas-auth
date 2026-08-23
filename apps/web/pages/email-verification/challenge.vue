@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
 
 import type { VerifyEmailResponse, ResendEmailResponse } from '~/composables/useWebAuth'
 
@@ -24,6 +25,8 @@ definePageMeta({
 
 const { verifyEmailVerification, resendEmailVerification } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
+const runtimeConfig = useRuntimeConfig()
+const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 const route = useRoute()
 
@@ -103,7 +106,7 @@ const resendCooldownLabel = computed(() => {
 })
 
 onBeforeUnmount(() => {
-  if (resendCooldownTimer) clearInterval(resendCooldownTimer)
+  stopResendCooldown()
 })
 
 async function applyChallengeBootstrap(response: unknown): Promise<void> {
@@ -158,9 +161,11 @@ else {
   await applyChallengeBootstrap(challengeBootstrap.value)
 }
 
-if (import.meta.client && bootstrapState.value === 'valid' && route.query.codeSent === '1') {
-  startResendCooldown(RESEND_COOLDOWN_SECONDS)
-}
+onMounted(() => {
+  if (bootstrapState.value === 'valid' && route.query.codeSent === '1') {
+    startResendCooldown(RESEND_COOLDOWN_SECONDS)
+  }
+})
 
 const errorMessages: Record<string, string> = {
   VALIDATION_ERROR: t('auth.emailVerification.errors.invalidCode'),
@@ -312,7 +317,7 @@ async function onSubmit() {
       // `nuxt.config.ts`, so this explicit refresh is required.
       await refreshAuth()
 
-      await navigateTo('/dashboard')
+      await navigateTo(postAuthRoute)
       return
     }
 

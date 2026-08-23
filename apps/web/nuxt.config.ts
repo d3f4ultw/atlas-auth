@@ -92,6 +92,9 @@ export default defineNuxtConfig({
     // `faviconUrl`; neither key is exposed through `runtimeConfig.public`.
     faviconFile: '',
     faviconUrl: '',
+    // Server-only challenge-cookie namespace. The active value is supplied
+    // at runtime through NUXT_AUTH_CHALLENGE_COOKIE_NAME.
+    authChallengeCookieName: '',
     // Server-only values. In production, Nuxt ONLY applies runtime overrides
     // from `NUXT_`-prefixed environment variables that match these keys
     // (camelCase -> UPPER_SNAKE): NUXT_AUTH_SERVER_BASE_URL, NUXT_SECRET,
@@ -115,9 +118,11 @@ export default defineNuxtConfig({
     trustedIngressCidrs: clientIpRuntimeConfig.trustedIngressCidrs,
     // Public values are exposed to the browser.
     public: {
-      appName: process.env.NUXT_PUBLIC_APP_NAME || 'AdvancedAuth',
+      appName: process.env.NUXT_PUBLIC_APP_NAME || 'Application',
+      appLogo: '',
       appTagline: process.env.NUXT_PUBLIC_APP_TAGLINE || '',
       webUrl: process.env.NUXT_PUBLIC_WEB_URL || 'http://localhost:3001',
+      postAuthRoute: '',
       turnstileSiteKey: process.env.NUXT_PUBLIC_TURNSTILE_SITE_KEY || '',
     },
   },

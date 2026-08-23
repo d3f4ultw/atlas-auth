@@ -57,7 +57,7 @@ test('live-session failures preserve refresh, hard-loss, and transient error bou
   assert.match(helper, /BffErrorCode\.UPSTREAM_AUTH_ERROR, 503/)
   assert.match(helper, /BffErrorCode\.SESSION_REVOKED/)
   assert.match(refresh, /coordinateRefresh\(event, session\)/)
-  assert.match(refresh, /createBffSession\(/)
+  assert.match(refresh, /finalizeBffSession\(/)
   assert.match(refresh, /clearBffSession\(event\)/)
   assert.match(refresh, /REFRESH_TOKEN_EXPIRED/)
   assert.match(refresh, /REFRESH_REUSE_DETECTED/)

@@ -2,6 +2,7 @@
 import type { Verify2faResponse } from '~/composables/useWebAuth'
 import { clearTwoFactorStatus, type TwoFactorStatus } from '~/composables/useSecurity'
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
 
 definePageMeta({
   layout: 'auth',
@@ -10,6 +11,8 @@ definePageMeta({
 const { verify2fa } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const { status: twoFactorStatus } = useSecurity({ immediate: false })
+const runtimeConfig = useRuntimeConfig()
+const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 
 type ChallengeMode = 'authenticator' | 'recovery'
@@ -214,7 +217,7 @@ async function onSubmit() {
         credentials: 'same-origin',
       })
 
-      await navigateTo('/dashboard')
+      await navigateTo(postAuthRoute)
       return
     }
 

@@ -30,6 +30,10 @@ pub const DEFAULT_APP_HOST: &str = "127.0.0.1";
 pub const DEFAULT_APP_PORT: u16 = 3000;
 /// Default runtime environment used when `APP_ENV` is not set.
 pub const DEFAULT_APP_ENV: &str = "development";
+/// Neutral API identity used in OpenAPI metadata when `API_NAME` is not set.
+pub const DEFAULT_API_NAME: &str = "Application";
+/// Development fallback used when the API is launched outside its image.
+pub const DEFAULT_API_SOURCE_FINGERPRINT: &str = "unknown";
 /// Default CORS allow-list used when `CORS_ALLOWED_ORIGINS` is not set.
 pub const DEFAULT_CORS_ALLOWED_ORIGINS: &str = "http://localhost:3001";
 
@@ -47,6 +51,8 @@ pub const DEFAULT_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5
 pub const ENV_APP_HOST: &str = "APP_HOST";
 pub const ENV_APP_PORT: &str = "APP_PORT";
 pub const ENV_APP_ENV: &str = "APP_ENV";
+pub const ENV_API_NAME: &str = "API_NAME";
+pub const ENV_API_SOURCE_FINGERPRINT: &str = "API_SOURCE_FINGERPRINT";
 pub const ENV_CORS_ALLOWED_ORIGINS: &str = "CORS_ALLOWED_ORIGINS";
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
 pub const ENV_JWT_ACCESS_SECRET: &str = "JWT_ACCESS_SECRET";
@@ -126,7 +132,7 @@ pub const DEFAULT_TOTP_ENCRYPTION_KEY: &str = "";
 /// Default TOTP challenge TTL in seconds (300 = 5 minutes).
 pub const DEFAULT_TOTP_CHALLENGE_TTL_SECONDS: i64 = 300;
 /// Default TOTP issuer shown in authenticator apps.
-pub const DEFAULT_TOTP_ISSUER: &str = "AdvancedAuth";
+pub const DEFAULT_TOTP_ISSUER: &str = "Application";
 
 /// Default OpenAPI enabled flag — enabled by default so /api-docs/openapi.json
 /// and /docs are available in development and staging.
@@ -169,6 +175,11 @@ pub struct AppConfig {
     pub app_port: u16,
     /// Runtime environment name (`development` | `staging` | `production`).
     pub app_env: String,
+    /// API identity used in generated OpenAPI metadata.
+    pub api_name: String,
+    /// SHA-256 fingerprint of the API source/build inputs embedded in the image.
+    /// `unknown` is allowed for local development but rejected in production.
+    pub api_source_fingerprint: String,
     /// Comma-separated CORS allow-list. Parsed in `build_app` and turned
     /// into a real `CorsLayer` so multiple origins can be configured
     /// without code changes.
@@ -276,6 +287,8 @@ impl AppConfig {
             app_host: read_string(ENV_APP_HOST, DEFAULT_APP_HOST.to_string())?,
             app_port: read_u16(ENV_APP_PORT, DEFAULT_APP_PORT)?,
             app_env,
+            api_name: read_string(ENV_API_NAME, DEFAULT_API_NAME.to_string())?,
+            api_source_fingerprint: read_api_source_fingerprint()?,
             cors_allowed_origins: read_string(
                 ENV_CORS_ALLOWED_ORIGINS,
                 DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
@@ -369,6 +382,19 @@ impl AppConfig {
             return Ok(());
         }
 
+        if self.api_source_fingerprint == DEFAULT_API_SOURCE_FINGERPRINT {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_API_SOURCE_FINGERPRINT,
+                reason: "must be a verified build fingerprint in production".to_string(),
+            });
+        }
+        if !is_valid_api_source_fingerprint(&self.api_source_fingerprint) {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_API_SOURCE_FINGERPRINT,
+                reason: "must be a 64-character lowercase SHA-256 fingerprint".to_string(),
+            });
+        }
+
         if self.jwt_access_secret.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 var: ENV_JWT_ACCESS_SECRET,
@@ -444,6 +470,8 @@ impl Default for AppConfig {
             app_host: DEFAULT_APP_HOST.to_string(),
             app_port: DEFAULT_APP_PORT,
             app_env: DEFAULT_APP_ENV.to_string(),
+            api_name: DEFAULT_API_NAME.to_string(),
+            api_source_fingerprint: DEFAULT_API_SOURCE_FINGERPRINT.to_string(),
             cors_allowed_origins: DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
             database_url: DEFAULT_DATABASE_URL.to_string(),
             jwt_access_secret: DEFAULT_JWT_ACCESS_SECRET.to_string(),
@@ -520,6 +548,29 @@ fn read_string(var: &'static str, default: String) -> Result<String, ConfigError
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
     }
+}
+
+fn read_api_source_fingerprint() -> Result<String, ConfigError> {
+    let value = read_string(
+        ENV_API_SOURCE_FINGERPRINT,
+        DEFAULT_API_SOURCE_FINGERPRINT.to_string(),
+    )?;
+
+    if value == DEFAULT_API_SOURCE_FINGERPRINT || is_valid_api_source_fingerprint(&value) {
+        return Ok(value);
+    }
+
+    Err(ConfigError::InvalidValue {
+        var: ENV_API_SOURCE_FINGERPRINT,
+        reason: "must be unknown or a 64-character lowercase SHA-256 fingerprint".to_string(),
+    })
+}
+
+fn is_valid_api_source_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn read_client_ip_config(app_env: &str) -> Result<ClientIpConfig, ConfigError> {
@@ -859,6 +910,12 @@ mod tests {
     }
 
     #[test]
+    fn default_api_name_is_neutral() {
+        let config = AppConfig::default();
+        assert_eq!(config.api_name, DEFAULT_API_NAME);
+    }
+
+    #[test]
     fn totp_config_via_env() {
         std::env::set_var("__TEST_TOTP_KEY", "super-secret-encryption-key-32b!");
         std::env::set_var("__TEST_TOTP_TTL", "600");
@@ -878,6 +935,44 @@ mod tests {
     }
 
     #[test]
+    fn api_name_via_env() {
+        std::env::set_var("__TEST_API_NAME", "New Product");
+        let result = read_string("__TEST_API_NAME", DEFAULT_API_NAME.to_string());
+        std::env::remove_var("__TEST_API_NAME");
+
+        assert_eq!(result.unwrap(), "New Product");
+    }
+
+    #[test]
+    fn api_source_fingerprint_defaults_to_unknown() {
+        let config = AppConfig::default();
+        let mut production_config = valid_production_config();
+        production_config.api_source_fingerprint = DEFAULT_API_SOURCE_FINGERPRINT.to_string();
+
+        assert_eq!(config.api_source_fingerprint, DEFAULT_API_SOURCE_FINGERPRINT);
+        assert_invalid_value_for(production_config, ENV_API_SOURCE_FINGERPRINT);
+    }
+
+    #[test]
+    fn api_source_fingerprint_accepts_lowercase_sha256() {
+        let fingerprint = "a".repeat(64);
+
+        assert!(is_valid_api_source_fingerprint(&fingerprint));
+    }
+
+    #[test]
+    fn api_source_fingerprint_rejects_malformed_values() {
+        for value in vec![
+            String::new(),
+            "A".repeat(64),
+            "z".repeat(64),
+            "a".repeat(63),
+        ] {
+            assert!(!is_valid_api_source_fingerprint(&value));
+        }
+    }
+
+    #[test]
     fn totp_encryption_key_empty_allowed() {
         // The encryption key defaults to empty and is NOT validated at boot.
         let result = read_string(
@@ -892,6 +987,7 @@ mod tests {
         AppConfig {
             app_env: "production".to_string(),
             jwt_access_secret: "a".repeat(32),
+            api_source_fingerprint: "b".repeat(64),
             totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string(),
             client_ip: ClientIpConfig::trusted_header(vec![IpCidr::parse("10.0.0.0/8").unwrap()]),
