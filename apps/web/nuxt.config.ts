@@ -88,10 +88,6 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
-    // Server-only favicon sources. `faviconFile` takes precedence over
-    // `faviconUrl`; neither key is exposed through `runtimeConfig.public`.
-    faviconFile: '',
-    faviconUrl: '',
     // Server-only challenge-cookie namespace. The active value is supplied
     // at runtime through NUXT_AUTH_CHALLENGE_COOKIE_NAME.
     authChallengeCookieName: '',

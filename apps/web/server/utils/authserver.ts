@@ -208,7 +208,7 @@ interface ParsedSetCookie {
 }
 
 function parseSetCookie(cookie: string): ParsedSetCookie | undefined {
-  const firstPair = cookie.split(';', 1)[0]
+  const [firstPair = ''] = cookie.split(';', 1)
   const separator = firstPair.indexOf('=')
   if (separator <= 0) return undefined
 
