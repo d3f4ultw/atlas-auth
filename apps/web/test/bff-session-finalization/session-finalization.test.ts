@@ -186,6 +186,9 @@ test('Auth.js session-cookie matcher fails closed for missing, empty, deleted, a
   process.env.AUTH_ORIGIN = 'http://localhost:3001/api/auth'
   try {
     const hasSession = buildSessionCookieMatcher()
+    for (const malformedCookie of ['', 'malformed', '=value', 'name=']) {
+      assert.equal(hasSession([malformedCookie]), false, `malformed cookie accepted: ${JSON.stringify(malformedCookie)}`)
+    }
     assert.equal(hasSession(['next-auth.csrf-token=csrf; Path=/']), false)
     assert.equal(hasSession(['next-auth.session-token=; Max-Age=0; Path=/']), false)
     assert.equal(hasSession(['next-auth.session-token.1=chunk-b; Path=/']), false)

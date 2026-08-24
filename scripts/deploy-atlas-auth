@@ -29,7 +29,6 @@ source "$DEPLOYMENT_ENV_FILE"
 set +a
 
 COMPOSE_FILE="${DEPLOYMENT_COMPOSE_FILE:-compose.yaml}"
-FAVICON_COMPOSE_FILE="${DEPLOYMENT_FAVICON_COMPOSE_FILE:-compose.favicon.yaml}"
 
 cd "$APP_DIR"
 
@@ -61,27 +60,14 @@ if [[ ! "$DEPLOYMENT_WEB_HOST_PORT" =~ ^[0-9]+$ ]] || (( DEPLOYMENT_WEB_HOST_POR
   exit 1
 fi
 
-if [[ -n "${DEPLOYMENT_FAVICON_HOST_PATH:-}" ]]; then
-  require_value DEPLOYMENT_FAVICON_CONTAINER_PATH
-  if [[ ! -f "$DEPLOYMENT_FAVICON_HOST_PATH" ]]; then
-    echo "Configured favicon source is not a regular file: $DEPLOYMENT_FAVICON_HOST_PATH" >&2
-    exit 1
-  fi
-  if [[ ! -f "$FAVICON_COMPOSE_FILE" ]]; then
-    echo "Favicon override file not found: $FAVICON_COMPOSE_FILE" >&2
-    exit 1
-  fi
-fi
-
 COMPOSE_ARGS=(
   --env-file "$DEPLOYMENT_ENV_FILE"
   -p "$DEPLOYMENT_PROJECT_NAME"
   -f "$COMPOSE_FILE"
 )
 
-if [[ -n "${DEPLOYMENT_FAVICON_HOST_PATH:-}" ]]; then
-  COMPOSE_ARGS+=( -f "$FAVICON_COMPOSE_FILE" )
-fi
+WEB_ROLLBACK_TAG=""
+API_ROLLBACK_TAG=""
 
 compose() {
   podman-compose "${COMPOSE_ARGS[@]}" "$@"
@@ -109,24 +95,55 @@ compute_api_source_fingerprint() {
 }
 
 preserve_web_rollback() {
-  local rollback_tag="${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX}-$(date -u +%Y%m%d%H%M%S)"
+  WEB_ROLLBACK_TAG="${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX}-$(date -u +%Y%m%d%H%M%S)"
 
   podman tag \
     "$DEPLOYMENT_WEB_IMAGE" \
-    "$rollback_tag"
+    "$WEB_ROLLBACK_TAG"
 
-  echo "Preserved current web image as $rollback_tag"
+  echo "Preserved current web image as $WEB_ROLLBACK_TAG"
 }
 
 preserve_api_rollback() {
   local image_prefix="${DEPLOYMENT_API_IMAGE%:*}"
-  local rollback_tag="${image_prefix}:rollback-$(date -u +%Y%m%d%H%M%S)"
+  API_ROLLBACK_TAG="${image_prefix}:rollback-$(date -u +%Y%m%d%H%M%S)"
 
   podman tag \
     "$DEPLOYMENT_API_IMAGE" \
-    "$rollback_tag"
+    "$API_ROLLBACK_TAG"
 
-  echo "Preserved current API image as $rollback_tag"
+  echo "Preserved current API image as $API_ROLLBACK_TAG"
+}
+
+prune_old_rollback_tags() {
+  local repository="$1"
+  local retained_tag="$2"
+  local image_ref tag image_id
+
+  if [[ -z "$retained_tag" ]] || ! podman image exists "$retained_tag"; then
+    echo "Cannot prune rollback tags: retained tag is missing: $retained_tag" >&2
+    return 1
+  fi
+
+  local running_image_ids
+  running_image_ids="$(podman ps --format '{{.ImageID}}')"
+
+  while IFS=$'\t' read -r image_ref tag image_id; do
+    [[ "$tag" == rollback* ]] || continue
+    [[ "$image_ref:$tag" == "$retained_tag" ]] && continue
+
+    if grep -q "^${image_id}" <<< "$running_image_ids"; then
+      echo "Retaining running rollback image $image_ref:$tag ($image_id)" >&2
+      continue
+    fi
+
+    if podman image exists "$image_ref:$tag"; then
+      podman untag "$image_ref:$tag"
+      echo "Removed historical rollback tag $image_ref:$tag"
+    fi
+  done < <(podman image ls --all \
+    --format '{{.Repository}}\t{{.Tag}}\t{{.ID}}' \
+    "$repository")
 }
 
 show_logs() {
@@ -280,6 +297,12 @@ deploy_web() {
     up -d --no-build --no-deps --force-recreate web
 
   wait_for_web
+
+  if ! prune_old_rollback_tags \
+    "${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX%:*}" \
+    "$WEB_ROLLBACK_TAG"; then
+    echo "Web rollback retention cleanup requires manual review" >&2
+  fi
 }
 
 deploy_api() {
@@ -296,6 +319,12 @@ deploy_api() {
   check_api_endpoint /api/health/db
   wait_for_web
   inspect_api_logs
+
+  if ! prune_old_rollback_tags \
+    "${DEPLOYMENT_API_IMAGE%:*}" \
+    "$API_ROLLBACK_TAG"; then
+    echo "API rollback retention cleanup requires manual review" >&2
+  fi
 }
 
 deploy_all() {
@@ -321,6 +350,18 @@ deploy_all() {
     up -d --no-build --no-deps --force-recreate web
 
   wait_for_web
+
+  if ! prune_old_rollback_tags \
+    "${DEPLOYMENT_API_IMAGE%:*}" \
+    "$API_ROLLBACK_TAG"; then
+    echo "API rollback retention cleanup requires manual review" >&2
+  fi
+
+  if ! prune_old_rollback_tags \
+    "${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX%:*}" \
+    "$WEB_ROLLBACK_TAG"; then
+    echo "Web rollback retention cleanup requires manual review" >&2
+  fi
 }
 
 case "$TARGET" in
