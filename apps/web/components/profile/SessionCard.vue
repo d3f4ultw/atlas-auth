@@ -38,9 +38,9 @@ const displayBrowser = computed(() =>
 )
 
 const sessionCardUi = {
-  root: '!bg-surface !border !border-border-subtle !rounded-[var(--radius-card)]',
-  header: 'px-4 py-2 sm:px-5 !bg-black',
-  body: 'px-4 py-2.5 sm:px-5',
+  root: '!bg-surface !border-0 !ring-1 !ring-card !rounded-[var(--radius-card)] !divide-y-0',
+  header: 'px-4 py-2 sm:px-5 !bg-[var(--color-session-header)] !border-b !border-[var(--color-session-divider)]',
+  body: 'px-4 py-2.5 sm:px-5 !bg-surface',
   footer: 'px-4 py-2 sm:px-5 !border-t-0',
 }
 </script>
@@ -87,7 +87,7 @@ const sessionCardUi = {
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-globe" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.browser') }}: <span class="text-default">{{ displayBrowser }}</span>
+          {{ t('profile.sessions.browser') }}: <span class="text-default font-semibold">{{ displayBrowser }}</span>
           <span class="px-1.5 text-foreground-subtle">·</span>
           <span :title="meta.ipTitle">{{ t('profile.sessions.ipAddress') }}: {{ meta.ipDisplay }}</span>
         </span>
@@ -96,16 +96,16 @@ const sessionCardUi = {
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-clock" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.login') }}: <span class="text-default">{{ meta.loginAt }}</span>
+          {{ t('profile.sessions.login') }}: <span class="text-default font-semibold">{{ meta.loginAt }}</span>
           <span class="px-1.5 text-foreground-subtle">·</span>
-          <span>{{ t('profile.sessions.lastSeen') }}: <span class="text-default">{{ meta.lastSeen }}</span></span>
+          <span>{{ t('profile.sessions.lastSeen') }}: <span class="text-default font-semibold">{{ meta.lastSeen }}</span></span>
         </span>
       </div>
 
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-clock-alert" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.expires') }}: <span class="text-default">{{ meta.expiresAt }}</span>
+          {{ t('profile.sessions.expires') }}: <span class="text-default font-semibold">{{ meta.expiresAt }}</span>
         </span>
       </div>
     </dl>

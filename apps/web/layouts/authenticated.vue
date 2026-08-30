@@ -7,6 +7,7 @@ const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
 const { refresh } = useAuth()
 const { preferences, error: preferencesError } = usePreferences()
+const colorMode = useColorMode()
 const { handleSessionLoss } = useAuthSessionLoss()
 const { locale, setLocale } = useI18n()
 const collapsed = ref(false)
@@ -26,9 +27,30 @@ onMounted(() => {
   mounted.value = true
 })
 
+type ThemePreference = 'system' | 'light' | 'dark'
+
+function normalizeThemePreference(value: unknown): ThemePreference | null {
+  return value === 'system' || value === 'light' || value === 'dark'
+    ? value
+    : null
+}
+
+// Account preference is the authenticated source of truth once preferences
+// have loaded. Until then, preserve the SSR/browser color-mode preference
+// instead of replacing it with a different default.
+const accountTheme = computed(() => normalizeThemePreference(preferences.value?.theme))
+
+watch(accountTheme, (theme) => {
+  if (!theme) return
+
+  if (colorMode.preference !== theme) {
+    colorMode.preference = theme
+  }
+}, { immediate: true })
+
 async function restoreMobileFocus(shouldRestore: boolean): Promise<void> {
   if (!shouldRestore || !import.meta.client) return
-  if (window.matchMedia('(min-width: 1024px)').matches) return
+  if (window.matchMedia('(min-width: 1200px)').matches) return
 
   await nextTick()
   if (!mobileOpen.value && mobileMenuButton.value) {
@@ -77,9 +99,9 @@ const DOCUMENT_TITLES: Record<string, string> = {
 }
 const documentTitle = computed(() => DOCUMENT_TITLES[route.path])
 
-useHead({
-  title: documentTitle,
-})
+useHead(() => ({
+  title: documentTitle.value,
+}))
 
 const pageTitle = computed(() => PAGE_TITLES[route.path] ?? runtimeConfig.public.appName)
 const isProfileSectionRoute = computed(() => route.path.startsWith('/profile/'))
@@ -118,7 +140,7 @@ const getProfileSettingsNavigation = (): HTMLElement | null => {
     return null
   }
 
-  if (!window.matchMedia('(max-width: 63.999rem)').matches) {
+  if (!window.matchMedia('(max-width: 74.999rem)').matches) {
     return null
   }
 
@@ -315,13 +337,13 @@ function openMobileSidebar(): void {
               color="neutral"
               variant="ghost"
               square
-              class="min-h-11 min-w-11 lg:hidden"
+              class="min-h-11 min-w-11 desktop:hidden"
               aria-label="Open navigation menu"
               @click="openMobileSidebar"
             />
             <UDashboardSidebarCollapse
               :icon="sidebarCollapseIcon"
-              class="hidden lg:flex"
+              class="hidden desktop:flex"
               color="neutral"
               variant="ghost"
               aria-label="Toggle navigation"
@@ -331,9 +353,9 @@ function openMobileSidebar(): void {
 
         <div
           v-if="isProfileSectionRoute"
-          class="profile-settings-nav border-b border-border max-lg:border-b-0 bg-background"
+          class="profile-settings-nav border-b border-border max-desktop:border-b-0 desktop:hidden bg-background"
         >
-          <div class="px-4 max-lg:min-w-0 lg:px-8">
+          <div class="px-4 max-desktop:min-w-0 desktop:px-8">
             <UNavigationMenu
               :items="settingsNavigationItems"
               orientation="horizontal"
@@ -341,12 +363,12 @@ function openMobileSidebar(): void {
               highlight-color="primary"
               class="w-full overflow-x-auto"
               :ui="{
-                root: 'mobile-profile-settings-menu max-lg:w-full max-lg:min-w-0 max-lg:max-w-full max-lg:flex-1 max-lg:basis-0 max-lg:overflow-x-auto max-lg:overflow-y-hidden max-lg:overscroll-x-contain max-lg:touch-pan-x',
-                list: 'mobile-profile-settings-list max-lg:flex max-lg:w-max max-lg:min-w-max max-lg:items-center max-lg:justify-start max-lg:gap-0',
-                item: 'mobile-profile-settings-item max-lg:w-[134px] max-lg:min-w-[134px] max-lg:max-w-[134px] max-lg:flex-[0_0_134px] max-lg:py-0',
-                link: 'mobile-profile-settings-link max-lg:relative max-lg:flex max-lg:!h-[42px] max-lg:!w-[134px] max-lg:!min-w-[134px] max-lg:!max-w-[134px] max-lg:!flex-[0_0_134px] max-lg:!flex-row max-lg:!items-center max-lg:!justify-center max-lg:!gap-[6px] max-lg:!px-0 max-lg:py-0 max-lg:whitespace-nowrap',
-                linkLeadingIcon: 'mobile-profile-settings-icon max-lg:size-5 max-lg:flex-[0_0_20px] max-lg:m-0 max-lg:shrink-0',
-                linkLabel: 'mobile-profile-settings-label max-lg:!static max-lg:!flex-[0_0_auto] max-lg:!w-auto max-lg:!min-w-0 max-lg:!max-w-none max-lg:!overflow-visible max-lg:!text-clip max-lg:!whitespace-nowrap',
+                root: 'mobile-profile-settings-menu max-desktop:w-full max-desktop:min-w-0 max-desktop:max-w-full max-desktop:flex-1 max-desktop:basis-0 max-desktop:overflow-x-auto max-desktop:overflow-y-hidden max-desktop:overscroll-x-contain max-desktop:touch-pan-x',
+                list: 'mobile-profile-settings-list max-desktop:flex max-desktop:w-max max-desktop:min-w-max max-desktop:items-center max-desktop:justify-start max-desktop:gap-0',
+                item: 'mobile-profile-settings-item max-desktop:w-[134px] max-desktop:min-w-[134px] max-desktop:max-w-[134px] max-desktop:flex-[0_0_134px] max-desktop:py-0',
+                link: 'mobile-profile-settings-link max-desktop:relative max-desktop:flex max-desktop:!h-[42px] max-desktop:!w-[134px] max-desktop:!min-w-[134px] max-desktop:!max-w-[134px] max-desktop:!flex-[0_0_134px] max-desktop:!flex-row max-desktop:!items-center max-desktop:!justify-center max-desktop:!gap-[6px] max-desktop:!px-0 max-desktop:py-0 max-desktop:whitespace-nowrap',
+                linkLeadingIcon: 'mobile-profile-settings-icon max-desktop:size-5 max-desktop:flex-[0_0_20px] max-desktop:m-0 max-desktop:shrink-0',
+                linkLabel: 'mobile-profile-settings-label max-desktop:!static max-desktop:!flex-[0_0_auto] max-desktop:!w-auto max-desktop:!min-w-0 max-desktop:!max-w-none max-desktop:!overflow-visible max-desktop:!text-clip max-desktop:!whitespace-nowrap',
               }"
               aria-label="Profile settings"
             />
@@ -355,7 +377,7 @@ function openMobileSidebar(): void {
       </template>
 
       <template #body>
-        <div class="mx-auto w-full max-w-6xl px-4 py-6 lg:px-8 lg:py-8">
+        <div class="mx-auto w-full max-w-6xl px-4 py-6 desktop:px-8 desktop:py-8">
           <slot />
         </div>
       </template>
@@ -370,14 +392,559 @@ function openMobileSidebar(): void {
   background-color: var(--color-background);
 }
 
+html.dark .nav-sidebar {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  isolation: auto;
+  color: var(--color-foreground);
+  background-color: var(--color-background);
+  background-image: none;
+  border: 0;
+  border-right: 1px solid var(--color-border-subtle);
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .profile-settings-nav {
   min-width: 0;
+}
+
+@media (min-width: 75rem) {
+  html.light:not(.dark) .app-dashboard :deep(.nav-sidebar) {
+    --atlas-light-dashboard-hover: #dce1e7;
+    --atlas-light-profile-hover: #d1d7de;
+    --atlas-light-nav-selected: #c5cdd6;
+    --atlas-light-nav-text: #56616d;
+    --atlas-light-nav-text-hover: #25282d;
+    --atlas-light-nav-icon: #66717d;
+    --atlas-light-nav-accent: #be123c;
+    --atlas-light-nav-focus: rgb(190 18 60 / 0.25);
+    --atlas-nav-transition: 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    --desktop-highlight-width: 154px;
+  }
+
+  /* Shared desktop row geometry. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar a[href="/dashboard"]),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar button[data-slot="link"][aria-expanded]),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]
+    ) {
+    min-height: 42px !important;
+    height: 42px !important;
+    padding: 10px 12px !important;
+    gap: 6px !important;
+
+    font-size: 14px !important;
+    font-weight: 500 !important;
+    line-height: 20px !important;
+
+    border: 0 !important;
+    box-shadow: none !important;
+
+    transition:
+      background-color var(--atlas-nav-transition),
+      color var(--atlas-nav-transition),
+      box-shadow var(--atlas-nav-transition) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar .iconify) {
+    width: 20px !important;
+    height: 20px !important;
+
+    transition: color var(--atlas-nav-transition) !important;
+  }
+
+  /* Dashboard base state. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar a[href="/dashboard"]) {
+    width: 100% !important;
+
+    color: var(--atlas-light-nav-text) !important;
+    background: transparent !important;
+
+    border: 0 !important;
+    border-radius: 12px !important;
+    box-shadow: none !important;
+  }
+
+  /* Dashboard does not use the Nuxt UI background pseudo-elements. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar a[href="/dashboard"]::before),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar a[href="/dashboard"]::after) {
+    content: none !important;
+    display: none !important;
+
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"]
+        [data-slot="linkLeadingIcon"]
+    ) {
+    color: var(--atlas-light-nav-icon) !important;
+  }
+
+  /* Inactive Dashboard hover. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"]:not([aria-current="page"]):hover
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+    background-color: var(--atlas-light-dashboard-hover) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"]:not([aria-current="page"]):hover
+        [data-slot="linkLeadingIcon"]
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+  }
+
+  /* Selected Dashboard matches Dark behavior: accent text and icon without a permanent fill. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"][aria-current="page"]
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+    background: transparent !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"][aria-current="page"]
+        [data-slot="linkLeadingIcon"]
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        a[href="/dashboard"][aria-current="page"]:hover
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+    background-color: var(--atlas-light-dashboard-hover) !important;
+  }
+
+  /* Profile disclosure button. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]
+    ) {
+    position: relative !important;
+    isolation: isolate !important;
+
+    width: 100% !important;
+
+    color: var(--atlas-light-nav-text) !important;
+    background: transparent !important;
+
+    border: 0 !important;
+    border-radius: 12px !important;
+    box-shadow: none !important;
+
+    cursor: pointer !important;
+  }
+
+  /* Disable the previous partial-height Profile hover pseudo-element. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]::before
+    ),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]::after
+    ),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]:hover::before
+    ),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]:hover::after
+    ) {
+    content: none !important;
+    display: none !important;
+    position: static !important;
+    inset: auto !important;
+
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    outline: 0 !important;
+    box-shadow: none !important;
+  }
+
+  /* Profile disclosure hover. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]:hover
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+    background-color: var(--atlas-light-profile-hover) !important;
+
+    border: 0 !important;
+    border-radius: 12px !important;
+    box-shadow: none !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]:hover
+        .iconify
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+  }
+
+  /* Profile submenu structure. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+    ) {
+    width: 154px !important;
+    min-width: 154px !important;
+    max-width: 154px !important;
+    gap: 2px !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+    ) {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]
+    ) {
+    position: relative !important;
+    isolation: isolate !important;
+
+    display: flex !important;
+    flex-flow: row nowrap !important;
+    align-items: center !important;
+
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    box-sizing: border-box !important;
+
+    color: var(--atlas-light-nav-text) !important;
+    background: transparent !important;
+
+    border: 0 !important;
+    border-radius: 12px !important;
+    box-shadow: none !important;
+  }
+
+  /* Disable the original Nuxt UI submenu background. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]::before
+    ) {
+    content: none !important;
+    display: none !important;
+
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+
+  /* Permanent secondary-state surface. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]::after
+    ) {
+    content: "" !important;
+    display: block !important;
+    position: absolute !important;
+
+    inset: 3px auto 3px 0 !important;
+    width: var(--desktop-highlight-width) !important;
+    height: auto !important;
+
+    z-index: -1 !important;
+    pointer-events: none !important;
+
+    background-color: transparent !important;
+    border: 0 !important;
+    border-radius: 10px !important;
+    outline: 0 !important;
+    box-shadow: none !important;
+
+    transition:
+      background-color var(--atlas-nav-transition),
+      box-shadow var(--atlas-nav-transition) !important;
+  }
+
+  /* Secondary icon and label geometry. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]
+        [data-slot="childLinkIcon"]
+    ) {
+    display: inline-flex !important;
+    flex: 0 0 20px !important;
+
+    width: 20px !important;
+    height: 20px !important;
+
+    align-items: center !important;
+    justify-content: center !important;
+
+    color: var(--atlas-light-nav-icon) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]
+        [data-slot="childLinkLabel"]
+    ) {
+    display: block !important;
+    flex: 1 1 auto !important;
+
+    min-width: 0 !important;
+    max-width: none !important;
+
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: nowrap !important;
+  }
+
+  /* Inactive Profile submenu hover. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]:not([aria-current="page"]):hover
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+    background: transparent !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]:not([aria-current="page"]):hover::after
+    ) {
+    content: "" !important;
+    display: block !important;
+    background-color: var(--atlas-light-profile-hover) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]:not([aria-current="page"]):hover
+        [data-slot="childLinkIcon"]
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+  }
+
+  /* Selected Profile submenu option. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"][aria-current="page"]
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+    background: transparent !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"][aria-current="page"]::after
+    ) {
+    content: "" !important;
+    display: block !important;
+    background-color: var(--atlas-light-nav-selected) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"][aria-current="page"]
+        [data-slot="childLinkIcon"]
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+  }
+
+  /* Selected secondary option while hovered. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"][aria-current="page"]:hover
+    ) {
+    color: var(--atlas-light-nav-text-hover) !important;
+  }
+
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"][aria-current="page"]:hover
+        [data-slot="childLinkIcon"]
+    ) {
+    color: var(--atlas-light-nav-accent) !important;
+  }
+
+  /* Visible keyboard focus. */
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(.nav-sidebar a[href="/dashboard"]:focus-visible),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        button[data-slot="link"][aria-expanded]:focus-visible
+    ),
+  html.light:not(.dark)
+    .app-dashboard
+    :deep(
+      .nav-sidebar
+        .nav-menu:not(.is-collapsed)
+        ul
+        ul
+        > li
+        > a[href^="/profile/"]:focus-visible
+    ) {
+    outline: 3px solid var(--atlas-light-nav-focus) !important;
+    outline-offset: 0 !important;
+  }
 }
 
 /* Mobile-only profile navigation carousel. The route-derived aria-current
    state from UNavigationMenu remains the source of truth for the indicator;
    desktop keeps Nuxt UI's existing navigation styles unchanged. */
-@media (max-width: 63.999rem) {
+@media (max-width: 74.999rem) {
   :global(.profile-settings-nav) {
     --mobile-profile-tab-width: 134px;
   }
@@ -387,9 +954,15 @@ function openMobileSidebar(): void {
   }
 
   :global(.profile-settings-nav .mobile-profile-settings-menu) {
+    box-sizing: border-box;
+
     width: 100%;
     min-width: 0;
     max-width: 100%;
+
+    padding-inline: 0;
+    scroll-padding-inline: 0;
+
     scroll-behavior: auto;
     overflow-x: auto !important;
     overflow-y: hidden !important;
@@ -472,18 +1045,18 @@ function openMobileSidebar(): void {
     width: auto;
     height: 1px;
     border-radius: 0;
-    background: #fb7185 !important;
+    background: var(--color-profile-active) !important;
     z-index: 1;
   }
 
   :global(.profile-settings-nav .mobile-profile-settings-menu .mobile-profile-settings-link[aria-current='page']),
   :global(.profile-settings-nav .mobile-profile-settings-menu .mobile-profile-settings-link[data-active]) {
-    color: #fb7185 !important;
+    color: var(--color-profile-active) !important;
   }
 
   :global(.profile-settings-nav .mobile-profile-settings-menu .mobile-profile-settings-link[aria-current='page'] [data-slot='linkLeadingIcon']),
   :global(.profile-settings-nav .mobile-profile-settings-menu .mobile-profile-settings-link[data-active] [data-slot='linkLeadingIcon']) {
-    color: #fb7185 !important;
+    color: var(--color-profile-active) !important;
   }
 }
 </style>

@@ -1,6 +1,8 @@
 // Minimal Nitro health-check endpoint.
-// GET /api/health -> { status: 'ok', service: 'advanced-auth-web' }
+const SERVICE_NAME = 'web'
+
+// GET /api/health -> { status: 'ok', service: SERVICE_NAME }
 export default defineEventHandler(() => ({
   status: 'ok',
-  service: 'advanced-auth-web',
+  service: SERVICE_NAME,
 }))

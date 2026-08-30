@@ -48,7 +48,7 @@ const mobileMenu = computed(() => ({
 }))
 
 function closeMobileDrawer(): void {
-  if (!import.meta.client || window.matchMedia('(min-width: 1024px)').matches) return
+  if (!import.meta.client || window.matchMedia('(min-width: 1200px)').matches) return
 
   open.value = false
 }
@@ -234,16 +234,18 @@ async function onLogout() {
     :min-size="12"
     :max-size="16"
     :ui="{
-      overlay: 'bg-background',
+      root: 'max-desktop:!hidden desktop:!flex',
+      overlay: 'bg-background max-desktop:!block desktop:!hidden',
       content: [
         'mobile-nav-drawer w-[calc(100vw-6rem)] max-w-64',
-        '!bg-black !ring-0 !shadow-none !border-e !border-e-[#303038]',
-        '[&>div]:!bg-black',
-        '[&>[data-slot=header]]:!bg-black [&>[data-slot=header]]:!border-b [&>[data-slot=header]]:!border-b-[#303038]',
-        '[&>[data-slot=body]]:!bg-black',
-        '[&>[data-slot=footer]]:!bg-black [&>[data-slot=footer]]:!border-t [&>[data-slot=footer]]:!border-t-[#303038]',
-        '[&_.nav-menu_ul_ul]:!border-s-[#303038]',
-        '[&_.border-default]:!border-[#303038] [&_.divide-default>*]:!border-[#303038]',
+        'max-desktop:!block desktop:!hidden',
+        '!bg-[var(--color-navigation-surface)] !ring-0 !shadow-none !border-e !border-e-[var(--color-navigation-border)]',
+        '[&>div]:!bg-[var(--color-navigation-surface)]',
+        '[&>[data-slot=header]]:!bg-[var(--color-navigation-surface)] [&>[data-slot=header]]:!border-b [&>[data-slot=header]]:!border-b-[var(--color-navigation-border)]',
+        '[&>[data-slot=body]]:!bg-[var(--color-navigation-surface)]',
+        '[&>[data-slot=footer]]:!bg-[var(--color-navigation-surface)] [&>[data-slot=footer]]:!border-t [&>[data-slot=footer]]:!border-t-[var(--color-navigation-border)]',
+        '[&_.nav-menu_ul_ul]:!border-s-[var(--color-navigation-border)]',
+        '[&_.border-default]:!border-[var(--color-navigation-border)] [&_.divide-default>*]:!border-[var(--color-navigation-border)]',
       ].join(' '),
       toggle: 'mobile-nav-close',
     }"
@@ -257,7 +259,9 @@ async function onLogout() {
         role="img"
         :aria-label="runtimeConfig.public.appName"
       >
-        <span class="nav-brand-mark">
+        <span
+          class="nav-brand-mark"
+        >
           <NuxtImg v-if="appLogo" :src="appLogo" alt="" class="nav-brand-logo" aria-hidden="true" />
         </span>
         <span v-if="!sidebarCollapsed" class="nav-brand-text">
@@ -369,7 +373,7 @@ async function onLogout() {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
 }
 
-@media (min-width: 40rem) and (max-width: 63.999rem) {
+@media (min-width: 40rem) and (max-width: 74.999rem) {
   :global(.mobile-nav-drawer > [data-slot='header']),
   :global(.mobile-nav-drawer > [data-slot='body']),
   :global(.mobile-nav-drawer > [data-slot='footer']) {
@@ -415,7 +419,7 @@ async function onLogout() {
 .nav-brand-logo {
   width: 1.125rem;
   height: 1.125rem;
-  /* The logo SVG is dark by default — invert it onto the rose-tinted mark. */
+  /* The configured logo is dark by default — invert it onto the themed mark. */
   filter: brightness(0) invert(1);
 }
 .nav-brand-text {
@@ -537,25 +541,38 @@ async function onLogout() {
   box-shadow: 0 0 0 var(--ring-width) var(--color-background),
               0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-accent);
 }
-.nav-menu:not(.is-collapsed) :deep(a.is-active),
-.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"]) {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a.is-active),
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a[aria-current="page"]) {
   color: var(--color-foreground);
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
 }
-.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"] svg) {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a[aria-current="page"] svg) {
   color: var(--color-foreground);
 }
-.nav-menu:not(.is-collapsed) :deep(ul ul a:hover),
-.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"]) {
+.nav-menu:not(.is-collapsed) :deep(ul ul a:hover) {
   position: relative;
   isolation: isolate;
   background-color: transparent;
   background-image: none;
   box-shadow: none;
 }
-.nav-menu:not(.is-collapsed) :deep(ul ul a:hover)::after,
-.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"])::after {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a:hover::after) {
+  content: '';
+  position: absolute;
+  inset: 0.1875rem 0.5rem;
+  z-index: -1;
+  border-radius: 0.625rem;
+  background-color: var(--color-surface-hover);
+}
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a[aria-current="page"]) {
+  position: relative;
+  isolation: isolate;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a[aria-current="page"]::after) {
   content: '';
   position: absolute;
   inset: 0.1875rem 0.5rem;
@@ -567,7 +584,7 @@ async function onLogout() {
 /* Desktop child navigation uses one fixed option width. These overrides are
    scoped to the in-layout sidebar; the mobile slideover is portaled outside
    this root and keeps its own fluid rules below. */
-@media (min-width: 64rem) {
+@media (min-width: 75rem) {
   :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul) {
     width: 154px !important;
     min-width: 154px !important;
@@ -608,8 +625,7 @@ async function onLogout() {
     display: none !important;
     background: transparent !important;
   }
-  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a[aria-current='page']::after),
-  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover::after) {
+  :global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover::after) {
     content: '' !important;
     display: block !important;
     position: absolute !important;
@@ -620,12 +636,27 @@ async function onLogout() {
     width: var(--desktop-highlight-width, 154px) !important;
     height: auto !important;
     border-radius: 10px !important;
-    background: rgb(39 39 42) !important;
+    background: var(--color-navigation-hover) !important;
+    z-index: -1 !important;
+    transform: none !important;
+  }
+  :global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a[aria-current='page']::after) {
+    content: '' !important;
+    display: block !important;
+    position: absolute !important;
+    top: 3px !important;
+    bottom: 3px !important;
+    left: 0 !important;
+    right: auto !important;
+    width: var(--desktop-highlight-width, 154px) !important;
+    height: auto !important;
+    border-radius: 10px !important;
+    background: var(--color-navigation-hover) !important;
     z-index: -1 !important;
     transform: none !important;
   }
   :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover) {
-    color: white !important;
+    color: var(--color-navigation-hover-foreground) !important;
   }
 }
 
@@ -696,7 +727,7 @@ async function onLogout() {
   box-shadow: none !important;
 }
 :global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover) {
-  color: white !important;
+  color: var(--color-navigation-hover-foreground) !important;
 }
 :global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::before),
 :global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::before) {
@@ -714,7 +745,7 @@ async function onLogout() {
   right: auto !important;
   z-index: -1 !important;
   border-radius: 10px !important;
-  background: rgb(39 39 42) !important;
+  background: var(--color-navigation-hover) !important;
 }
 :global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::after) {
   top: 3px !important;
@@ -724,13 +755,13 @@ async function onLogout() {
   top: 2px !important;
   bottom: 2px !important;
 }
-.nav-menu.is-collapsed :deep(a.is-active),
-.nav-menu.is-collapsed :deep(a[aria-current="page"]) {
+  :global(html.dark .nav-sidebar .nav-menu.is-collapsed a.is-active),
+  :global(html.dark .nav-sidebar .nav-menu.is-collapsed a[aria-current="page"]) {
   color: var(--color-foreground);
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
 }
-.nav-menu.is-collapsed :deep(a[aria-current="page"] svg) {
+:global(html.dark .nav-sidebar .nav-menu.is-collapsed a[aria-current="page"] svg) {
   color: var(--color-foreground);
 }
 

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+import { normalizeThemePreference } from '~/utils/theme'
+import type { ThemeMode } from '~/utils/theme'
 
 definePageMeta({
   layout: 'authenticated',
@@ -176,7 +178,7 @@ const colorMode = useColorMode()
 const { setLocale, t } = useI18n()
 
 const localPreferences = ref<{ theme: string; locale: SupportedWebLocale; timezone: string }>({
-  theme: colorMode.preference,
+  theme: normalizeThemePreference(colorMode.preference),
   locale: DEFAULT_WEB_LOCALE,
   timezone: '',
 })
@@ -191,7 +193,7 @@ const localeOptions = computed<LocaleOption[]>(() => [
   { label: t('settings.language.spanish'), value: 'es' },
 ])
 
-type ThemePreference = 'system' | 'light' | 'dark'
+type ThemePreference = ThemeMode
 
 interface ThemeOption {
   readonly label: string
@@ -199,21 +201,16 @@ interface ThemeOption {
   readonly icon: string
 }
 
-const systemThemeOption = computed<ThemeOption>(() => ({
-  label: t('settings.appearance.system'),
-  value: 'system',
-  icon: 'i-lucide-monitor',
-}))
-
 const themeOptions = computed<ThemeOption[]>(() => [
-  systemThemeOption.value,
+  { label: t('settings.appearance.system'), value: 'system', icon: 'i-lucide-monitor' },
   { label: t('settings.appearance.light'), value: 'light', icon: 'i-lucide-sun' },
   { label: t('settings.appearance.dark'), value: 'dark', icon: 'i-lucide-moon' },
 ])
 
 const selectedThemeOption = computed<ThemeOption>({
   get() {
-    return themeOptions.value.find(option => option.value === colorMode.preference) ?? systemThemeOption.value
+    const preference = normalizeThemePreference(colorMode.preference)
+    return themeOptions.value.find(option => option.value === preference) ?? themeOptions.value[1]!
   },
   set(option) {
     colorMode.preference = option.value
@@ -275,14 +272,13 @@ watch(preferences, async (value) => {
   isSyncingThemeFromPreferences.value = true
   localPreferences.value.locale = normalizeWebLocale(value.locale)
   localPreferences.value.timezone = normalizeTimezoneValue(value.timezone)
-  localPreferences.value.theme = value.theme
-  colorMode.preference = value.theme
+  localPreferences.value.theme = normalizeThemePreference(value.theme)
   await nextTick()
   isSyncingThemeFromPreferences.value = false
 }, { immediate: true })
 
 watch(() => colorMode.preference, (newTheme) => {
-  localPreferences.value.theme = newTheme
+  localPreferences.value.theme = normalizeThemePreference(newTheme)
 })
 
 const isSavingTheme = ref(false)
@@ -359,7 +355,7 @@ function handleLocaleSelection(value: unknown): void {
   }
 }
 
-async function saveTheme(theme: string) {
+async function saveTheme(theme: string, previousTheme = preferences.value?.theme ?? 'system') {
   if (isSavingTheme.value) return
 
   isSavingTheme.value = true
@@ -369,7 +365,7 @@ async function saveTheme(theme: string) {
 
   try {
     await updatePreferences({ theme: submittedTheme })
-    localPreferences.value.theme = preferences.value?.theme ?? submittedTheme
+    localPreferences.value.theme = normalizeThemePreference(preferences.value?.theme ?? submittedTheme)
     clearThemeToasts()
     toast.add({
       title: t('settings.appearance.toasts.updated'),
@@ -380,6 +376,14 @@ async function saveTheme(theme: string) {
   }
   catch (err) {
     if (await handleConfirmedSessionLoss(err)) return
+
+    // The runtime change is optimistic so the UI responds immediately. If
+    // account persistence fails, restore the previous account/runtime value.
+    const rollbackTheme = normalizeThemePreference(previousTheme)
+    if (colorMode.preference === submittedTheme) {
+      colorMode.preference = rollbackTheme
+    }
+    localPreferences.value.theme = rollbackTheme
     themeSaveError.value = getBffErrorMessage(err, t('settings.appearance.errors.saveDescription'))
     clearThemeToasts()
     toast.add({
@@ -401,7 +405,7 @@ watch(() => colorMode.preference, async (newTheme, oldTheme) => {
   if (!newTheme || newTheme === oldTheme) return
   if (newTheme === preferences.value?.theme) return
 
-  await saveTheme(newTheme)
+  await saveTheme(newTheme, oldTheme)
 })
 
 async function saveTimezone() {
@@ -607,8 +611,8 @@ async function saveTimezone() {
           :title="$t('settings.displayName.modal.title')"
 
   :ui="{
-    overlay: 'bg-black/75',
-    content: 'bg-surface',
+    overlay: 'bg-[var(--color-backdrop)]',
+    content: 'bg-[var(--color-modal-surface)]',
     footer: 'justify-end',
   }"
 >

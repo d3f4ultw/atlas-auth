@@ -16,29 +16,25 @@ button:not(:disabled) {
    Card
    ───────────────────────────────────────────────────────── */
 .card {
-  @apply rounded-[var(--radius-card)] border border-border bg-surface p-6;
-  box-shadow: var(--shadow-card);
-  transition: border-color 180ms var(--ease-out-soft),
-              box-shadow 180ms var(--ease-out-soft),
+  @apply rounded-[var(--radius-card)] bg-surface p-6;
+  box-shadow: 0 0 0 1px var(--color-card-ring), var(--shadow-card);
+  transition: box-shadow 180ms var(--ease-out-soft),
               transform 180ms var(--ease-out-soft);
 }
 .card.interactive {
   cursor: pointer;
 }
 .card.interactive:hover {
-  border-color: var(--color-accent);
-  box-shadow: var(--shadow-card-hover);
+  box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-card-hover);
   transform: translateY(-1px);
 }
 
 /* ─────────────────────────────────────────────────────────
    Button variants
 
-   .btn + .btn-primary are reserved for product-level CTAs
-   (accent-on-surface). .btn-cream and .btn-dark-secondary are
-   the auth surface primaries — they keep their hardcoded
-   palette by design and only consume shared chrome tokens
-   (radius, focus ring, motion, disabled state).
+   .btn + .btn-primary are product-level accent CTAs. The
+   existing auth button class names remain as compatibility
+   selectors, but their colors are semantic and theme-aware.
    ───────────────────────────────────────────────────────── */
 .btn,
 .btn-cream,
@@ -83,7 +79,7 @@ button:not(:disabled) {
 .btn-primary {
   background-color: var(--color-accent);
   border: 1px solid var(--color-accent);
-  color: #fff;
+  color: var(--color-on-accent);
   box-shadow: var(--shadow-cta);
 }
 .btn:hover,
@@ -106,33 +102,33 @@ button:not(:disabled) {
 .btn-cream {
   height: calc(2.75rem - 2px) !important;
   min-height: calc(2.75rem - 2px) !important;
-  background-color: #d8d5cc;
-  border: 1px solid #d8d5cc;
-  color: #15161a;
+  background-color: var(--color-auth-primary);
+  border: 1px solid var(--color-auth-primary);
+  color: var(--color-auth-primary-foreground);
 }
 .btn-cream:hover {
-  background-color: #ebe7dc;
-  border-color: #ebe7dc;
+  background-color: var(--color-auth-primary-hover);
+  border-color: var(--color-auth-primary-hover);
 }
 .btn-cream:active {
-  background-color: #c8c4b9;
-  border-color: #c8c4b9;
+  background-color: var(--color-auth-primary-active);
+  border-color: var(--color-auth-primary-active);
 }
 .btn-cream:focus-visible {
-  box-shadow: 0 0 0 var(--ring-width) #f6f2e8,
-              0 0 0 calc(var(--ring-width) + var(--ring-offset)) #15161a;
+  box-shadow: 0 0 0 var(--ring-width) var(--color-auth-primary-focus-offset),
+              0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-auth-primary-focus);
 }
 
-/* ── Dark secondary — nav + recovery actions ────────── */
+/* ── Secondary — nav + recovery actions ─────────────── */
 .btn-dark-secondary {
-  background-color: #0c0d10;
-  border: 1px solid #222326;
-  color: var(--color-foreground);
-  box-shadow: 0 0 0 1px #303238;
+  background-color: var(--color-secondary);
+  border: 1px solid var(--color-secondary-border);
+  color: var(--color-secondary-foreground);
+  box-shadow: 0 0 0 1px var(--color-secondary-border-hover);
 }
 .btn-dark-secondary:hover {
-  background-color: #1b1c1e;
-  border-color: #303238;
+  background-color: var(--color-secondary-hover);
+  border-color: var(--color-secondary-border-hover);
 }
 
 /* Informational account-provider actions remain visually active without interaction feedback. */
@@ -141,12 +137,12 @@ button:not(:disabled) {
   cursor: default !important;
 }
 .google-managed-email-button:hover {
-  background-color: #0c0d10;
-  border-color: #222326;
+  background-color: var(--color-secondary);
+  border-color: var(--color-secondary-border);
 }
 .btn-dark-secondary:active {
-  background-color: #0b0c0f;
-  border-color: #303238;
+  background-color: var(--color-secondary-active);
+  border-color: var(--color-secondary-border-hover);
 }
 .btn-dark-secondary:focus-visible {
   box-shadow: 0 0 0 var(--ring-width) var(--color-background),
@@ -184,7 +180,7 @@ button:not(:disabled) {
   color: var(--color-foreground-subtle);
 }
 .input:hover:not(:disabled):not(:focus) {
-  border-color: oklch(0.45 0.006 286);
+  border-color: var(--color-input-hover);
 }
 .input:focus,
 .input:focus-visible {
