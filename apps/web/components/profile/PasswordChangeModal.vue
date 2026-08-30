@@ -73,8 +73,8 @@ watch(open, (isOpen) => {
     v-model:open="open"
     :title="$t('profile.password.modal.title')"
     :ui="{
-      overlay: 'bg-black/75',
-      content: 'bg-surface',
+      overlay: 'bg-[var(--color-backdrop)]',
+      content: 'bg-[var(--color-modal-surface)]',
       footer: 'justify-end',
     }"
   >
@@ -255,15 +255,15 @@ watch(open, (isOpen) => {
 
 <style scoped>
 .secondary-link {
-  color: #60a5fa;
+  color: var(--color-link);
 }
 
 .secondary-link:hover:not(:disabled) {
-  color: #93c5fd;
+  color: var(--color-link-hover);
 }
 
 .secondary-link:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
 </style>

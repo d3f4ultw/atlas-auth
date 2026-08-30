@@ -4,9 +4,9 @@ defineProps<{
 }>()
 
 const sessionCardUi = {
-  root: '!bg-surface !border !border-border-subtle !rounded-[var(--radius-card)]',
-  header: 'px-4 py-2 sm:px-5 !bg-black',
-  body: 'px-4 py-2.5 sm:px-5',
+  root: '!bg-surface !border-0 !ring-1 !ring-card !rounded-[var(--radius-card)] !divide-y-0',
+  header: 'px-4 py-2 sm:px-5 !bg-[var(--color-session-header)] !border-b !border-[var(--color-session-divider)]',
+  body: 'px-4 py-2.5 sm:px-5 !bg-surface',
   footer: 'px-4 py-2 sm:px-5 !border-t-0',
 }
 </script>

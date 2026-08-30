@@ -226,16 +226,16 @@ describe('deduplication', () => {
 })
 
 describe('page wiring', () => {
-  test('login template gates on showGoogleOAuthSection', () => {
-    assert.match(loginSource, /v-if="showGoogleOAuthSection"/, 'template gate')
+  test('login template gates OAuth on mounted state and capabilities', () => {
+    assert.match(loginSource, /v-if="isAppMounted && showGoogleOAuthSection"/, 'template gate')
   })
 
   test('login continueWithGoogle guards on googleOAuthEnabled.value', () => {
     assert.match(loginSource, /googleOAuthEnabled\.value/, 'button guard')
   })
 
-  test('register template gates on showGoogleOAuthSection', () => {
-    assert.match(registerSource, /v-if="showGoogleOAuthSection"/, 'template gate')
+  test('register template gates OAuth on mounted state and capabilities', () => {
+    assert.match(registerSource, /v-if="isAppMounted && showGoogleOAuthSection"/, 'template gate')
   })
 
   test('register signUpWithGoogle guards on googleOAuthEnabled.value', () => {

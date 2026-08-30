@@ -28,6 +28,20 @@ export default defineNuxtConfig({
   },
 
   css: ['~/assets/css/main.css', '~/app/design-system/utilities.css'],
+
+  // Light is the fallback for users without a stored preference. Cookie
+  // storage is SSR-readable so saved Dark/System choices survive reloads
+  // without a client-only hydration correction.
+  colorMode: {
+    preference: 'light',
+    fallback: 'light',
+    storage: 'cookie',
+    storageKey: 'nuxt-color-mode',
+    classPrefix: '',
+    classSuffix: '',
+    dataValue: '',
+  },
+
   vite: {
     plugins: [tailwindcss()],
     optimizeDeps: {

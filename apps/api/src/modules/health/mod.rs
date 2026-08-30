@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 use crate::{common::redis, db, AppState};
 
+const SERVICE_NAME: &str = "api";
+
 /// Returns the merged health router. Liveness includes immutable build
 /// metadata from `AppState`; readiness handlers use the same state for their
 /// existing database and Redis checks.
@@ -51,7 +53,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // through `ApiResponse` (which would drop the `service` field).
     let body = with_build_info(json!({
         "status": "ok",
-        "service": "advanced-auth-api",
+        "service": SERVICE_NAME,
     }), &state.config.api_source_fingerprint);
     Json(body)
 }
@@ -74,7 +76,7 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
 /// Readiness probe that confirms the Postgres pool can serve a query.
 ///
 /// Returns:
-/// - `200 OK` with `{"status":"ok","service":"advanced-auth-api","database":"connected"}`
+/// - `200 OK` with `{"status":"ok","service":"api","database":"connected"}`
 ///   when `SELECT 1` succeeds.
 /// - `503 Service Unavailable` with the same body shape but
 ///   `status: "error"` and `database: "disconnected"` when the
@@ -94,7 +96,7 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
         Ok(_) => {
             let body = with_build_info(json!({
                 "status": "ok",
-                "service": "advanced-auth-api",
+                "service": SERVICE_NAME,
                 "database": "connected",
             }), &state.config.api_source_fingerprint);
             (StatusCode::OK, Json(body))
@@ -107,7 +109,7 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
             tracing::error!(error = %err, "database readiness check failed");
             let body = with_build_info(json!({
                 "status": "error",
-                "service": "advanced-auth-api",
+                "service": SERVICE_NAME,
                 "database": "disconnected",
             }), &state.config.api_source_fingerprint);
             (StatusCode::SERVICE_UNAVAILABLE, Json(body))
@@ -136,7 +138,7 @@ async fn health_redis(State(state): State<AppState>) -> impl IntoResponse {
         None => {
             let body = with_build_info(json!({
                 "status": "ok",
-                "service": "advanced-auth-api",
+                "service": SERVICE_NAME,
                 "redis": "disabled",
             }), &state.config.api_source_fingerprint);
             (StatusCode::OK, Json(body))
@@ -147,7 +149,7 @@ async fn health_redis(State(state): State<AppState>) -> impl IntoResponse {
                 Ok(()) => {
                     let body = with_build_info(json!({
                         "status": "ok",
-                        "service": "advanced-auth-api",
+                        "service": SERVICE_NAME,
                         "redis": "connected",
                     }), &state.config.api_source_fingerprint);
                     (StatusCode::OK, Json(body))
@@ -156,7 +158,7 @@ async fn health_redis(State(state): State<AppState>) -> impl IntoResponse {
                     tracing::error!(error = %err, "Redis readiness check failed");
                     let body = with_build_info(json!({
                         "status": "error",
-                        "service": "advanced-auth-api",
+                        "service": SERVICE_NAME,
                         "redis": "unavailable",
                     }), &state.config.api_source_fingerprint);
                     (StatusCode::SERVICE_UNAVAILABLE, Json(body))
@@ -187,13 +189,13 @@ mod tests {
         let body = with_build_info(
             json!({
                 "status": "ok",
-                "service": "advanced-auth-api",
+                "service": SERVICE_NAME,
             }),
             &"a".repeat(64),
         );
 
         assert_eq!(body["status"], "ok");
-        assert_eq!(body["service"], "advanced-auth-api");
+        assert_eq!(body["service"], SERVICE_NAME);
         assert_eq!(body["build"]["source_fingerprint"], "a".repeat(64));
     }
 }

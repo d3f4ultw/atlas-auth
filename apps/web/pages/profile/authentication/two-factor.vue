@@ -586,13 +586,13 @@ const enrollDate = computed(() => {
       <template v-else-if="step === 'enrolling'">
         <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <template #header>
-            <div class="-mx-6 rounded-t-[inherit] bg-black px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
+            <div class="-mx-6 rounded-t-[inherit] bg-[var(--color-session-header)] px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
               <div class="space-y-1">
-                <div class="flex items-center gap-2 max-lg:px-3">
+                <div class="flex items-center gap-2 max-desktop:px-3">
                   <UIcon name="i-lucide-shield-check" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default max-lg:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
+                  <h2 class="text-sm font-semibold text-default max-desktop:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted max-lg:mt-[6px] max-lg:px-3 max-lg:whitespace-normal max-lg:break-words">
+                <p class="text-sm text-muted max-desktop:mt-[6px] max-desktop:px-3 max-desktop:whitespace-normal max-desktop:break-words">
                   {{ $t('profile.authentication.twoFactor.setup.description') }}
                 </p>
               </div>
@@ -629,7 +629,7 @@ const enrollDate = computed(() => {
               </div>
 
               <div class="flex justify-center xl:justify-end">
-                <div class="grid size-[16rem] place-items-center rounded-xl bg-black p-3">
+                <div class="grid size-[16rem] place-items-center rounded-xl bg-[var(--color-qr-frame)] p-3">
                   <USkeleton
                     v-if="isGeneratingQrCode"
                     class="h-[14.5rem] w-[14.5rem] rounded-lg"
@@ -662,7 +662,7 @@ const enrollDate = computed(() => {
                 </div>
 
                 <div class="flex flex-col gap-2.5 sm:flex-row">
-                  <code class="two-factor-secret-key min-w-0 flex-1 rounded-xl border border-border-subtle bg-default px-4 py-2.5 text-sm font-mono text-default break-all max-lg:block max-lg:min-w-0 max-lg:w-full max-lg:max-w-full max-lg:text-xs max-lg:leading-[18px] max-lg:tracking-[-0.15px] max-lg:whitespace-nowrap max-lg:break-normal max-lg:overflow-x-auto max-lg:overflow-y-hidden">
+                  <code class="two-factor-secret-key min-w-0 flex-1 rounded-xl border border-border-subtle bg-default px-4 py-2.5 text-sm font-mono text-default break-all max-desktop:block max-desktop:min-w-0 max-desktop:w-full max-desktop:max-w-full max-desktop:text-xs max-desktop:leading-[18px] max-desktop:tracking-[-0.15px] max-desktop:whitespace-nowrap max-desktop:break-normal max-desktop:overflow-x-auto max-desktop:overflow-y-hidden">
                     {{ enrollData?.secret_display ?? '—' }}
                   </code>
                   <UButton
@@ -687,13 +687,13 @@ const enrollDate = computed(() => {
         <!-- Step 2: Verification code -->
         <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
           <template #header>
-            <div class="-mx-6 rounded-t-[inherit] bg-black px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
+            <div class="-mx-6 rounded-t-[inherit] bg-[var(--color-session-header)] px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
               <div class="space-y-1">
-                <div class="flex items-center gap-2 max-lg:px-3">
+                <div class="flex items-center gap-2 max-desktop:px-3">
                   <UIcon name="i-lucide-key-round" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default max-lg:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
+                  <h2 class="text-sm font-semibold text-default max-desktop:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted max-lg:mt-[6px] max-lg:px-3 max-lg:whitespace-normal max-lg:break-words">
+                <p class="text-sm text-muted max-desktop:mt-[6px] max-desktop:px-3 max-desktop:whitespace-normal max-desktop:break-words">
                   {{ $t('profile.authentication.twoFactor.verify.description') }}
                 </p>
               </div>
@@ -723,8 +723,8 @@ const enrollDate = computed(() => {
                   placeholder="○"
                   class="w-full"
                   :ui="{
-                    root: 'relative flex w-full items-center gap-2.5 max-lg:flex-nowrap max-lg:gap-[6px] max-lg:overflow-visible',
-                    base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors focus:border-accented max-lg:flex-[0_0_44px] max-lg:w-[44px] max-lg:min-w-[44px] max-lg:max-w-[44px] max-lg:h-[48px]',
+                    root: 'relative flex w-full items-center gap-2.5 max-desktop:flex-nowrap max-desktop:gap-[6px] max-desktop:overflow-visible',
+                    base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors focus:border-accented max-desktop:flex-[0_0_44px] max-desktop:w-[44px] max-desktop:min-w-[44px] max-desktop:max-w-[44px] max-desktop:h-[48px]',
                   }"
                   @complete="handleConfirm"
                 />
@@ -863,8 +863,8 @@ const enrollDate = computed(() => {
           v-model:open="showDisableModal"
           :title="$t('profile.authentication.twoFactor.disable.title')"
           :ui="{
-            overlay: 'bg-black/75',
-            content: 'bg-surface',
+            overlay: 'bg-[var(--color-backdrop)]',
+            content: 'bg-[var(--color-modal-surface)]',
             footer: 'justify-end',
           }"
         >
@@ -944,7 +944,7 @@ const enrollDate = computed(() => {
             </UButton>
             <UButton
               color="error"
-              class="!h-11 !border !border-[#c93a42]"
+              class="!h-11 !border !border-[var(--color-error-border)]"
               :loading="isDisabling"
               :disabled="!canDisable"
               @click="handleDisable"
@@ -959,8 +959,8 @@ const enrollDate = computed(() => {
           v-model:open="showRegenerateModal"
           :title="$t('profile.authentication.twoFactor.regenerate.title')"
           :ui="{
-            overlay: 'bg-black/75',
-            content: 'bg-surface',
+            overlay: 'bg-[var(--color-backdrop)]',
+            content: 'bg-[var(--color-modal-surface)]',
             footer: 'justify-end',
           }"
         >
@@ -1026,22 +1026,22 @@ const enrollDate = computed(() => {
 
 <style scoped>
 .secondary-link {
-  color: #60a5fa;
+  color: var(--color-link);
 }
 
 .secondary-link:hover {
-  color: #93c5fd;
+  color: var(--color-link-hover);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .secondary-link:focus-visible {
   border-radius: 2px;
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
 
-@media (max-width: 63.999rem) {
+@media (max-width: 74.999rem) {
   .two-factor-secret-key {
     white-space: nowrap;
     overflow-x: auto;
