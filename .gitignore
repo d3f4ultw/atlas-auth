@@ -50,6 +50,13 @@ playwright.config.ts
 !/docs/
 !/docs/containerization-implementation-report.md
 !/docs/manual-vps-deployment.md
+!/docs/environments.md
+!/docs/development.md
+!/docs/local-production-like.md
+!/docs/postgres-development.md
+!/docs/cloudflare-development.md
+!/docs/testing.md
+!/docs/troubleshooting.md
 /AGENTS.md
 /authserver-rate-limiting-operational-note.md
 
@@ -78,6 +85,13 @@ target/
 !**/.env.example
 !/.env.web.production.example
 !/.env.api.production.example
+!/.env.deployment.development.example
+!/.env.web.development.example
+!/.env.api.development.example
+!/compose.development.example.yaml
+!/Caddyfile.development.example
+!/Containerfile.web.development
+!/Containerfile.api.development
 **/.env *
 *.secret
 *.secrets
