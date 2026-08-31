@@ -1,0 +1,137 @@
+# Development PostgreSQL
+
+Always establish this distinction before running migrations or destructive tests:
+
+```text
+production PostgreSQL  ≠  development/test PostgreSQL
+```
+
+The development stack has two PostgreSQL services:
+
+| Service | Consumer | Default database/user | Host tooling port |
+| --- | --- | --- | --- |
+| `auth-postgres-dev` | API `DATABASE_URL` | `atlas_auth_dev` / `atlas_auth_dev` | `127.0.0.1:15433` |
+| `web-postgres-dev` | Web `NUXT_WEB_DB_URL` | `atlas_web_dev` / `atlas_web_dev` | `127.0.0.1:15434` |
+
+The service DNS names are used only inside the Compose network. The host ports
+are loopback-only and are for tooling or native processes.
+
+## Local PostgreSQL
+
+Use native PostgreSQL or the two development containers for schema work,
+migrations, resets, destructive tests, and automated tests. Prefer local
+containers when the test must also prove private container networking.
+
+Before a destructive operation, verify identity:
+
+```bash
+psql 'postgresql://<dev-user>:<dev-password>@127.0.0.1:<dev-port>/<dev-db>' \
+  -c 'select current_database(), current_user, inet_server_addr(), inet_server_port();'
+```
+
+Do not print the full URL in a report or terminal capture. Use a development
+role and development-only test data.
+
+## Schema ownership
+
+AuthServer schema is owned by the API migration/schema workflow. For a fresh
+dedicated API database, follow `apps/api/schema/README.md` and use its
+initializer or the intentionally selected SQLx migration path; do not mix
+owners without recording the decision.
+
+Web profile/preferences schema is owned by the Web migration runner:
+
+```bash
+pnpm --filter web db:migrate
+```
+
+Use `db:migrate:down` only against a disposable development/test Web database.
+Production migrations remain a separately reviewed forward-only operation.
+
+## Discover a VPS development database
+
+Do not infer the target from a production container name. On the VPS, inspect
+only the explicitly provisioned development stack:
+
+```bash
+podman ps --format '{{.Names}}\\t{{.Status}}\\t{{.Ports}}'
+podman port <development-postgres-container>
+podman inspect <development-postgres-container> \
+  --format '{{range $name, $v := .NetworkSettings.Networks}}{{$name}} ip={{$v.IPAddress}} aliases={{$v.Aliases}}{{"\n"}}{{end}}'
+```
+
+Prefer a VPS loopback publication returned by `podman port`. Container IPs are
+runtime-assigned and are not stable database destinations. Confirm the
+database name, role, service identity, and volume before using it.
+
+## SSH tunnel from Windows
+
+Windows OpenSSH PowerShell command:
+
+```powershell
+ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 -L 127.0.0.1:15432:127.0.0.1:<development-vps-port> <vps-user>@<vps-host>
+```
+
+Keep the terminal open. Verify from another PowerShell window:
+
+```powershell
+Test-NetConnection 127.0.0.1 -Port 15432
+pg_isready -h 127.0.0.1 -p 15432 -U <dev-user> -d <dev-api-db>
+```
+
+Set the native API `DATABASE_URL` to the local endpoint:
+
+```text
+postgresql://<dev-user>:<dev-password>@127.0.0.1:15432/<dev-api-db>
+```
+
+Use a second local port such as `15435` for a separate Web database tunnel.
+
+## SSH tunnel from WSL/Linux
+
+Bash command:
+
+```bash
+ssh -N -T \
+  -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=60 \
+  -L 127.0.0.1:15432:127.0.0.1:<development-vps-port> \
+  <vps-user>@<vps-host>
+```
+
+Verify from WSL/Linux:
+
+```bash
+ss -ltn | grep ':15432'
+pg_isready -h 127.0.0.1 -p 15432 -U <dev-user> -d <dev-api-db>
+```
+
+The tunnel binds to the local loopback only. Stop the foreground tunnel with
+`Ctrl-C`; if backgrounded, stop only the recorded SSH process.
+
+## Container → host tunnel
+
+This is an advanced path:
+
+```text
+api container → verified Podman host gateway → host SSH tunnel → VPS dev DB
+```
+
+Container `127.0.0.1` is the container itself. It does not mean the Windows,
+WSL, or Linux host. Verify the actual host-access mechanism on the installed
+Podman backend before using it. A candidate alias such as
+`host.containers.internal` must prove both DNS resolution and TCP reachability;
+it must not be hardcoded merely because it works on another machine.
+
+The loopback-only SSH listener may still be unreachable from the container even
+when the alias resolves. If a narrowly scoped route cannot be proven, use
+`postgres-dev` or run the API natively. Never bind the tunnel to `0.0.0.0` as a
+shortcut and never expose PostgreSQL publicly.
+
+## Tunnel failures
+
+Check SSH authentication, `ExitOnForwardFailure`, local port collision, VPS
+`podman port`, development PostgreSQL readiness, database/user permissions, and
+the selected database identity. A tunnel forwards TCP only; it does not fix
+wrong credentials, database names, TLS settings, schema state, or wrong
+production targets.

@@ -1,0 +1,12 @@
+# Host-process Caddy configuration for the local production-like mode.
+# Run Caddy from the repository root with DEV_WEB_PORT exported. Do not point
+# this file at production.
+{
+	http_port 3080
+	https_port 3443
+}
+
+https://app.localhost:3443 {
+	tls internal
+	reverse_proxy 127.0.0.1:{$DEV_WEB_PORT}
+}

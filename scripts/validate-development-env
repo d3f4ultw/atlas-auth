@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+'use strict'
+
+const fs = require('node:fs')
+const { URL } = require('node:url')
+
+const MODES = new Set([
+  'windows-native',
+  'wsl-native',
+  'linux-native',
+  'local-container',
+  'local-https',
+  'cloudflare-qa',
+  'vps-qa',
+])
+
+const args = parseArgs(process.argv.slice(2))
+if (args.help) {
+  printUsage()
+  process.exit(0)
+}
+
+const mode = args.mode
+const errors = []
+const warnings = []
+const allowPlaceholders = args.allowPlaceholders === true
+
+if (!MODES.has(mode)) {
+  errors.push('mode must be one of: ' + [...MODES].join(', '))
+}
+
+const web = readEnv(args.webEnv || '.env.web.development', 'Web')
+const api = readEnv(args.apiEnv || '.env.api.development', 'API')
+const containerMode = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
+const deployment = readEnv(
+  args.deploymentEnv || '.env.deployment.development',
+  'deployment',
+  containerMode,
+)
+
+if (containerMode) applyComposeOverrides(web, api, deployment)
+
+const webUrl = requiredUrl(web, 'NUXT_PUBLIC_WEB_URL', 'Web URL')
+const authOrigin = requiredUrl(web, 'AUTH_ORIGIN', 'Auth.js origin')
+const apiUrl = requiredUrl(web, 'NUXT_AUTH_SERVER_BASE_URL', 'Web → API URL')
+const apiDbUrl = requiredUrl(api, 'DATABASE_URL', 'AuthServer PostgreSQL URL', true)
+const webDbUrl = requiredUrl(web, 'NUXT_WEB_DB_URL', 'Web PostgreSQL URL', true)
+
+if (webUrl && authOrigin) {
+  if (webUrl.origin !== authOrigin.origin) {
+    errors.push('NUXT_PUBLIC_WEB_URL and AUTH_ORIGIN must use the same origin')
+  }
+  if (authOrigin.pathname !== '/api/auth') {
+    errors.push('AUTH_ORIGIN must end with exactly /api/auth')
+  }
+}
+
+const cors = splitList(api.CORS_ALLOWED_ORIGINS)
+if (!api.CORS_ALLOWED_ORIGINS) {
+  errors.push('CORS_ALLOWED_ORIGINS is required')
+} else if (webUrl && !cors.includes(webUrl.origin)) {
+  errors.push('CORS_ALLOWED_ORIGINS must contain the exact Web origin')
+}
+
+const callback = optionalUrl(api.GOOGLE_OAUTH_REDIRECT_URL, 'GOOGLE_OAUTH_REDIRECT_URL')
+if (callback && webUrl) {
+  const expected = `${webUrl.origin}/api/bff/auth/oauth/google/callback`
+  if (callback.href !== expected) {
+    errors.push('GOOGLE_OAUTH_REDIRECT_URL must be the provider-facing Nuxt BFF callback')
+  }
+}
+
+const webAppEnv = requiredValue(web, 'APP_ENV', 'Web APP_ENV')
+const apiAppEnv = requiredValue(api, 'APP_ENV', 'API APP_ENV')
+validateClientIp(web, webAppEnv, 'NUXT_CLIENT_IP_MODE', 'NUXT_TRUSTED_INGRESS_CIDRS')
+validateClientIp(api, apiAppEnv, 'AUTH_CLIENT_IP_MODE', 'AUTH_TRUSTED_BFF_CIDRS')
+
+if (apiUrl) {
+  const apiHost = apiUrl.hostname.toLowerCase()
+  const native = mode === 'windows-native' || mode === 'wsl-native' || mode === 'linux-native' || mode === 'vps-qa'
+  const container = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
+  if (native && apiHost === 'api') {
+    errors.push('native Web must not use container-only API DNS name api')
+  }
+  if (container && apiHost !== 'api') {
+    errors.push('container Web must use the private API service name api')
+  }
+}
+
+validateDatabaseTarget(apiDbUrl, 'AuthServer DATABASE_URL', mode, 'auth-postgres-dev')
+validateDatabaseTarget(webDbUrl, 'Web NUXT_WEB_DB_URL', mode, 'web-postgres-dev')
+
+const challengeCookie = requiredValue(web, 'NUXT_AUTH_CHALLENGE_COOKIE_NAME', 'challenge cookie name')
+if (challengeCookie && !/^[A-Za-z0-9._-]+$/.test(challengeCookie)) {
+  errors.push('NUXT_AUTH_CHALLENGE_COOKIE_NAME contains unsupported characters')
+}
+
+requiredValue(api, 'JWT_ACCESS_SECRET', 'JWT access secret')
+requiredValue(web, 'NUXT_SECRET', 'Nuxt/Auth.js secret')
+if (api.EMAIL_PROVIDER === 'smtp') {
+  for (const key of ['EMAIL_FROM', 'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS']) {
+    requiredValue(api, key, `SMTP setting ${key}`)
+  }
+}
+
+if (mode === 'local-https' && webUrl && webUrl.protocol !== 'https:') {
+  errors.push('local-https mode requires an https Web URL')
+}
+if (mode === 'cloudflare-qa' && webUrl) {
+  if (webUrl.protocol !== 'https:') errors.push('cloudflare-qa mode requires an https Web URL')
+  if (webUrl.hostname === 'localhost' || webUrl.hostname.endsWith('.localhost')) {
+    errors.push('cloudflare-qa mode requires a dedicated public QA hostname')
+  }
+}
+if (mode === 'vps-qa' && apiAppEnv === 'production') {
+  errors.push('vps-qa must not use APP_ENV=production')
+}
+
+if (mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa') {
+  for (const key of [
+    'DEV_PROJECT_NAME',
+    'DEV_NETWORK_NAME',
+    'DEV_WEB_PORT',
+    'DEV_API_PORT',
+    'DEV_AUTH_POSTGRES_PORT',
+    'DEV_WEB_POSTGRES_PORT',
+    'DEV_AUTH_POSTGRES_VOLUME',
+    'DEV_WEB_POSTGRES_VOLUME',
+  ]) {
+    requiredValue(deployment, key, `development deployment setting ${key}`)
+  }
+  validateDevelopmentPorts(deployment)
+}
+
+if (mode === 'local-https' || mode === 'cloudflare-qa') {
+  if (web.NUXT_CLIENT_IP_MODE === 'local-development') {
+    warnings.push('proxy mode is using local-development client IP handling; use trusted-header only after inspecting the actual direct peer')
+  }
+}
+
+rejectProductionReuse({ ...web, ...api, ...deployment })
+
+for (const warning of warnings) console.warn(`WARN: ${warning}`)
+for (const error of errors) console.error(`ERROR: ${error}`)
+
+if (errors.length > 0) {
+  console.error(`Development environment validation failed with ${errors.length} error(s).`)
+  process.exit(1)
+}
+
+console.log(`Development environment validation passed for mode ${mode}.`)
+
+function parseArgs(argv) {
+  const result = {}
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (arg === '--help' || arg === '-h') {
+      result.help = true
+    } else if (arg === '--allow-placeholders') {
+      result.allowPlaceholders = true
+    } else if (arg.startsWith('--')) {
+      const key = arg.slice(2).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())
+      const value = argv[index + 1]
+      if (!value || value.startsWith('--')) throw new Error(`${arg} requires a value`)
+      result[key] = value
+      index += 1
+    } else {
+      throw new Error(`unknown argument: ${arg}`)
+    }
+  }
+  return result
+}
+
+function printUsage() {
+  console.log(`Usage: node scripts/validate-development-env --mode <mode> [options]
+
+Modes: ${[...MODES].join(', ')}
+
+Options:
+  --web-env <path>          Web environment file (default .env.web.development)
+  --api-env <path>          API environment file (default .env.api.development)
+  --deployment-env <path>  Compose environment file (default .env.deployment.development)
+  --allow-placeholders      Validate .example files without requiring generated secrets
+  --help                    Show this help`)
+}
+
+function readEnv(file, label, required = true) {
+  if (!fs.existsSync(file)) {
+    if (required) errors.push(`${label} environment file is missing`)
+    return {}
+  }
+  const values = {}
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/)
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const match = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
+    if (!match) continue
+    let value = match[2].trim()
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1)
+    }
+    values[match[1]] = value
+  }
+  return values
+}
+
+function requiredValue(values, key, label) {
+  const value = values[key]
+  if (value === undefined || value.trim() === '') {
+    errors.push(`${label} (${key}) is missing or empty`)
+    return undefined
+  }
+  if (isPlaceholder(value)) {
+    if (allowPlaceholders) warnings.push(`${label} (${key}) is still a placeholder in example validation`)
+    else errors.push(`${label} (${key}) must be replaced in a working environment`)
+  }
+  return value
+}
+
+function requiredUrl(values, key, label, database = false) {
+  const value = requiredValue(values, key, label)
+  if (!value) return undefined
+  try {
+    const parsed = new URL(value)
+    if (!database && !['http:', 'https:'].includes(parsed.protocol)) {
+      errors.push(`${label} (${key}) must use http or https`)
+    }
+    if (database && !['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+      errors.push(`${label} (${key}) must use postgres or postgresql`)
+    }
+    return parsed
+  } catch {
+    errors.push(`${label} (${key}) is not a valid URL`)
+    return undefined
+  }
+}
+
+function optionalUrl(value, key) {
+  if (!value || value.trim() === '') return undefined
+  try {
+    return new URL(value)
+  } catch {
+    errors.push(`${key} is not a valid URL`)
+    return undefined
+  }
+}
+
+function splitList(value) {
+  return (value || '').split(',').map(item => item.trim()).filter(Boolean)
+}
+
+function validateClientIp(values, appEnv, modeKey, cidrKey) {
+  const modeValue = values[modeKey] || 'local-development'
+  const modeName = modeValue.trim().replace('_', '-')
+  if (!['local-development', 'trusted-header'].includes(modeName)) {
+    errors.push(`${modeKey} must be local-development or trusted-header`)
+    return
+  }
+  const cidrs = splitList(values[cidrKey])
+  if (modeName === 'local-development') {
+    if (appEnv !== 'development') errors.push(`${modeKey}=local-development requires APP_ENV=development`)
+    return
+  }
+  if (cidrs.length === 0) {
+    errors.push(`${cidrKey} is required when ${modeKey}=trusted-header`)
+    return
+  }
+  for (const cidr of cidrs) {
+    if (!/^((\d{1,3}\.){3}\d{1,3}|[0-9a-f:]+)\/(\d{1,3})$/i.test(cidr)) {
+      errors.push(`${cidrKey} contains a malformed CIDR`)
+    }
+    if (cidr === '0.0.0.0/0' || cidr === '::/0') {
+      errors.push(`${cidrKey} must not contain a catch-all CIDR`)
+    }
+  }
+}
+
+function applyComposeOverrides(web, api, deployment) {
+  if (deployment.DEV_BROWSER_ORIGIN) web.NUXT_PUBLIC_WEB_URL = deployment.DEV_BROWSER_ORIGIN
+  if (deployment.DEV_AUTH_ORIGIN) web.AUTH_ORIGIN = deployment.DEV_AUTH_ORIGIN
+  if (deployment.DEV_API_CORS_ORIGIN) api.CORS_ALLOWED_ORIGINS = deployment.DEV_API_CORS_ORIGIN
+  if (deployment.DEV_OAUTH_REDIRECT_URL) api.GOOGLE_OAUTH_REDIRECT_URL = deployment.DEV_OAUTH_REDIRECT_URL
+
+  web.NUXT_AUTH_SERVER_BASE_URL = 'http://api:3000'
+  if (deployment.DEV_WEB_POSTGRES_USER && deployment.DEV_WEB_POSTGRES_PASSWORD && deployment.DEV_WEB_POSTGRES_DB) {
+    web.NUXT_WEB_DB_URL = `postgresql://${deployment.DEV_WEB_POSTGRES_USER}:${deployment.DEV_WEB_POSTGRES_PASSWORD}@web-postgres-dev:5432/${deployment.DEV_WEB_POSTGRES_DB}`
+  }
+  if (deployment.DEV_AUTH_POSTGRES_USER && deployment.DEV_AUTH_POSTGRES_PASSWORD && deployment.DEV_AUTH_POSTGRES_DB) {
+    api.DATABASE_URL = `postgresql://${deployment.DEV_AUTH_POSTGRES_USER}:${deployment.DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${deployment.DEV_AUTH_POSTGRES_DB}`
+  }
+}
+
+function validateDatabaseTarget(url, label, mode, serviceName) {
+  if (!url) return
+  const host = url.hostname.toLowerCase()
+  const container = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
+  if (container && host !== serviceName) {
+    errors.push(`${label} must use the development service ${serviceName} in container mode`)
+  }
+  if (!container && (host === 'auth-postgres-dev' || host === 'web-postgres-dev')) {
+    errors.push(`${label} uses container-only database DNS in a native mode`)
+  }
+  if (!url.pathname || url.pathname === '/') errors.push(`${label} must include an explicit database name`)
+}
+
+function validateDevelopmentPorts(values) {
+  const keys = ['DEV_WEB_PORT', 'DEV_API_PORT', 'DEV_AUTH_POSTGRES_PORT', 'DEV_WEB_POSTGRES_PORT']
+  const ports = keys.map(key => Number(values[key]))
+  if (ports.some(port => !Number.isInteger(port) || port < 1024 || port > 65535)) {
+    errors.push('development published ports must be unique non-privileged TCP ports')
+    return
+  }
+  if (new Set(ports).size !== ports.length) errors.push('development published ports must be unique')
+  if (ports.includes(3000) || ports.includes(3001) || ports.includes(5432)) {
+    warnings.push('development publication overlaps a conventional application/database port')
+  }
+}
+
+function rejectProductionReuse(values) {
+  const forbidden = [
+    'app.atlasauth.xyz',
+    'atlasauth.xyz',
+    'authserver-demo-postgres',
+    'atlas_server',
+    'atlas-auth-demo-network',
+    'authserver-demo_postgres_data',
+    '.env.web.production',
+    '.env.api.production',
+    '.env.production',
+  ]
+  const serialized = Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n').toLowerCase()
+  for (const marker of forbidden) {
+    if (serialized.includes(marker.toLowerCase())) {
+      errors.push(`development configuration reuses a production value or identity (${marker})`)
+    }
+  }
+}
+
+function isPlaceholder(value) {
+  return /CHANGE_ME|REPLACE_WITH|YOUR_|<[^>]+>|example\.com|development\.invalid/i.test(value)
+}
