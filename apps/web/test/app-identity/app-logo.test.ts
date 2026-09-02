@@ -64,12 +64,10 @@ test('NavSidebar and Dashboard use the same resolved runtime logo contract', () 
   assert.match(dashboard, /<NuxtImg v-if="appLogo" :src="appLogo" :alt="runtimeConfig\.public\.appName"/)
 })
 
-test('active and example web environments document the logo contract', () => {
+test('active and local example web environments document the logo contract', () => {
   const activeEnvironment = readFileSync(resolve(repositoryRoot, '.env.web.production'), 'utf8')
   const examples = [
     readWebSource('.env.example'),
-    readFileSync(resolve(repositoryRoot, '.env.web.production.example'), 'utf8'),
-    readFileSync(resolve(repositoryRoot, '.env.production.example'), 'utf8'),
   ]
 
   assert.match(activeEnvironment, /^NUXT_PUBLIC_APP_LOGO="\/logo\.svg"$/m)

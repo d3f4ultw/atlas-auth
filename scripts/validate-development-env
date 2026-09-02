@@ -29,8 +29,8 @@ if (!MODES.has(mode)) {
   errors.push('mode must be one of: ' + [...MODES].join(', '))
 }
 
-const web = readEnv(args.webEnv || '.env.web.development', 'Web')
-const api = readEnv(args.apiEnv || '.env.api.development', 'API')
+const web = readEnv(args.webEnv || 'apps/web/.env', 'Web')
+const api = readEnv(args.apiEnv || 'apps/api/.env', 'API')
 const containerMode = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
 const deployment = readEnv(
   args.deploymentEnv || '.env.deployment.development',
@@ -177,8 +177,8 @@ function printUsage() {
 Modes: ${[...MODES].join(', ')}
 
 Options:
-  --web-env <path>          Web environment file (default .env.web.development)
-  --api-env <path>          API environment file (default .env.api.development)
+  --web-env <path>          Web environment file (default apps/web/.env)
+  --api-env <path>          API environment file (default apps/api/.env)
   --deployment-env <path>  Compose environment file (default .env.deployment.development)
   --allow-placeholders      Validate .example files without requiring generated secrets
   --help                    Show this help`)

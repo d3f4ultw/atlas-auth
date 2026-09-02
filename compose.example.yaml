@@ -5,7 +5,7 @@ services:
     build:
       context: .
       dockerfile: Containerfile.web
-    env_file: .env.web.production.example
+    env_file: .env.web.production
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
@@ -35,7 +35,7 @@ services:
     build:
       context: .
       dockerfile: Containerfile.api
-    env_file: .env.api.production.example
+    env_file: .env.api.production
     expose:
       - "3000"
     healthcheck:

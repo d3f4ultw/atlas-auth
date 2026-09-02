@@ -19,8 +19,8 @@ PostgreSQL or SSH tunnel. Redis is optional and disabled by default.
 
 ```bash
 pnpm install
-cp .env.web.development.example apps/web/.env
-cp .env.api.development.example apps/api/.env
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 pnpm --filter web dev
 ```
 
@@ -32,13 +32,13 @@ In another shell:
 
 ## Podman quickstart
 
-Copy the three development examples, replace local-only placeholders, render,
-then start the isolated stack:
+Copy the deployment example, prepare the active Web/API env files, render, then
+start the isolated stack:
 
 ```bash
 cp .env.deployment.development.example .env.deployment.development
-cp .env.web.development.example .env.web.development
-cp .env.api.development.example .env.api.development
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 podman compose --env-file .env.deployment.development \
   -p atlas-auth-development -f compose.development.example.yaml config
 podman compose --env-file .env.deployment.development \
