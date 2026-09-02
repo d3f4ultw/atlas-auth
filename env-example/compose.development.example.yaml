@@ -1,0 +1,153 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Containerfile.web.development
+    env_file:
+      - "${DEV_WEB_ENV_FILE:-apps/web/.env}"
+    environment:
+      APP_ENV: development
+      NODE_ENV: development
+      HOST: 0.0.0.0
+      PORT: "3001"
+      NITRO_HOST: 0.0.0.0
+      NITRO_PORT: "3001"
+      NUXT_HOST: 0.0.0.0
+      AUTH_ORIGIN: "${DEV_AUTH_ORIGIN:-http://localhost:3101/api/auth}"
+      NUXT_PUBLIC_WEB_URL: "${DEV_BROWSER_ORIGIN:-http://localhost:3101}"
+      NUXT_AUTH_SERVER_BASE_URL: http://api:3000
+      NUXT_WEB_DB_URL: "postgresql://${DEV_WEB_POSTGRES_USER:-atlas_web_dev}:${DEV_WEB_POSTGRES_PASSWORD:?Set DEV_WEB_POSTGRES_PASSWORD}@web-postgres-dev:5432/${DEV_WEB_POSTGRES_DB:-atlas_web_dev}"
+    ports:
+      - "127.0.0.1:${DEV_WEB_PORT:-3101}:3001"
+    volumes:
+      - ".:/workspace"
+      - web_node_modules:/workspace/node_modules
+      - web_app_node_modules:/workspace/apps/web/node_modules
+      - pnpm_store:/pnpm/store
+    working_dir: /workspace
+    depends_on:
+      api:
+        condition: service_healthy
+      web-postgres-dev:
+        condition: service_healthy
+    networks:
+      - development
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3001/api/health')
+          .then(r => process.exit(r.ok ? 0 : 1))
+          .catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  api:
+    build:
+      context: .
+      dockerfile: Containerfile.api.development
+    env_file:
+      - "${DEV_API_ENV_FILE:-apps/api/.env}"
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "3000"
+      APP_ENV: development
+      DATABASE_URL: "postgresql://${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}:${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
+      CORS_ALLOWED_ORIGINS: "${DEV_API_CORS_ORIGIN:-http://localhost:3101}"
+      GOOGLE_OAUTH_REDIRECT_URL: "${DEV_OAUTH_REDIRECT_URL:-http://localhost:3101/api/bff/auth/oauth/google/callback}"
+    ports:
+      - "127.0.0.1:${DEV_API_PORT:-3100}:3000"
+    volumes:
+      - ".:/workspace"
+      - cargo_registry:/usr/local/cargo/registry
+      - cargo_git:/usr/local/cargo/git
+      - api_target:/workspace/apps/api/target
+    working_dir: /workspace/apps/api
+    depends_on:
+      auth-postgres-dev:
+        condition: service_healthy
+    networks:
+      - development
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl --fail --silent --show-error
+          http://127.0.0.1:3000/api/health >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  auth-postgres-dev:
+    image: docker.io/library/postgres:16-bookworm
+    environment:
+      POSTGRES_DB: "${DEV_AUTH_POSTGRES_DB:-new_project_auth_dev}"
+      POSTGRES_USER: "${DEV_AUTH_POSTGRES_USER:-new_project_auth_dev}"
+      POSTGRES_PASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD in the development deployment env}"
+    ports:
+      - "127.0.0.1:${DEV_AUTH_POSTGRES_PORT:-15433}:5432"
+    volumes:
+      - auth_postgres_data:/var/lib/postgresql/data
+      - "./schemas/api/schema.sql:/docker-entrypoint-initdb.d/10-api-schema.sql:ro"
+    networks:
+      development:
+        aliases:
+          - auth-postgres-dev
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  web-postgres-dev:
+    image: docker.io/library/postgres:16-bookworm
+    environment:
+      POSTGRES_DB: "${DEV_WEB_POSTGRES_DB:-new_project_web_dev}"
+      POSTGRES_USER: "${DEV_WEB_POSTGRES_USER:-new_project_web_dev}"
+      POSTGRES_PASSWORD: "${DEV_WEB_POSTGRES_PASSWORD:?Set DEV_WEB_POSTGRES_PASSWORD in the development deployment env}"
+    ports:
+      - "127.0.0.1:${DEV_WEB_POSTGRES_PORT:-15434}:5432"
+    volumes:
+      - web_postgres_data:/var/lib/postgresql/data
+      - "./schemas/web/schema.sql:/docker-entrypoint-initdb.d/10-web-schema.sql:ro"
+    networks:
+      development:
+        aliases:
+          - web-postgres-dev
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+networks:
+  development:
+    name: "${DEV_NETWORK_NAME:-new-project-development-network}"
+    driver: bridge
+
+volumes:
+  web_node_modules:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-web-node-modules"
+  web_app_node_modules:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-web-app-node-modules"
+  pnpm_store:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-pnpm-store"
+  cargo_registry:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-cargo-registry"
+  cargo_git:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-cargo-git"
+  api_target:
+    name: "${DEV_PROJECT_NAME:-new-project-development}-api-target"
+  auth_postgres_data:
+    name: "${DEV_AUTH_POSTGRES_VOLUME:-new-project-development-auth-postgres-data}"
+  web_postgres_data:
+    name: "${DEV_WEB_POSTGRES_VOLUME:-new-project-development-web-postgres-data}"

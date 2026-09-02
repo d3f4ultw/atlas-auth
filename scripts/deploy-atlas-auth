@@ -17,7 +17,7 @@ esac
 
 if [[ ! -f "$DEPLOYMENT_ENV_FILE" ]]; then
   echo "Deployment configuration not found: $DEPLOYMENT_ENV_FILE" >&2
-  echo "Copy deployment-config.example to .env.deployment and set per-product values." >&2
+  echo "Copy env-example/.env.deployment.example to .env.deployment and set per-product values." >&2
   exit 1
 fi
 

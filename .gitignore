@@ -88,7 +88,11 @@ target/
 !/Caddyfile.development
 !/Containerfile.web.development
 !/Containerfile.api.development
+!env-example/.env.api.development.example
+!env-example/.env.deployment.development.example
+!env-example/.env.deployment.example
 !env-example/.env.api.production.example
+!env-example/.env.web.development.example
 !env-example/.env.web.production.example
 **/.env *
 *.secret

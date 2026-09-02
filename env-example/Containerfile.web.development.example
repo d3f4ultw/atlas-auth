@@ -1,0 +1,14 @@
+# Development-only Web image. This is intentionally separate from
+# Containerfile.web, which remains a production artifact image.
+FROM docker.io/library/node:24-bookworm
+
+RUN corepack enable \
+    && corepack prepare pnpm@11.4.0 --activate \
+    && mkdir -p /pnpm/store
+
+WORKDIR /workspace
+ENV PNPM_STORE_DIR=/pnpm/store
+
+EXPOSE 3001
+
+CMD ["sh", "-c", "pnpm install --frozen-lockfile && pnpm --filter web db:migrate && pnpm --filter web dev --host 0.0.0.0 --port 3001"]
