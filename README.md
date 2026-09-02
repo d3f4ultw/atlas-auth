@@ -59,4 +59,5 @@ cd apps/api && cargo check && cargo test
 ```
 
 See [testing](docs/testing.md), [PostgreSQL development](docs/postgres-development.md),
-and [troubleshooting](docs/troubleshooting.md) for the complete contracts.
+and [troubleshooting](docs/troubleshooting.md) for the complete contracts,
+including clean database bootstrap and reset.

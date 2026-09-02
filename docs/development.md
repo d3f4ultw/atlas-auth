@@ -13,8 +13,10 @@ networking, two PostgreSQL services, health checks, or final artifacts matter.
 - optional Caddy for local HTTPS;
 - optional `cloudflared`/`cloudflared.exe` for external QA only.
 
-Redis is optional and disabled by default. `sqlx-cli` is needed only for the
-chosen migration workflow, not for every application startup.
+Redis is optional and disabled by default. The development Compose workflow
+does not require host `sqlx-cli`: the API development image runs its embedded
+SQLx migration command, and the Web development image runs the existing Web
+migration runner before starting the application.
 
 ## First clone
 
@@ -144,6 +146,22 @@ podman compose --env-file .env.deployment.development \
   -f compose.development.example.yaml config
 ```
 
+The PostgreSQL services mount generated, schema-only snapshots from
+`schemas/api/schema.sql` and `schemas/web/schema.sql`. PostgreSQL executes the
+matching `/docker-entrypoint-initdb.d/` file only when that service's data
+directory is empty. The API and Web containers then run their canonical
+migrations before starting, establishing migration history and applying any
+future forward migrations to an existing development volume.
+
+Regenerate or validate the snapshots only with isolated disposable resources:
+
+```bash
+scripts/database-schema-bootstrap generate
+scripts/database-schema-bootstrap validate-static
+scripts/database-schema-bootstrap validate-fresh
+scripts/database-schema-bootstrap check-drift
+```
+
 Start the isolated stack:
 
 ```bash
@@ -151,6 +169,11 @@ podman compose --env-file .env.deployment.development \
   -p atlas-auth-development \
   -f compose.development.example.yaml up --build
 ```
+
+On the first clean start, both empty databases load their schema snapshots,
+the API/Web migration runners record current migration history, and the
+services start without a seed user or other application data. Create the first
+development account through the normal registration flow.
 
 The stack uses `web`, `api`, `auth-postgres-dev`, and `web-postgres-dev` on a
 dedicated network. Web uses `api:3000`; API uses
@@ -179,8 +202,29 @@ podman compose --env-file .env.deployment.development \
   -f compose.development.example.yaml down
 ```
 
-Use `down --volumes` only when intentionally resetting these named development
+Do not use `down --volumes` for this reset: it also removes development cache
 volumes. Never run an unscoped `down`, prune, or volume removal command.
+
+To reset only the two development databases, stop this project, verify that
+`DEV_AUTH_POSTGRES_VOLUME` and `DEV_WEB_POSTGRES_VOLUME` resolve to the
+development-only names in `.env.deployment.development`, remove exactly those
+two volumes, and start the same project again. With the default example values,
+the final removal command is explicitly scoped to these two names:
+
+```bash
+podman volume inspect \
+  atlas-auth-development-auth-postgres-data \
+  atlas-auth-development-web-postgres-data
+podman volume rm \
+  atlas-auth-development-auth-postgres-data \
+  atlas-auth-development-web-postgres-data
+```
+
+If the copied deployment file uses custom names, substitute those exact names
+only after inspecting them and confirming they are development-only. Do not
+remove cache volumes and do not use a global Podman prune. A normal restart or
+`up` against an existing volume does not rerun the PostgreSQL entrypoint
+snapshots.
 
 ## Hot development and final images
 

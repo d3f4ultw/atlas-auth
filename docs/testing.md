@@ -25,6 +25,37 @@ cargo test
 Run these against development dependencies or isolated temporary validation
 containers. Do not install tooling into or rebuild a production runtime.
 
+## Database schema validation
+
+The committed snapshots are generated from the canonical migrations and contain
+structure only. Validate them with disposable PostgreSQL 16 resources:
+
+```bash
+scripts/database-schema-bootstrap validate-static
+scripts/database-schema-bootstrap validate-fresh
+scripts/database-schema-bootstrap check-drift
+```
+
+The checks assert that the API has 14 application tables plus
+`_sqlx_migrations`, `pgcrypto`, the expected indexes/constraints/foreign keys,
+and zero application rows. The Web database has exactly three total tables:
+`app_user_profiles`, `user_preferences`, and `web_schema_migrations`; only the
+two application tables must remain empty, while the migration table may contain
+only its expected four metadata versions after migration.
+
+The drift check compares both paths independently:
+
+```text
+empty database → canonical migrations
+empty database → schema snapshot → canonical migrations
+```
+
+Their schema-only catalog dumps must match. Validation must use uniquely named,
+disposable development containers and must never reuse development Compose
+volumes or production resources. Migration-history rows are the only permitted
+post-migration writes; no users, sessions, tokens, OAuth state, profiles, or
+preferences are seeded.
+
 ## Health and readiness order
 
 1. Web `/api/health`.
