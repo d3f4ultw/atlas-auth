@@ -94,7 +94,7 @@ copy a production subnet or guess a CIDR:
 ```bash
 podman compose --env-file .env.deployment.development \
   -p atlas-auth-development \
-  -f compose.development.example.yaml config
+  -f compose.development.yaml config
 podman network inspect atlas-auth-development-network
 podman inspect <web-container> <api-container> \
   --format '{{range $name, $v := .NetworkSettings.Networks}}{{$name}} ip={{$v.IPAddress}} gateway={{$v.Gateway}} aliases={{$v.Aliases}}{{"\n"}}{{end}}'

@@ -143,7 +143,7 @@ files. Render before starting:
 ```bash
 podman compose --env-file .env.deployment.development \
   -p atlas-auth-development \
-  -f compose.development.example.yaml config
+  -f compose.development.yaml config
 ```
 
 The PostgreSQL services mount generated, schema-only snapshots from
@@ -167,7 +167,7 @@ Start the isolated stack:
 ```bash
 podman compose --env-file .env.deployment.development \
   -p atlas-auth-development \
-  -f compose.development.example.yaml up --build
+  -f compose.development.yaml up --build
 ```
 
 On the first clean start, both empty databases load their schema snapshots,
@@ -199,7 +199,7 @@ Stop only this development project:
 ```bash
 podman compose --env-file .env.deployment.development \
   -p atlas-auth-development \
-  -f compose.development.example.yaml down
+  -f compose.development.yaml down
 ```
 
 Do not use `down --volumes` for this reset: it also removes development cache

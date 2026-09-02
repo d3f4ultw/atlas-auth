@@ -43,6 +43,7 @@ target
 .env.production
 compose.vps.yaml
 dump.rdb
+env-example/
 apps/api/.env.example
 apps/web/.env.example
 
