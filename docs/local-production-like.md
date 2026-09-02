@@ -46,16 +46,16 @@ publication if it is not `3101`:
 
 ```bash
 export DEV_WEB_PORT=3101
-caddy validate --config Caddyfile.development.example --adapter caddyfile
-caddy run --config Caddyfile.development.example --adapter caddyfile
+caddy validate --config Caddyfile.development --adapter caddyfile
+caddy run --config Caddyfile.development --adapter caddyfile
 ```
 
 PowerShell:
 
 ```powershell
 $env:DEV_WEB_PORT = '3101'
-caddy validate --config Caddyfile.development.example --adapter caddyfile
-caddy run --config Caddyfile.development.example --adapter caddyfile
+caddy validate --config Caddyfile.development --adapter caddyfile
+caddy run --config Caddyfile.development --adapter caddyfile
 ```
 
 The example uses `app.localhost`, HTTP port `3080`, HTTPS port `3443`, and a

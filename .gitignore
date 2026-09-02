@@ -84,10 +84,12 @@ target/
 !.env.example
 !**/.env.example
 !/.env.deployment.development.example
-!/compose.development.example.yaml
-!/Caddyfile.development.example
+!/compose.development.yaml
+!/Caddyfile.development
 !/Containerfile.web.development
 !/Containerfile.api.development
+!env-example/.env.api.production.example
+!env-example/.env.web.production.example
 **/.env *
 *.secret
 *.secrets

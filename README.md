@@ -40,9 +40,9 @@ cp .env.deployment.development.example .env.deployment.development
 cp apps/web/.env.example apps/web/.env
 cp apps/api/.env.example apps/api/.env
 podman compose --env-file .env.deployment.development \
-  -p atlas-auth-development -f compose.development.example.yaml config
+  -p atlas-auth-development -f compose.development.yaml config
 podman compose --env-file .env.deployment.development \
-  -p atlas-auth-development -f compose.development.example.yaml up --build
+  -p atlas-auth-development -f compose.development.yaml up --build
 ```
 
 Read the detailed guides before using PostgreSQL tunnels, Caddy, or Cloudflare.
