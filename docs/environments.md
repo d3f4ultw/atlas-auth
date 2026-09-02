@@ -48,6 +48,12 @@ exactly: scheme, host, and port; no path.
 `NUXT_PUBLIC_WEB_URL` is the browser origin and must not include that path.
 `NUXT_PUBLIC_POST_AUTH_ROUTE` is an internal path, normally `/dashboard`.
 
+Development templates are stored in `env-example/`. Copy the Web and API
+templates into `apps/web/.env` and `apps/api/.env`, and copy
+`.env.deployment.development.example` into the repository root as
+`.env.deployment.development`. The resulting `.env` files contain local values
+and must not be committed.
+
 ## Environment matrix
 
 The values below are examples. Keep all values for one row consistent.

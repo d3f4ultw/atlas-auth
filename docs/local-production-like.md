@@ -41,7 +41,7 @@ network, volumes, and ports are present.
 
 ## Caddy
 
-Copy the example for local use or pass it directly to Caddy. Export the Web
+Use the active `Caddyfile.development` configuration. Export the Web
 publication if it is not `3101`:
 
 ```bash
@@ -58,9 +58,9 @@ caddy validate --config Caddyfile.development --adapter caddyfile
 caddy run --config Caddyfile.development --adapter caddyfile
 ```
 
-The example uses `app.localhost`, HTTP port `3080`, HTTPS port `3443`, and a
-local Caddy CA. If the hostname does not resolve to loopback on the target
-machine, add a hosts entry for `127.0.0.1 app.localhost` and verify it.
+The configuration uses `app.localhost`, HTTP port `3080`, HTTPS port `3443`,
+and a local Caddy CA. If the hostname does not resolve to loopback on the
+target machine, add a hosts entry for `127.0.0.1 app.localhost` and verify it.
 
 Test both paths:
 
