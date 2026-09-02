@@ -30,8 +30,8 @@ For native Web/API processes, copy the development examples into the locations
 loaded by each process and replace the local-only secret placeholders:
 
 ```bash
-cp .env.web.development.example apps/web/.env
-cp .env.api.development.example apps/api/.env
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 ```
 
 The native examples use `localhost:3001` for Web and loopback PostgreSQL
@@ -45,8 +45,8 @@ This mode does not require WSL.
 PowerShell:
 
 ```powershell
-Copy-Item .env.web.development.example apps/web/.env
-Copy-Item .env.api.development.example apps/api/.env
+Copy-Item apps/web/.env.example apps/web/.env
+Copy-Item apps/api/.env.example apps/api/.env
 pnpm install
 pnpm --filter web dev
 ```
@@ -82,8 +82,8 @@ Node/pnpm, Rust, and OpenSSH inside the selected WSL distribution.
 Bash inside WSL:
 
 ```bash
-cp .env.web.development.example apps/web/.env
-cp .env.api.development.example apps/api/.env
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 pnpm install
 pnpm --filter web dev --host 0.0.0.0 --port 3001
 ```
@@ -116,8 +116,8 @@ container `127.0.0.1` is the WSL host.
 Use the same Bash workflow as WSL without the Windows browser forwarding step:
 
 ```bash
-cp .env.web.development.example apps/web/.env
-cp .env.api.development.example apps/api/.env
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 pnpm install
 pnpm --filter web dev
 (cd apps/api && cargo run)
@@ -129,12 +129,12 @@ for private native development.
 
 ## Local Podman development
 
-Copy the three root-level development examples:
+Copy the deployment example and prepare the active Web/API env files:
 
 ```bash
 cp .env.deployment.development.example .env.deployment.development
-cp .env.web.development.example .env.web.development
-cp .env.api.development.example .env.api.development
+cp apps/web/.env.example apps/web/.env
+cp apps/api/.env.example apps/api/.env
 ```
 
 Replace the two PostgreSQL passwords consistently in the deployment and API/Web

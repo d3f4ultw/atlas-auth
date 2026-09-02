@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Containerfile.web.development
     env_file:
-      - "${DEV_WEB_ENV_FILE:-.env.web.development}"
+      - "${DEV_WEB_ENV_FILE:-apps/web/.env}"
     environment:
       APP_ENV: development
       NODE_ENV: development
@@ -49,7 +49,7 @@ services:
       context: .
       dockerfile: Containerfile.api.development
     env_file:
-      - "${DEV_API_ENV_FILE:-.env.api.development}"
+      - "${DEV_API_ENV_FILE:-apps/api/.env}"
     environment:
       APP_HOST: 0.0.0.0
       APP_PORT: "3000"

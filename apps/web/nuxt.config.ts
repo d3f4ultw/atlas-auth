@@ -109,8 +109,7 @@ export default defineNuxtConfig({
     // from `NUXT_`-prefixed environment variables that match these keys
     // (camelCase -> UPPER_SNAKE): NUXT_AUTH_SERVER_BASE_URL, NUXT_SECRET,
     // NUXT_WEB_DB_URL. Those canonical names are provided by
-    // `.env.production` / the container environment — see
-    // `.env.production.example`.
+    // `.env.web.production` / the container environment.
     //
     // The `process.env` expressions below are build/dev-time defaults only.
     // The non-canonical names (NUXT_AUTHSERVER_BASE_URL, WEB_DATABASE_URL)

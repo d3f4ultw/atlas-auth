@@ -83,11 +83,7 @@ target/
 !/.env
 !.env.example
 !**/.env.example
-!/.env.web.production.example
-!/.env.api.production.example
 !/.env.deployment.development.example
-!/.env.web.development.example
-!/.env.api.development.example
 !/compose.development.example.yaml
 !/Caddyfile.development.example
 !/Containerfile.web.development
@@ -103,7 +99,6 @@ credentials/
 /.env.production
 /compose.vps.yaml
 /dump.rdb
-/.env.production.example
 /apps/api/.env.example
 /apps/web/.env.example
 
