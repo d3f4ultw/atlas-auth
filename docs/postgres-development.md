@@ -34,10 +34,32 @@ role and development-only test data.
 
 ## Schema ownership
 
-AuthServer schema is owned by the API migration/schema workflow. For a fresh
-dedicated API database, follow `apps/api/schema/README.md` and use its
-initializer or the intentionally selected SQLx migration path; do not mix
-owners without recording the decision.
+Both databases use canonical migrations as their only schema authority.
+
+* API/Auth: `apps/api/migrations/*.up.sql`, executed in development by the
+  embedded `cargo run --bin api-db-migrate` command.
+* Web: `apps/web/server/db/migrations/*.up.sql`, executed by
+  `pnpm --filter web db:migrate`.
+
+`schemas/api/schema.sql` and `schemas/web/schema.sql` are generated PostgreSQL
+16 schema-only snapshots. They are used only for empty-volume bootstrap and
+inspection. They must never be hand-edited or treated as a second migration
+authority. Regenerate them from disposable databases with
+`scripts/database-schema-bootstrap generate`.
+
+The API snapshot contains 14 application tables, `pgcrypto`, and the
+structural SQLx `_sqlx_migrations` table. The current hand-authored
+`apps/api/schema/` initializer was incomplete and has been retired.
+
+The Web database contains exactly three tables:
+
+* `app_user_profiles`;
+* `user_preferences`;
+* `web_schema_migrations`.
+
+The first two are the only Web application tables. The third stores only
+migration metadata after the runner executes. Web must never contain AuthServer
+tables.
 
 Web profile/preferences schema is owned by the Web migration runner:
 
@@ -47,6 +69,26 @@ pnpm --filter web db:migrate
 
 Use `db:migrate:down` only against a disposable development/test Web database.
 Production migrations remain a separately reviewed forward-only operation.
+
+The snapshots are mounted into the matching PostgreSQL service at
+`/docker-entrypoint-initdb.d/10-api-schema.sql` and
+`/docker-entrypoint-initdb.d/10-web-schema.sql`. PostgreSQL processes those
+files only for an empty data directory. A normal restart does not recreate or
+reset schemas; existing development volumes are upgraded by the canonical
+migration commands.
+
+Before the Web runner runs, all three structures exist and all three tables
+are empty. After it runs, `app_user_profiles` and `user_preferences` remain
+empty and `web_schema_migrations` contains exactly the four expected metadata
+versions (`000` through `003`). Migration metadata is not seed/application
+data.
+
+For a complete object and no-data check, run:
+
+```bash
+scripts/database-schema-bootstrap validate-fresh
+scripts/database-schema-bootstrap check-drift
+```
 
 ## Discover a VPS development database
 

@@ -14,4 +14,4 @@ WORKDIR /workspace/apps/api
 
 EXPOSE 3000
 
-CMD ["cargo", "run"]
+CMD ["sh", "-lc", "cargo run --bin api-db-migrate && cargo run --bin api"]

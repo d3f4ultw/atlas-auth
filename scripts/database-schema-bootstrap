@@ -1,0 +1,763 @@
+#!/usr/bin/env bash
+# Development-only schema snapshot generation and validation.
+#
+# This script creates only uniquely named, disposable PostgreSQL 16 containers
+# and a temporary network. It never reads an environment file or accepts a
+# database URL, so it cannot target the development Compose volumes or a
+# production database by accident.
+
+set -euo pipefail
+
+export LC_ALL=C
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+POSTGRES_IMAGE="${SCHEMA_POSTGRES_IMAGE:-docker.io/library/postgres:16-bookworm}"
+API_TOOL_IMAGE="${SCHEMA_API_TOOL_IMAGE:-atlas-auth-schema-api-tools:local}"
+WEB_TOOL_IMAGE="${SCHEMA_WEB_TOOL_IMAGE:-atlas-auth-schema-web-tools:local}"
+
+VALIDATION_ROOT=""
+NETWORK_NAME=""
+API_DB_CONTAINER=""
+WEB_DB_CONTAINER=""
+API_RUNNER_CONTAINER=""
+WEB_RUNNER_CONTAINER=""
+API_APP_CONTAINER=""
+
+API_DB_NAME="atlas_schema_api"
+API_DB_USER="atlas_schema_api"
+API_DB_PASSWORD="schema-validation-api-only"
+WEB_DB_NAME="atlas_schema_web"
+WEB_DB_USER="atlas_schema_web"
+WEB_DB_PASSWORD="schema-validation-web-only"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/database-schema-bootstrap <command>
+
+Commands:
+  generate        Generate schemas/api/schema.sql and schemas/web/schema.sql.
+  validate-static Validate generated markers, object allowlists, and no-data rules.
+  validate-fresh  Bootstrap disposable PostgreSQL 16 targets from snapshots,
+                  run canonical migration commands, and validate rows/objects.
+  check-drift     Compare canonical-migrations-only and snapshot-bootstrap catalogs.
+
+The commands use only disposable containers and never accept a database URL.
+EOF
+}
+
+die() {
+    printf 'ERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"
+}
+
+cleanup() {
+    set +e
+    if [[ -n "$API_APP_CONTAINER" ]]; then
+        podman rm -f "$API_APP_CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$API_RUNNER_CONTAINER" ]]; then
+        podman rm -f "$API_RUNNER_CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$WEB_RUNNER_CONTAINER" ]]; then
+        podman rm -f "$WEB_RUNNER_CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$API_DB_CONTAINER" ]]; then
+        podman rm -f "$API_DB_CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$WEB_DB_CONTAINER" ]]; then
+        podman rm -f "$WEB_DB_CONTAINER" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$NETWORK_NAME" ]]; then
+        podman network rm "$NETWORK_NAME" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$VALIDATION_ROOT" && -d "$VALIDATION_ROOT" ]]; then
+        rm -rf -- "$VALIDATION_ROOT"
+    fi
+}
+
+trap cleanup EXIT
+
+source_files() {
+    local directory="$1"
+    (
+        cd "$REPO_ROOT"
+        rg --files "$directory" -g '*.up.sql' | LC_ALL=C sort
+    )
+}
+
+source_fingerprint() {
+    local directory="$1"
+    local file
+    local -a files=()
+
+    mapfile -t files < <(source_files "$directory")
+    [[ "${#files[@]}" -gt 0 ]] || die "no .up.sql files found under $directory"
+
+    for file in "${files[@]}"; do
+        sha256sum "$REPO_ROOT/$file"
+    done | sha256sum | awk '{print $1}'
+}
+
+migration_versions() {
+    local directory="$1"
+    source_files "$directory" | sed 's#.*/##' | sed 's#\.up\.sql$##' | paste -sd, -
+}
+
+validate_migration_versions() {
+    local directory="$1"
+    local file base version count unique_count
+    local -a files=()
+
+    mapfile -t files < <(source_files "$directory")
+    count="${#files[@]}"
+    [[ "$count" -gt 0 ]] || die "no migrations found under $directory"
+
+    for file in "${files[@]}"; do
+        base="${file##*/}"
+        version="${base%%_*}"
+        [[ "$base" =~ ^[0-9]+_[A-Za-z0-9][A-Za-z0-9_-]*\.up\.sql$ ]] \
+            || die "invalid migration filename: $file"
+        printf '%s\n' "$version"
+    done > "$VALIDATION_ROOT/${directory//\//-}-versions"
+
+    unique_count="$(LC_ALL=C sort -u "$VALIDATION_ROOT/${directory//\//-}-versions" | awk 'NF { count++ } END { print count + 0 }')"
+    [[ "$count" == "$unique_count" ]] \
+        || die "duplicate migration version under $directory"
+}
+
+expected_api_tables() {
+    printf '%s\n' \
+        _sqlx_migrations \
+        auth_challenges \
+        email_change_tokens \
+        email_verification_tokens \
+        oauth_accounts \
+        oauth_states \
+        password_reset_cycles \
+        password_reset_delivery_reservations \
+        password_reset_tokens \
+        recovery_codes \
+        refresh_tokens \
+        security_events \
+        sessions \
+        two_factor_pending \
+        users
+}
+
+expected_web_tables() {
+    printf '%s\n' app_user_profiles user_preferences web_schema_migrations
+}
+
+expected_api_indexes() {
+    printf '%s\n' \
+        auth_challenges_user_active_idx \
+        auth_challenges_user_id_idx \
+        email_change_tokens_lookup_idx \
+        email_change_tokens_token_hash_idx \
+        email_change_tokens_user_id_idx \
+        email_verification_tokens_lookup_idx \
+        email_verification_tokens_user_id_idx \
+        idx_reservations_user_id \
+        oauth_states_state_hash_idx \
+        password_reset_tokens_lookup_idx \
+        password_reset_tokens_token_hash_idx \
+        password_reset_tokens_user_id_idx \
+        recovery_codes_user_code_lookup_idx \
+        recovery_codes_user_id_idx \
+        refresh_tokens_session_id_idx \
+        refresh_tokens_token_family_id_idx \
+        security_events_created_at_idx \
+        security_events_session_id_idx \
+        security_events_user_id_idx \
+        sessions_user_id_idx
+}
+
+expected_web_indexes() {
+    printf '%s\n' idx_app_user_profiles_auth_user_id idx_user_preferences_auth_user_id
+}
+
+ensure_tool_images() {
+    if ! podman image exists "$API_TOOL_IMAGE" >/dev/null 2>&1; then
+        podman build --file "$REPO_ROOT/Containerfile.api.development" \
+            --tag "$API_TOOL_IMAGE" "$REPO_ROOT"
+    fi
+
+    if ! podman image exists "$WEB_TOOL_IMAGE" >/dev/null 2>&1; then
+        podman build --file "$REPO_ROOT/Containerfile.web.development" \
+            --tag "$WEB_TOOL_IMAGE" "$REPO_ROOT"
+    fi
+}
+
+init_validation_workspace() {
+    VALIDATION_ROOT="$(mktemp -d /tmp/atlas-schema-bootstrap.XXXXXX)"
+    NETWORK_NAME="atlas-schema-validation-network-$$"
+    API_DB_CONTAINER="atlas-schema-validation-api-$$"
+    WEB_DB_CONTAINER="atlas-schema-validation-web-$$"
+    API_RUNNER_CONTAINER="atlas-schema-validation-api-runner-$$"
+    WEB_RUNNER_CONTAINER="atlas-schema-validation-web-runner-$$"
+    API_APP_CONTAINER="atlas-schema-validation-api-app-$$"
+
+    mkdir -p "$VALIDATION_ROOT/api-target" "$VALIDATION_ROOT/cargo" \
+        "$VALIDATION_ROOT/web-pnpm-store"
+    podman network create "$NETWORK_NAME" >/dev/null
+}
+
+reset_database_container() {
+    local kind="$1"
+    if [[ "$kind" == api ]]; then
+        podman rm -f "$API_DB_CONTAINER" >/dev/null 2>&1 || true
+    else
+        podman rm -f "$WEB_DB_CONTAINER" >/dev/null 2>&1 || true
+    fi
+}
+
+wait_for_database() {
+    local container="$1"
+    local user="$2"
+    local database="$3"
+    local password="$4"
+    local attempt
+
+    for attempt in $(seq 1 60); do
+        if podman exec "$container" pg_isready -U "$user" -d "$database" >/dev/null 2>&1 \
+            && podman exec --env "PGPASSWORD=$password" "$container" \
+                psql --dbname="$database" --username="$user" --no-psqlrc \
+                --command='SELECT 1' >/dev/null 2>&1; then
+            sleep 1
+            if podman exec "$container" pg_isready -U "$user" -d "$database" >/dev/null 2>&1 \
+                && podman exec --env "PGPASSWORD=$password" "$container" \
+                    psql --dbname="$database" --username="$user" --no-psqlrc \
+                    --command='SELECT 1' >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep 1
+    done
+
+    die "PostgreSQL container did not become ready: $container"
+}
+
+start_database() {
+    local kind="$1"
+    local container database user password alias schema_file
+    local -a mount_args=()
+
+    if [[ "$kind" == api ]]; then
+        container="$API_DB_CONTAINER"
+        database="$API_DB_NAME"
+        user="$API_DB_USER"
+        password="$API_DB_PASSWORD"
+        alias="api-schema-db"
+        schema_file="${2:-}"
+    else
+        container="$WEB_DB_CONTAINER"
+        database="$WEB_DB_NAME"
+        user="$WEB_DB_USER"
+        password="$WEB_DB_PASSWORD"
+        alias="web-schema-db"
+        schema_file="${2:-}"
+    fi
+
+    if [[ -n "$schema_file" ]]; then
+        mount_args=(-v "$REPO_ROOT/$schema_file:/docker-entrypoint-initdb.d/10-${kind}-schema.sql:ro,Z")
+    fi
+
+    podman run --detach --name "$container" \
+        --network "$NETWORK_NAME" --network-alias "$alias" \
+        --env "POSTGRES_DB=$database" \
+        --env "POSTGRES_USER=$user" \
+        --env "POSTGRES_PASSWORD=$password" \
+        "${mount_args[@]}" \
+        "$POSTGRES_IMAGE" >/dev/null
+
+    wait_for_database "$container" "$user" "$database" "$password"
+}
+
+api_database_url() {
+    printf 'postgresql://%s:%s@api-schema-db:5432/%s' \
+        "$API_DB_USER" "$API_DB_PASSWORD" "$API_DB_NAME"
+}
+
+web_database_url() {
+    printf 'postgresql://%s:%s@web-schema-db:5432/%s' \
+        "$WEB_DB_USER" "$WEB_DB_PASSWORD" "$WEB_DB_NAME"
+}
+
+run_api_migrations() {
+    podman run --rm --name "$API_RUNNER_CONTAINER" \
+        --network "$NETWORK_NAME" \
+        --volume "$REPO_ROOT:/workspace:ro,Z" \
+        --volume "$VALIDATION_ROOT/api-target:/workspace/apps/api/target:Z" \
+        --volume "$VALIDATION_ROOT/cargo:/usr/local/cargo/registry:Z" \
+        --workdir /workspace/apps/api \
+        --env "DATABASE_URL=$(api_database_url)" \
+        --env APP_ENV=development \
+        "$API_TOOL_IMAGE" \
+        cargo run --quiet --bin api-db-migrate
+}
+
+run_web_migrations() {
+    podman run --rm --name "$WEB_RUNNER_CONTAINER" \
+        --network "$NETWORK_NAME" \
+        --volume "$REPO_ROOT:/source:ro,Z" \
+        --volume "$VALIDATION_ROOT/web-pnpm-store:/pnpm/store:Z" \
+        --tmpfs /workspace \
+        --tmpfs /workspace/node_modules \
+        --tmpfs /workspace/apps/web/node_modules \
+        --tmpfs /workspace/apps/web/.nuxt \
+        --workdir /workspace \
+        --env "NUXT_WEB_DB_URL=$(web_database_url)" \
+        --env CI=1 \
+        "$WEB_TOOL_IMAGE" \
+        bash -lc 'set -o pipefail; tar -C /source --exclude=.git --exclude=.codegraph --exclude=target --exclude=node_modules --exclude=.pnpm-store --exclude=.nuxt --exclude=".env*" -cf - . | tar -C /workspace -xf - && pnpm install --ignore-scripts --frozen-lockfile --reporter=append-only && pnpm --filter web db:migrate'
+}
+
+dump_database() {
+    local kind="$1"
+    local output="$2"
+    local container user database password
+
+    if [[ "$kind" == api ]]; then
+        container="$API_DB_CONTAINER"
+        user="$API_DB_USER"
+        database="$API_DB_NAME"
+        password="$API_DB_PASSWORD"
+    else
+        container="$WEB_DB_CONTAINER"
+        user="$WEB_DB_USER"
+        database="$WEB_DB_NAME"
+        password="$WEB_DB_PASSWORD"
+    fi
+
+    podman exec --env "PGPASSWORD=$password" "$container" \
+        pg_dump --dbname="$database" --username="$user" \
+        --schema-only --no-owner --no-privileges --no-comments \
+        | sed -E '/^\\(un)?restrict /d; /; Owner: -$/d' > "$output"
+}
+
+write_snapshot() {
+    local kind="$1"
+    local dump_file="$2"
+    local output source_dir fingerprint versions
+
+    if [[ "$kind" == api ]]; then
+        output="$REPO_ROOT/schemas/api/schema.sql"
+        source_dir="apps/api/migrations"
+    else
+        output="$REPO_ROOT/schemas/web/schema.sql"
+        source_dir="apps/web/server/db/migrations"
+    fi
+
+    fingerprint="$(source_fingerprint "$source_dir")"
+    versions="$(migration_versions "$source_dir")"
+    mkdir -p "$(dirname "$output")"
+
+    {
+        printf '%s\n' "-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT."
+        printf '%s\n' "-- PostgreSQL: 16"
+        printf '%s\n' "-- Source migration fingerprint: $fingerprint"
+        printf '%s\n' "-- Migration versions: $versions"
+        printf '%s\n' '-- Snapshot contains schema definitions only; migration-history rows are omitted.'
+        cat "$dump_file"
+    } > "$output.tmp"
+    mv -- "$output.tmp" "$output"
+}
+
+strip_sql_comments() {
+    local input="$1"
+    local output="$2"
+
+    awk '
+        BEGIN { in_block = 0 }
+        {
+            line = $0
+            while (1) {
+                if (in_block) {
+                    end = index(line, "*/")
+                    if (end == 0) {
+                        line = ""
+                        break
+                    }
+                    line = substr(line, end + 2)
+                    in_block = 0
+                }
+                start = index(line, "/*")
+                if (start == 0) {
+                    sub(/--.*/, "", line)
+                    break
+                }
+                prefix = substr(line, 1, start - 1)
+                rest = substr(line, start + 2)
+                end = index(rest, "*/")
+                if (end == 0) {
+                    line = prefix
+                    in_block = 1
+                    break
+                }
+                line = prefix substr(rest, end + 2)
+            }
+            print line
+        }
+    ' "$input" > "$output"
+}
+
+actual_tables() {
+    local input="$1"
+    rg '^CREATE TABLE ' "$input" \
+        | sed -E 's/^CREATE TABLE (IF NOT EXISTS )?(public\.)?([^ (]+).*/\3/' \
+        | LC_ALL=C sort -u
+}
+
+actual_indexes() {
+    local input="$1"
+    rg '^CREATE (UNIQUE )?INDEX ' "$input" \
+        | sed -E 's/^CREATE (UNIQUE )?INDEX ([^ ]+).*/\2/' \
+        | LC_ALL=C sort -u
+}
+
+validate_snapshot_static() {
+    local kind="$1"
+    local file expected stripped expected_indexes actual_indexes_file
+    local source_dir fingerprint
+
+    if [[ "$kind" == api ]]; then
+        file="$REPO_ROOT/schemas/api/schema.sql"
+        source_dir="apps/api/migrations"
+        expected="$VALIDATION_ROOT/expected-api-tables"
+    else
+        file="$REPO_ROOT/schemas/web/schema.sql"
+        source_dir="apps/web/server/db/migrations"
+        expected="$VALIDATION_ROOT/expected-web-tables"
+    fi
+
+    [[ -f "$file" ]] || die "missing generated snapshot: ${file#$REPO_ROOT/}"
+    fingerprint="$(source_fingerprint "$source_dir")"
+    rg -q -F -- '-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.' "$file" \
+        || die "missing generated-file marker: ${file#$REPO_ROOT/}"
+    rg -q -F -- "-- Source migration fingerprint: $fingerprint" "$file" \
+        || die "source migration fingerprint mismatch: ${file#$REPO_ROOT/}"
+    rg -q -F -- '-- Migration versions: ' "$file" \
+        || die "missing migration version metadata: ${file#$REPO_ROOT/}"
+
+    if [[ "$kind" == api ]]; then
+        expected_api_tables > "$expected"
+    else
+        expected_web_tables > "$expected"
+    fi
+    actual_tables "$file" > "$VALIDATION_ROOT/actual-${kind}-tables"
+    diff -u "$expected" "$VALIDATION_ROOT/actual-${kind}-tables" \
+        || die "unexpected table inventory in ${file#$REPO_ROOT/}"
+
+    expected_indexes="$VALIDATION_ROOT/expected-${kind}-indexes"
+    actual_indexes_file="$VALIDATION_ROOT/actual-${kind}-indexes"
+    if [[ "$kind" == api ]]; then
+        expected_api_indexes > "$expected_indexes"
+    else
+        expected_web_indexes > "$expected_indexes"
+    fi
+    actual_indexes "$file" > "$actual_indexes_file"
+    diff -u "$expected_indexes" "$actual_indexes_file" \
+        || die "unexpected index inventory in ${file#$REPO_ROOT}/"
+
+    if rg -n '^(GRANT|REVOKE|ALTER .* OWNER TO) ' "$file"; then
+        die "owner or privilege noise found in ${file#$REPO_ROOT}/"
+    fi
+    if [[ "$kind" == web ]] && rg -n '^CREATE EXTENSION ' "$file"; then
+        die "unexpected extension found in ${file#$REPO_ROOT}/"
+    fi
+
+    stripped="$VALIDATION_ROOT/${kind}-schema-stripped.sql"
+    strip_sql_comments "$file" "$stripped"
+    if rg -n -i '(^|;)[[:space:]]*(INSERT|COPY|MERGE|UPDATE|DELETE|TRUNCATE)([[:space:];]|$)' "$stripped"; then
+        die "data-loading statement found in ${file#$REPO_ROOT/}"
+    fi
+    if rg -n '[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}' "$stripped"; then
+        die "email literal found in ${file#$REPO_ROOT/}"
+    fi
+    if rg -n -i '(app\.atlasauth\.xyz|atlasauth\.xyz|authserver-demo-postgres|atlas_server|authserver-demo_postgres_data|production)' "$stripped"; then
+        die "production identifier/marker found in ${file#$REPO_ROOT/}"
+    fi
+
+    if [[ "$kind" == api ]]; then
+        rg -q -i '^CREATE EXTENSION .*pgcrypto' "$file" \
+            || die 'API snapshot does not create pgcrypto'
+    fi
+}
+
+validate_static() {
+    require_tool rg
+    require_tool sha256sum
+    VALIDATION_ROOT="$(mktemp -d /tmp/atlas-schema-static.XXXXXX)"
+    validate_migration_versions apps/api/migrations
+    validate_migration_versions apps/web/server/db/migrations
+    validate_snapshot_static api
+    validate_snapshot_static web
+    printf '%s\n' 'Static schema validation passed.'
+}
+
+psql_query() {
+    local kind="$1"
+    local query="$2"
+    local container user database password
+
+    if [[ "$kind" == api ]]; then
+        container="$API_DB_CONTAINER"
+        user="$API_DB_USER"
+        database="$API_DB_NAME"
+        password="$API_DB_PASSWORD"
+    else
+        container="$WEB_DB_CONTAINER"
+        user="$WEB_DB_USER"
+        database="$WEB_DB_NAME"
+        password="$WEB_DB_PASSWORD"
+    fi
+
+    podman exec --env "PGPASSWORD=$password" "$container" \
+        psql --dbname="$database" --username="$user" --no-psqlrc \
+        --tuples-only --no-align --command="$query" | tr -d '[:space:]'
+}
+
+assert_equal() {
+    local label="$1"
+    local expected="$2"
+    local actual="$3"
+    [[ "$expected" == "$actual" ]] || die "$label: expected '$expected', got '$actual'"
+}
+
+assert_zero_application_rows() {
+    local kind="$1"
+    local table
+    if [[ "$kind" == api ]]; then
+        while IFS= read -r table; do
+            [[ "$table" == _sqlx_migrations ]] && continue
+            assert_equal "$kind.$table row count" 0 "$(psql_query "$kind" "SELECT count(*) FROM public.$table")"
+        done < <(expected_api_tables)
+    else
+        for table in app_user_profiles user_preferences; do
+            assert_equal "$kind.$table row count" 0 "$(psql_query "$kind" "SELECT count(*) FROM public.$table")"
+        done
+    fi
+}
+
+assert_fresh_catalog() {
+    local kind="$1"
+    local expected_tables history_table history_count
+
+    if [[ "$kind" == api ]]; then
+        expected_tables=15
+        history_table=_sqlx_migrations
+    else
+        expected_tables=3
+        history_table=web_schema_migrations
+    fi
+
+    assert_equal "$kind total public tables" "$expected_tables" \
+        "$(psql_query "$kind" "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'")"
+    history_count="$(psql_query "$kind" "SELECT count(*) FROM public.$history_table")"
+    assert_equal "$kind migration rows before runner" 0 "$history_count"
+    assert_zero_application_rows "$kind"
+}
+
+assert_migrated_catalog() {
+    local kind="$1"
+    local expected_history history_table
+
+    if [[ "$kind" == api ]]; then
+        expected_history=11
+        history_table=_sqlx_migrations
+        assert_equal 'API pgcrypto extension count' 1 \
+            "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
+        assert_equal 'API foreign-key constraint count' 13 \
+            "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
+    else
+        expected_history=4
+        history_table=web_schema_migrations
+        assert_equal 'Web API/Auth table count' 0 \
+            "$(psql_query web "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename IN ('users','sessions','refresh_tokens','oauth_accounts','security_events','password_reset_tokens','oauth_states','recovery_codes','auth_challenges','two_factor_pending','email_change_tokens','email_verification_tokens','password_reset_cycles','password_reset_delivery_reservations','_sqlx_migrations')")"
+        assert_equal 'Web timezone default' t \
+            "$(psql_query web "SELECT (pg_get_expr(d.adbin, d.adrelid) LIKE '%auto%') FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum JOIN pg_catalog.pg_class c ON c.oid = d.adrelid WHERE c.relname = 'user_preferences' AND a.attname = 'timezone'")"
+    fi
+
+    assert_equal "$kind migration row count after runner" "$expected_history" \
+        "$(psql_query "$kind" "SELECT count(*) FROM public.$history_table")"
+    assert_zero_application_rows "$kind"
+}
+
+run_api_health_check() {
+    local health_attempt
+    podman run --detach --name "$API_APP_CONTAINER" \
+        --network "$NETWORK_NAME" \
+        --volume "$REPO_ROOT:/workspace:ro,Z" \
+        --volume "$VALIDATION_ROOT/api-target:/workspace/apps/api/target:Z" \
+        --volume "$VALIDATION_ROOT/cargo:/usr/local/cargo/registry:Z" \
+        --workdir /workspace/apps/api \
+        --env "DATABASE_URL=$(api_database_url)" \
+        --env APP_ENV=development \
+        --env APP_HOST=0.0.0.0 \
+        --env APP_PORT=3000 \
+        --env JWT_ACCESS_SECRET=development-schema-validation-secret-32 \
+        --env EMAIL_PROVIDER=disabled \
+        --env GOOGLE_OAUTH_ENABLED=false \
+        --env TURNSTILE_ENABLED=false \
+        --env REDIS_ENABLED=false \
+        --env AUTH_CLIENT_IP_MODE=local-development \
+        --env RUST_LOG=warn \
+        "$API_TOOL_IMAGE" \
+        cargo run --quiet --bin api >/dev/null
+
+    for health_attempt in $(seq 1 180); do
+        if podman exec "$API_APP_CONTAINER" curl --fail --silent \
+            http://127.0.0.1:3000/api/health/db >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+
+    podman logs "$API_APP_CONTAINER" 2>&1 | tail -n 80 >&2 || true
+    die 'API /api/health/db did not pass in the disposable validation container'
+}
+
+validate_fresh() {
+    require_tool podman
+    require_tool rg
+    require_tool sha256sum
+    [[ -f "$REPO_ROOT/schemas/api/schema.sql" ]] || die 'generate snapshots first'
+    [[ -f "$REPO_ROOT/schemas/web/schema.sql" ]] || die 'generate snapshots first'
+
+    init_validation_workspace
+    validate_migration_versions apps/api/migrations
+    validate_migration_versions apps/web/server/db/migrations
+    ensure_tool_images
+    start_database api schemas/api/schema.sql
+    start_database web schemas/web/schema.sql
+    validate_snapshot_static api
+    validate_snapshot_static web
+    assert_fresh_catalog api
+    assert_fresh_catalog web
+    run_api_migrations
+    run_web_migrations
+    assert_migrated_catalog api
+    assert_migrated_catalog web
+    run_api_health_check
+
+    printf '%s\n' 'Fresh snapshot bootstrap validation passed.'
+}
+
+canonical_dump() {
+    local kind="$1"
+    local output="$2"
+    reset_database_container "$kind"
+    start_database "$kind"
+    if [[ "$kind" == api ]]; then
+        run_api_migrations
+    else
+        run_web_migrations
+    fi
+    dump_database "$kind" "$output"
+}
+
+snapshot_bootstrap_dump() {
+    local kind="$1"
+    local output="$2"
+    reset_database_container "$kind"
+    if [[ "$kind" == api ]]; then
+        start_database api schemas/api/schema.sql
+        assert_fresh_catalog api
+        run_api_migrations
+    else
+        start_database web schemas/web/schema.sql
+        assert_fresh_catalog web
+        run_web_migrations
+    fi
+    dump_database "$kind" "$output"
+}
+
+check_drift() {
+    local canonical_api snapshot_api canonical_web snapshot_web
+    require_tool podman
+    require_tool rg
+    require_tool sha256sum
+    [[ -f "$REPO_ROOT/schemas/api/schema.sql" ]] || die 'generate snapshots first'
+    [[ -f "$REPO_ROOT/schemas/web/schema.sql" ]] || die 'generate snapshots first'
+
+    init_validation_workspace
+    validate_migration_versions apps/api/migrations
+    validate_migration_versions apps/web/server/db/migrations
+    ensure_tool_images
+    canonical_api="$VALIDATION_ROOT/canonical-api.sql"
+    snapshot_api="$VALIDATION_ROOT/snapshot-api.sql"
+    canonical_web="$VALIDATION_ROOT/canonical-web.sql"
+    snapshot_web="$VALIDATION_ROOT/snapshot-web.sql"
+
+    canonical_dump api "$canonical_api"
+    snapshot_bootstrap_dump api "$snapshot_api"
+    cmp -- "$canonical_api" "$snapshot_api" \
+        || die 'API canonical-migrations-only and snapshot-bootstrap catalogs differ'
+
+    canonical_dump web "$canonical_web"
+    snapshot_bootstrap_dump web "$snapshot_web"
+    cmp -- "$canonical_web" "$snapshot_web" \
+        || die 'Web canonical-migrations-only and snapshot-bootstrap catalogs differ'
+
+    printf '%s\n' 'Canonical-vs-snapshot drift validation passed.'
+}
+
+generate() {
+    local api_dump web_dump
+    require_tool podman
+    require_tool rg
+    require_tool sha256sum
+
+    init_validation_workspace
+    validate_migration_versions apps/api/migrations
+    validate_migration_versions apps/web/server/db/migrations
+    ensure_tool_images
+    start_database api
+    run_api_migrations
+    api_dump="$VALIDATION_ROOT/api-schema.sql"
+    dump_database api "$api_dump"
+    write_snapshot api "$api_dump"
+
+    start_database web
+    run_web_migrations
+    web_dump="$VALIDATION_ROOT/web-schema.sql"
+    dump_database web "$web_dump"
+    write_snapshot web "$web_dump"
+
+    validate_snapshot_static api
+    validate_snapshot_static web
+    printf '%s\n' 'Schema snapshots generated and statically validated.'
+}
+
+main() {
+    local command="${1:-}"
+    case "$command" in
+        generate)
+            generate
+            ;;
+        validate-static)
+            validate_static
+            ;;
+        validate-fresh)
+            validate_fresh
+            ;;
+        check-drift)
+            check_drift
+            ;;
+        -h|--help|help)
+            usage
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

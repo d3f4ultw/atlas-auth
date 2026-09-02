@@ -63,7 +63,7 @@ services:
       - ".:/workspace"
       - cargo_registry:/usr/local/cargo/registry
       - cargo_git:/usr/local/cargo/git
-      - api_target:/workspace/target
+      - api_target:/workspace/apps/api/target
     working_dir: /workspace/apps/api
     depends_on:
       auth-postgres-dev:
@@ -91,6 +91,7 @@ services:
       - "127.0.0.1:${DEV_AUTH_POSTGRES_PORT:-15433}:5432"
     volumes:
       - auth_postgres_data:/var/lib/postgresql/data
+      - "./schemas/api/schema.sql:/docker-entrypoint-initdb.d/10-api-schema.sql:ro"
     networks:
       development:
         aliases:
@@ -114,6 +115,7 @@ services:
       - "127.0.0.1:${DEV_WEB_POSTGRES_PORT:-15434}:5432"
     volumes:
       - web_postgres_data:/var/lib/postgresql/data
+      - "./schemas/web/schema.sql:/docker-entrypoint-initdb.d/10-web-schema.sql:ro"
     networks:
       development:
         aliases:
