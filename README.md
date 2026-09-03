@@ -40,6 +40,13 @@ Los `Containerfile.*.development` son únicamente para desarrollo. Los
 
 Redis es opcional y está desactivado por defecto durante el desarrollo.
 
+## Finales de línea
+
+El repositorio define sus archivos de scripts, Containerfiles, Compose y Caddy
+con finales de línea LF mediante `.gitattributes`. Esto evita que
+`core.autocrlf=true` en Windows los convierta a CRLF y cause errores al
+ejecutarlos en WSL, Podman Desktop o contenedores Linux.
+
 ## Variables de entorno
 
 Los valores reales son locales o pertenecen al servidor y no deben subirse a

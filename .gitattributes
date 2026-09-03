@@ -1,0 +1,11 @@
+# Keep repository text predictable across Windows, WSL, Linux, and Podman.
+* text=auto
+
+# Bash scripts must remain LF so they can run inside Linux containers and WSL.
+*.sh text eol=lf
+scripts/** text eol=lf
+
+# Container and local proxy definitions are consumed by Linux tooling.
+Containerfile* text eol=lf
+compose*.yaml text eol=lf
+Caddyfile* text eol=lf
