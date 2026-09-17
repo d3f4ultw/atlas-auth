@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
 import { resolveAppLogo } from '~/utils/app-logo'
+import { displayAuthIdentity } from '~/utils/auth-identity'
 
 definePageMeta({
   layout: 'authenticated',
@@ -11,6 +12,7 @@ const { data, status } = useAuth()
 const runtimeConfig = useRuntimeConfig()
 const appLogo = resolveAppLogo(runtimeConfig.public.appLogo)
 const { profile, error: profileError } = useProfile()
+const { data: authMeData } = useAuthMe()
 const { handleSessionLoss } = useAuthSessionLoss()
 
 watch(profileError, (error) => {
@@ -22,7 +24,9 @@ watch(profileError, (error) => {
 const user = computed(() => data.value?.user)
 const isProfileError = computed(() => !!profileError.value)
 const greeting = computed(() => {
-  const name = profile.value?.display_name || user.value?.name
+  const name = profile.value?.display_name
+    || displayAuthIdentity(authMeData.value?.user)
+    || displayAuthIdentity(user.value)
   return name ? `Welcome back, ${name}!` : 'Welcome back!'
 })
 

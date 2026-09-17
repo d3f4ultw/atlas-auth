@@ -21,8 +21,8 @@ use crate::config::AppConfig;
 /// | Field | Type | Source | Optionality | Example |
 /// |-------|------|--------|-------------|---------|
 /// | `user_email` | `&str` | `UserRow.email` | Required | `"user@example.com"` |
-/// | `user_name` | `Option<&str>` | `UserRow.name` | Optional; falls back to `"there"` in greeting | `"Jane"` or `None` |
-/// | `verification_code` | `&str` | Random 8-alphanumeric code | Required | `"AB12cd34"` |
+/// | `user_name` | `Option<&str>` | Canonical display identity | Optional; falls back to `"there"` in greeting | `"Jane"` or `None` |
+/// | `verification_code` | `&str` | Random 8-character lowercase hexadecimal code | Required | `"9b4e4bc2"` |
 /// | `expires_in_minutes` | `i64` | **Hardcoded 15** — must stay in sync with the `email_verification_tokens` INSERT in `repository.rs` which uses `NOW() + INTERVAL '15 minutes'`. Changing one without the other will cause the email to display an incorrect expiry. | Required | `15` |
 /// | `application_name` | `&str` | [`resolve_app_name`] | Required (with fallback chain) | `"Application"` |
 #[derive(Debug, Clone)]
@@ -32,7 +32,7 @@ pub struct EmailVerificationContext<'a> {
     /// Display name from `UserRow.name`. Falls back to `"there"` in
     /// the greeting when `None`.
     pub user_name: Option<&'a str>,
-    /// 8-character alphanumeric verification code.
+    /// 8-character lowercase hexadecimal verification code.
     pub verification_code: &'a str,
     /// Expiry in minutes — hardcoded 15, must stay in sync with the
     /// `email_verification_tokens` INSERT in `repository.rs` which
@@ -53,7 +53,7 @@ pub struct EmailVerificationContext<'a> {
 /// | Field | Type | Source | Optionality | Example |
 /// |-------|------|--------|-------------|---------|
 /// | `user_email` | `&str` | `UserRow.email` | Required | `"user@example.com"` |
-/// | `user_name` | `Option<&str>` | `UserRow.name` | Optional; falls back to `"there"` in greeting | `"Jane"` or `None` |
+/// | `user_name` | `Option<&str>` | Canonical display identity | Optional; falls back to `"there"` in greeting | `"Jane"` or `None` |
 /// | `reset_code` | `&str` | Random 8-digit numerical code | Required | `"38472915"` |
 /// | `expires_in_minutes` | `i64` | `AppConfig.password_reset_token_ttl_minutes` (default 15) | Required | `15` |
 /// | `application_name` | `&str` | [`resolve_app_name`] | Required (with fallback chain) | `"Application"` |

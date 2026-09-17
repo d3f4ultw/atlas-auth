@@ -17,7 +17,7 @@ const sessionCardUi = {
       v-for="index in count"
       :key="index"
       :ui="sessionCardUi"
-      class="!shadow-none !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+      class="!shadow-none !w-full sm:!w-[48rem] !max-w-full !mx-auto"
     >
       <template #header>
         <div class="flex items-center justify-between gap-3">

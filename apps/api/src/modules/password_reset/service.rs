@@ -8,16 +8,18 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::AppState;
+use crate::common::authz;
 use crate::common::crypto;
-use crate::common::email::template::{
-    render_password_reset_email, resolve_app_name, PasswordResetContext,
-};
 use crate::common::email::OutgoingEmail;
+use crate::common::email::template::{
+    PasswordResetContext, render_password_reset_email, resolve_app_name,
+};
 use crate::common::errors::{AppError, AppResult};
+use crate::common::identity;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::validation;
 use crate::modules::{refresh_tokens, security_events, sessions, users};
-use crate::AppState;
 
 use super::dto::{
     PasswordResetConfirmRequest, PasswordResetMessageResponse, PasswordResetRequestRequest,
@@ -132,6 +134,14 @@ pub async fn request_password_reset(
         }
     };
 
+    // Password reset is not an account-status recovery path. Keep the
+    // response indistinguishable from an unknown/passwordless account.
+    if !authz::is_active_user(&user) {
+        return Ok(PasswordResetMessageResponse {
+            message: generic_message,
+        });
+    }
+
     // Google-only accounts have no password_hash — do not generate a reset
     // token. Return generic success to prevent account-type enumeration.
     if user.password_hash.is_none() {
@@ -150,6 +160,13 @@ pub async fn request_password_reset(
             });
         }
     };
+
+    if !authz::is_active_user(&user) {
+        tx.commit().await?;
+        return Ok(PasswordResetMessageResponse {
+            message: generic_message,
+        });
+    }
 
     if user.password_hash.is_none() {
         tx.commit().await?;
@@ -217,9 +234,14 @@ pub async fn request_password_reset(
         }
     }
 
+    let display_name = identity::display_name(
+        user.first_name.as_deref(),
+        user.last_name.as_deref(),
+        user.name.as_deref(),
+    );
     let ctx = PasswordResetContext {
         user_email: &user.email,
-        user_name: user.name.as_deref(),
+        user_name: display_name.as_deref(),
         reset_code: &raw_code,
         expires_in_minutes: ttl_minutes,
         application_name: resolve_app_name(&state.config),
@@ -350,6 +372,10 @@ pub async fn verify_password_reset(
             return Ok(PasswordResetVerifyResponse { valid: false });
         }
     };
+
+    if !authz::is_active_user(&user) {
+        return Ok(PasswordResetVerifyResponse { valid: false });
+    }
 
     // ── Separate identity keys ──────────────────────────────────────────────
     // Account dimension: email-based, constructed from opaque digest.
@@ -502,6 +528,10 @@ pub async fn confirm_password_reset(
         .await?
         .ok_or_else(|| AppError::Validation("invalid or expired reset code".into()))?;
 
+    if !authz::is_active_user(&user) {
+        return Err(AppError::Validation("invalid or expired reset code".into()));
+    }
+
     // Google-only accounts have no password_hash — reject the reset
     // with the same generic error used for invalid/expired codes.
     // Unresolvable / no-password paths stay IP-only — no identity keys.
@@ -523,7 +553,7 @@ pub async fn confirm_password_reset(
 
     // ── Identity-key / validity: exact match → matched row UUID;
     // identity-only lookup as fallback when no exact row resolves. ─────
-    let (reset_identity_key, valid) = if let Some(ref redis_client) = state.redis {
+    let (reset_identity_key, valid, transaction) = if let Some(ref redis_client) = state.redis {
         let mut conn = redis_client.clone();
         let key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::PasswordReset),
@@ -533,18 +563,39 @@ pub async fn confirm_password_reset(
         if valid {
             let _ = repository::delete_reset_token_redis(&mut conn, user.id).await;
         }
-        (key, valid)
+        (key, valid, None)
     } else {
-        let token = repository::find_valid_token_pg(&state.db, user.id, &code_hash).await?;
-        if let Some(ref matched) = token {
+        let mut tx = state.db.begin().await?;
+
+        let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user.id)
+            .await?
+            .ok_or_else(|| AppError::Validation("invalid or expired reset code".into()))?;
+
+        // Re-read the user under the same transaction lock. A user losing
+        // its local password between the initial lookup and this point must
+        // not reach the password mutation path.
+        if !authz::is_active_user(&locked_user) || locked_user.password_hash.is_none() {
+            return Err(AppError::Validation("invalid or expired reset code".into()));
+        }
+
+        let token =
+            repository::find_valid_token_pg_for_update(&mut *tx, locked_user.id, &code_hash)
+                .await?;
+
+        if let Some(matched) = token {
             let key = RateLimitKey::Composite(Box::new([
                 RateLimitKey::Flow(RateLimitFlow::PasswordReset),
                 RateLimitKey::ChallengeId(matched.id),
             ]));
-            repository::mark_token_used_pg(&state.db, matched.id).await?;
-            repository::mark_all_tokens_for_user_used_pg(&state.db, user.id).await?;
-            (key, true)
+            // Keep token consumption uncommitted with the password and
+            // revocation mutations below.
+            repository::mark_token_used_pg(&mut *tx, matched.id).await?;
+            repository::mark_all_tokens_for_user_used_pg(&mut *tx, locked_user.id).await?;
+            (key, true, Some(tx))
         } else {
+            // No durable write occurred. Release the transaction before the
+            // identity-only lookup and existing invalid-proof accounting.
+            drop(tx);
             let key = match repository::find_active_token_identity_pg(&state.db, user.id).await? {
                 Some(active_id) => RateLimitKey::Composite(Box::new([
                     RateLimitKey::Flow(RateLimitFlow::PasswordReset),
@@ -555,7 +606,7 @@ pub async fn confirm_password_reset(
                     RateLimitKey::UserId(user.id),
                 ])),
             };
-            (key, false)
+            (key, false, None)
         }
     };
 
@@ -580,15 +631,36 @@ pub async fn confirm_password_reset(
         return Err(AppError::Validation("invalid or expired reset code".into()));
     }
 
+    let postgres_transaction = transaction.is_some();
     let new_password_hash = crypto::hash_password(&req.new_password)
         .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))?;
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = match transaction {
+        Some(tx) => tx,
+        None => state.db.begin().await?,
+    };
+
+    // The Redis path intentionally retains its existing storage/atomicity
+    // model, but still performs a final locked status check before changing
+    // the password. This closes a status flip after token validation.
+    if !postgres_transaction {
+        let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user.id)
+            .await?
+            .ok_or_else(|| AppError::Validation("invalid or expired reset code".into()))?;
+        if !authz::is_active_user(&locked_user) || locked_user.password_hash.is_none() {
+            return Err(AppError::Validation("invalid or expired reset code".into()));
+        }
+    }
 
     users::repository::update_password_hash(&mut *tx, user.id, &new_password_hash).await?;
 
-    let _ = sessions::repository::revoke_all_sessions_for_user(&mut *tx, user.id).await;
-    let _ = refresh_tokens::repository::revoke_all_tokens_for_user(&mut *tx, user.id).await;
+    if postgres_transaction {
+        sessions::repository::revoke_all_sessions_for_user(&mut *tx, user.id).await?;
+        refresh_tokens::repository::revoke_all_tokens_for_user(&mut *tx, user.id).await?;
+    } else {
+        let _ = sessions::repository::revoke_all_sessions_for_user(&mut *tx, user.id).await;
+        let _ = refresh_tokens::repository::revoke_all_tokens_for_user(&mut *tx, user.id).await;
+    }
 
     repository::reset_cycle_on_completion(&mut *tx, user.id).await?;
     repository::delete_all_reservations_for_user(&mut *tx, user.id).await?;

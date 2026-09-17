@@ -149,12 +149,18 @@ podman compose --env-file .env.deployment.development \
   -f compose.development.yaml config
 ```
 
-The PostgreSQL services mount generated, schema-only snapshots from
-`schemas/api/schema.sql` and `schemas/web/schema.sql`. PostgreSQL executes the
-matching `/docker-entrypoint-initdb.d/` file only when that service's data
-directory is empty. The API and Web containers then run their canonical
-migrations before starting, establishing migration history and applying any
-future forward migrations to an existing development volume.
+The API PostgreSQL service is initialized only by the canonical API migration
+runner. It deliberately does not mount `schemas/api/schema.sql`: a clean API
+volume starts empty, and `api-db-migrate` applies every migration from
+`apps/api/migrations/` before the API starts. The generated API snapshot is
+reserved for disposable snapshot-only validation and inspection; it must never
+be followed by a replay of the API migration chain.
+
+The Web PostgreSQL service retains its existing generated Web snapshot mount and
+the Web migration runner. PostgreSQL executes that snapshot only when the Web
+data directory is empty, and the Web runner then applies its own migrations.
+Existing development volumes are not altered by this Compose change; the API
+runner continues with the canonical forward-only migration history on them.
 
 Regenerate or validate the snapshots only with isolated disposable resources:
 
@@ -173,16 +179,23 @@ podman compose --env-file .env.deployment.development \
   -f compose.development.yaml up --build
 ```
 
-On the first clean start, both empty databases load their schema snapshots,
-the API/Web migration runners record current migration history, and the
-services start without a seed user or other application data. Create the first
-development account through the normal registration flow.
+On the first clean start, the empty API database is built by the canonical API
+migration runner, while the Web database follows its existing snapshot-plus-
+runner path. The API migration runner records the complete current migration
+history, and the services start without a seed user or other application data.
+Create the first development account through the normal registration flow.
 
 The stack uses `web`, `api`, `auth-postgres-dev`, and `web-postgres-dev` on a
 dedicated network. Web uses `api:3000`; API uses
 `auth-postgres-dev:5432`; Web’s server-only database uses
 `web-postgres-dev:5432`. The host-facing Web port is `3101`, API debugging is
 `3100`, and PostgreSQL tooling ports are `15433` and `15434` by default.
+
+The development Web enables Vite file-watching polling so HMR can detect edits
+through the Windows-to-Podman/WSL bind mount at `.:/workspace`. Changes to Web
+source files should appear after saving and refreshing the browser; if Nuxt
+configuration or the development image changes, restart or rebuild only the
+`web` service.
 
 Inspect the actual network after creation:
 
@@ -196,6 +209,46 @@ On Windows, first run `podman machine list`, `podman system connection list`,
 and `podman info` in PowerShell. On WSL, verify that the selected WSL client is
 connected to the intended Podman machine. See
 [`environments.md`](environments.md) for the host/WSL/container distinction.
+
+### Stable Windows localhost access for Podman Web
+
+WSL2 NAT assigns a dynamic private IP to the Podman machine. Do not use that IP
+as the browser URL. When the published Web port is not forwarded automatically
+to Windows `localhost`, use the reusable PowerShell helper:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\scripts\dev-web-localhost-tunnel.ps1 `
+  -WebPort 3101 `
+  -Background
+```
+
+Run it after starting the development stack, then open
+`http://localhost:3101`. The helper reads the default Podman SSH connection and
+forwards Windows `127.0.0.1:<port>` to the same port on the Podman machine. It
+does not use or store the machine's WSL IP, does not start containers, and does
+not require administrator permissions. In background mode it retries the SSH
+tunnel if the Podman machine temporarily restarts.
+
+For a different project or Web port, publish the same host port in that
+project's Compose file and pass it to the helper:
+
+```yaml
+ports:
+  - "127.0.0.1:3201:3001"
+```
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\scripts\dev-web-localhost-tunnel.ps1 `
+  -WebPort 3201 `
+  -Background
+```
+
+The helper can be copied into another repository. The local foreground mode
+keeps the tunnel in the current PowerShell window and can be stopped with
+`Ctrl+C`; background mode is intended for a reusable local development
+workflow and exits immediately after starting its retrying child process.
 
 Stop only this development project:
 

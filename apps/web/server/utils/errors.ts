@@ -18,6 +18,14 @@ export enum BffErrorCode {
   SESSION_REVOKED = 'SESSION_REVOKED',
   /** Client sent malformed or missing request data. */
   VALIDATION_ERROR = 'VALIDATION_ERROR',
+  /** The requested password-gated action requires a local password. */
+  PASSWORD_REQUIRED = 'PASSWORD_REQUIRED',
+  /** The current session has no valid Two-Factor page-access grant. */
+  TWO_FACTOR_ACCESS_REQUIRED = 'TWO_FACTOR_ACCESS_REQUIRED',
+  /** A sensitive mutation was attempted without an active management visit. */
+  TWO_FACTOR_VISIT_REQUIRED = 'TWO_FACTOR_VISIT_REQUIRED',
+  /** The password-update page/mutation has no valid action-bound grant. */
+  PASSWORD_UPDATE_ACCESS_REQUIRED = 'PASSWORD_UPDATE_ACCESS_REQUIRED',
   /** New password equals the verified current password. */
   PASSWORD_REUSE = 'PASSWORD_REUSE',
   /** AuthServer rejected the request because its generic rate limit was exceeded. */
@@ -83,6 +91,8 @@ export function mapAuthErrorToBff(code: AuthErrorCode): { bffCode: BffErrorCode;
   switch (code) {
     case AuthErrorCode.INVALID_CREDENTIALS:
       return { bffCode: BffErrorCode.UNAUTHORIZED, status: 401 }
+    case AuthErrorCode.PASSWORD_REQUIRED:
+      return { bffCode: BffErrorCode.PASSWORD_REQUIRED, status: 403 }
     case AuthErrorCode.ACCESS_TOKEN_EXPIRED:
     case AuthErrorCode.REFRESH_TOKEN_EXPIRED:
       return { bffCode: BffErrorCode.SESSION_EXPIRED, status: 401 }
@@ -92,6 +102,10 @@ export function mapAuthErrorToBff(code: AuthErrorCode): { bffCode: BffErrorCode;
     case AuthErrorCode.VALIDATION_ERROR:
     case AuthErrorCode.CHALLENGE_INVALID:
       return { bffCode: BffErrorCode.VALIDATION_ERROR, status: 400 }
+    case AuthErrorCode.TWO_FACTOR_VISIT_REQUIRED:
+      return { bffCode: BffErrorCode.TWO_FACTOR_VISIT_REQUIRED, status: 403 }
+    case AuthErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED:
+      return { bffCode: BffErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED, status: 403 }
     case AuthErrorCode.RATE_LIMITED:
       return { bffCode: BffErrorCode.RATE_LIMITED, status: 429 }
     case AuthErrorCode.NETWORK_ERROR:

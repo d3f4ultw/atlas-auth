@@ -88,6 +88,7 @@ function getLinks(state: 'collapsed' | 'expanded') {
               label: t('profile.navigation.authentication'),
               to: '/profile/authentication',
               icon: 'i-lucide-shield-user',
+              active: route.path === '/profile/authentication' || route.path === '/profile/authentication/two-factor',
               exact: true,
               onSelect: closeMobileDrawer,
             },
@@ -103,6 +104,7 @@ function getLinks(state: 'collapsed' | 'expanded') {
                   label: t('profile.navigation.password'),
                   to: '/profile/password',
                   icon: 'i-lucide-key-round',
+                  active: route.path === '/profile/password' || route.path.startsWith('/profile/password/'),
                   exact: true,
                   onSelect: closeMobileDrawer,
                 }]
@@ -547,8 +549,11 @@ async function onLogout() {
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
 }
-:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a[aria-current="page"] svg) {
-  color: var(--color-foreground);
+:global(.nav-sidebar .nav-menu a[aria-current="page"] [data-slot="linkLeadingIcon"]),
+:global(.mobile-nav-drawer .nav-menu a[aria-current="page"] [data-slot="linkLeadingIcon"]) {
+  /* Nuxt UI gives the leading icon its own primary color. Let active links
+     own both the label and icon color instead. */
+  color: inherit;
 }
 .nav-menu:not(.is-collapsed) :deep(ul ul a:hover) {
   position: relative;
@@ -760,9 +765,6 @@ async function onLogout() {
   color: var(--color-foreground);
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
-}
-:global(html.dark .nav-sidebar .nav-menu.is-collapsed a[aria-current="page"] svg) {
-  color: var(--color-foreground);
 }
 
 /* ─── Footer (logout only) ─────────────────────────── */

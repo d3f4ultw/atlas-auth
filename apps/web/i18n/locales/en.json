@@ -7,6 +7,19 @@
     "retry": "Retry"
   },
   "settings": {
+    "fullName": {
+      "label": "Full name",
+      "edit": "Edit name",
+      "actions": {
+        "cancel": "Cancel",
+        "save": "Save"
+      },
+      "empty": "Not provided",
+      "invalid": "Enter a valid name.",
+      "updated": "Name updated",
+      "saveError": "Could not save your name. Please try again.",
+      "loadError": "Could not load your name. Please try again."
+    },
     "displayName": {
       "label": "Display name",
       "placeholder": "Your display name",
@@ -132,6 +145,8 @@
       "backToLogin": "Back to sign in",
       "getStarted": "Get started",
       "title": "Create your account",
+      "firstName": "First Name",
+      "lastName": "Last Name",
       "name": "Name",
       "namePlaceholder": "Your name",
       "signUpWithGoogle": "Sign up with Google",
@@ -219,8 +234,9 @@
     },
     "emailVerification": {
       "eyebrow": "Email verification",
-      "title": "Check your email",
+      "title": "Verify your email",
       "description": "Enter the 8-character verification code sent to your email.",
+      "codeSentTo": "We've emailed a one-time security code to",
       "checkingAuthentication": "Checking authentication…",
       "codeLabel": "Verification code",
       "codePlaceholder": "00000000",
@@ -228,7 +244,10 @@
       "actions": {
         "verify": "Verify",
         "verifying": "Verifying…",
+        "confirmEmail": "Confirm email",
+        "confirming": "Confirming…",
         "backToLogin": "Back to login",
+        "goBack": "Go back",
         "resendCode": "Resend code",
         "resendingCode": "Resending code",
         "resendCodeIn": "Resend code in {time}",
@@ -314,6 +333,33 @@
           "password": "Password",
           "passwordPlaceholder": "Your account password"
         },
+        "reauth": {
+          "title": "Confirm your identity",
+          "factorTitle": "Authentication code",
+          "passwordDescription": "Enter your password to continue.",
+          "factorDescription": "Verify your identity to complete this sensitive action.",
+          "continue": "Continue",
+          "passwordErrorTitle": "Password verification failed",
+          "startErrorTitle": "Could not start verification",
+          "factorErrorTitle": "Factor verification failed",
+          "invalidPassword": "Incorrect password. Please try again.",
+          "invalidFactor": "Invalid authenticator or recovery code. Please try again.",
+          "startFailed": "Could not start identity verification. Please try again.",
+          "rateLimited": "Too many attempts. Please try again later."
+        },
+        "confirmAccess": {
+          "title": "Confirm access",
+          "description": "Enter your password to continue.",
+          "passwordLabel": "Password",
+          "passwordPlaceholder": "Your account password",
+          "cancel": "Cancel",
+          "continue": "Continue",
+          "errorTitle": "Access confirmation failed",
+          "invalidPassword": "Incorrect password. Please try again.",
+          "passwordRequired": "A local password is required to confirm access.",
+          "startFailed": "Could not start access confirmation. Please try again.",
+          "rateLimited": "Too many attempts. Please try again later."
+        },
         "actions": {
           "copy": "Copy",
           "verify": "Verify",
@@ -348,6 +394,7 @@
           "sessionExpired": "Your session has expired. Please sign in again.",
           "sessionRevoked": "Your session was revoked. Please sign in again.",
           "validation": "Please check the entered values.",
+          "visitRequired": "Your Two-Factor management visit has ended. Confirm access again to continue.",
           "serviceUnavailable": "The service is unavailable. Please try again later.",
         "network": "Network error. Please check your connection and try again.",
         "connectionError": "Unable to verify your session. Please try again.",

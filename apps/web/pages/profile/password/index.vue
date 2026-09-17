@@ -9,8 +9,13 @@ const compactSettingsCardUi = {
 }
 
 const { data: meData, pending: mePending } = useAuthMe()
-const { status: twoFactorStatus, pending: twoFactorPending } = useSecurity()
-useScopedToast('password')
+const {
+  status: twoFactorStatus,
+  error: twoFactorError,
+  refresh: refreshTwoFactorStatus,
+} = useSecurity()
+const { toast, toastClass } = useScopedToast('password')
+const { t } = useI18n()
 
 const hasPassword = computed<boolean | null>(() => {
   if (mePending.value) return null
@@ -24,15 +29,48 @@ watch(hasPassword, async (value) => {
   }
 }, { immediate: true })
 
-const isPasswordModalOpen = ref(false)
+const isPasswordAccessModalOpen = ref(false)
+const isCheckingTwoFactor = ref(false)
 
-const twoFactorEnabled = computed<boolean | null>(() => {
-  if (twoFactorPending.value || !twoFactorStatus.value) return null
-  return twoFactorStatus.value.enabled
-})
+async function openPasswordFlow(): Promise<void> {
+  if (isCheckingTwoFactor.value) return
 
-function openPasswordModal(): void {
-  isPasswordModalOpen.value = true
+  isCheckingTwoFactor.value = true
+
+  try {
+    // Do not use the cached status for this authorization-sensitive branch.
+    await refreshTwoFactorStatus()
+
+    if (twoFactorError.value || !twoFactorStatus.value) {
+      toast.add({
+        title: t('profile.password.errors.generic'),
+        icon: 'i-lucide-circle-alert',
+        color: 'error',
+        class: toastClass,
+      })
+      return
+    }
+
+    if (twoFactorStatus.value.enabled) {
+      isPasswordAccessModalOpen.value = true
+      return
+    }
+
+    await navigateTo('/profile/password/update')
+  } catch {
+    toast.add({
+      title: t('profile.password.errors.generic'),
+      icon: 'i-lucide-circle-alert',
+      color: 'error',
+      class: toastClass,
+    })
+  } finally {
+    isCheckingTwoFactor.value = false
+  }
+}
+
+function handlePasswordAccessGranted(): void {
+  void navigateTo('/profile/password/update')
 }
 </script>
 
@@ -41,7 +79,7 @@ function openPasswordModal(): void {
     <div class="mx-auto max-w-5xl space-y-4">
       <UCard
         :ui="compactSettingsCardUi"
-        class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+        class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto"
       >
         <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between py-1">
           <div class="min-w-0 flex-1">
@@ -71,8 +109,10 @@ function openPasswordModal(): void {
             <UButton
               v-else-if="hasPassword === true"
               type="button"
+              :loading="isCheckingTwoFactor"
+              :disabled="isCheckingTwoFactor"
               class="btn-dark-secondary w-full sm:w-auto"
-              @click="openPasswordModal"
+              @click="openPasswordFlow"
             >
               {{ $t('profile.password.update') }}
             </UButton>
@@ -88,10 +128,11 @@ function openPasswordModal(): void {
         </div>
       </UCard>
 
-      <ProfilePasswordChangeModal
+      <ProfileSensitiveTwoFactorReauthModal
         v-if="hasPassword === true"
-        v-model:open="isPasswordModalOpen"
-        :two-factor-enabled="twoFactorEnabled"
+        v-model:open="isPasswordAccessModalOpen"
+        action="accessPasswordUpdate"
+        @completed="handlePasswordAccessGranted"
       />
     </div>
   </UToaster>

@@ -34,7 +34,9 @@ role and development-only test data.
 
 ## Schema ownership
 
-Both databases use canonical migrations as their only schema authority.
+Both databases use canonical migrations as their schema authority. Generated
+snapshots are final-schema artifacts for controlled bootstrap/inspection, not a
+second migration history.
 
 * API/Auth: `apps/api/migrations/*.up.sql`, executed in development by the
   embedded `cargo run --bin api-db-migrate` command.
@@ -42,14 +44,45 @@ Both databases use canonical migrations as their only schema authority.
   `pnpm --filter web db:migrate`.
 
 `schemas/api/schema.sql` and `schemas/web/schema.sql` are generated PostgreSQL
-16 schema-only snapshots. They are used only for empty-volume bootstrap and
-inspection. They must never be hand-edited or treated as a second migration
-authority. Regenerate them from disposable databases with
+16 schema-only snapshots. The API snapshot is not mounted by the development
+Compose service; a clean API volume is initialized by the canonical API runner.
+The Web snapshot remains mounted for the existing Web development bootstrap.
+Neither snapshot is a second migration authority, and neither may be followed
+by replaying the API migration chain. Regenerate them from disposable databases with
 `scripts/database-schema-bootstrap generate`.
 
-The API snapshot contains 14 application tables, `pgcrypto`, and the
+The API snapshot contains 15 application tables, `pgcrypto`, and the
 structural SQLx `_sqlx_migrations` table. The current hand-authored
 `apps/api/schema/` initializer was incomplete and has been retired.
+
+## Production migration release step
+
+Production PostgreSQL must be created empty. Before a new AuthServer instance
+is allowed to serve traffic, run the one-shot migration executable packaged in
+the production API image on the private deployment network:
+
+```bash
+podman run --rm \
+  --network "$DEPLOYMENT_NETWORK" \
+  --env-file "$DEPLOYMENT_API_ENV_FILE" \
+  -e APP_ENV=production \
+  -e API_MIGRATION_MODE=production \
+  -e API_MIGRATION_AUTHORIZED=true \
+  --entrypoint /app/api-db-migrate-production \
+  "$DEPLOYMENT_API_IMAGE"
+```
+
+The command uses the exact embedded `apps/api/migrations/*.up.sql` bytes,
+updates SQLx history normally, exits nonzero on failure, and exits after
+completion. It does not read `schemas/api/schema.sql`. The `api` and `all`
+targets of `scripts/deploy-atlas-auth` run this step after building the API
+image and before recreating the AuthServer; a migration failure stops that
+release before the new API service is started. A Web-only deployment does not
+run an API migration.
+
+All three production-intent variables are required by the executable. Missing
+or mismatched intent fails closed before it attempts a database connection.
+The normal `/app/api` entrypoint never runs migrations opportunistically.
 
 The Web database contains exactly three tables:
 
@@ -70,12 +103,12 @@ pnpm --filter web db:migrate
 Use `db:migrate:down` only against a disposable development/test Web database.
 Production migrations remain a separately reviewed forward-only operation.
 
-The snapshots are mounted into the matching PostgreSQL service at
-`/docker-entrypoint-initdb.d/10-api-schema.sql` and
-`/docker-entrypoint-initdb.d/10-web-schema.sql`. PostgreSQL processes those
-files only for an empty data directory. A normal restart does not recreate or
-reset schemas; existing development volumes are upgraded by the canonical
-migration commands.
+The Web snapshot is mounted at
+`/docker-entrypoint-initdb.d/10-web-schema.sql`. PostgreSQL processes it only
+for an empty Web data directory. The API snapshot is intentionally not mounted:
+the API container runs `api-db-migrate` against an empty API volume before
+starting. A normal restart does not recreate or reset either schema; existing
+development volumes are upgraded by their canonical migration commands.
 
 Before the Web runner runs, all three structures exist and all three tables
 are empty. After it runs, `app_user_profiles` and `user_preferences` remain

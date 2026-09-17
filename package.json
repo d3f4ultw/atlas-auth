@@ -12,7 +12,11 @@
     "dev": "pnpm --filter web dev",
     "build": "pnpm --filter web build",
     "lint": "pnpm --filter web lint",
-    "typecheck": "pnpm --filter web typecheck"
+    "typecheck": "pnpm --filter web typecheck",
+    "test:auth:local": "node scripts/test-auth-local.mjs",
+    "test:auth:local:extended": "node scripts/test-auth-local-extended.mjs",
+    "test:auth:production:smoke": "node scripts/test-auth-production-smoke.mjs",
+    "test:auth:production:provider": "node scripts/test-auth-production-provider.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1"

@@ -49,7 +49,13 @@ RUN set -eu; \
     fi; \
     printf '%s\n' "$computed_fingerprint" > /repo/api-source-fingerprint
 
-RUN cargo build --release --manifest-path apps/api/Cargo.toml
+# Build the normal AuthServer and the separate one-shot production migration
+# executable. The latter is packaged for an explicit pre-traffic job; it is
+# never invoked by the normal API entrypoint.
+RUN cargo build --release \
+    --manifest-path apps/api/Cargo.toml \
+    --bin api \
+    --bin api-db-migrate-production
 
 # -----------------------------
 # Runtime stage
@@ -72,8 +78,9 @@ RUN groupadd --gid 1000 atlas \
 
 WORKDIR /app
 
-# Copy only the compiled release binary from the builder stage.
+# Copy the AuthServer and the explicitly invoked one-shot migration binary.
 COPY --from=builder --chown=atlas:atlas /repo/apps/api/target/release/api /app/api
+COPY --from=builder --chown=atlas:atlas /repo/apps/api/target/release/api-db-migrate-production /app/api-db-migrate-production
 COPY --from=builder --chown=atlas:atlas /repo/api-source-fingerprint /app/api-source-fingerprint
 
 USER atlas

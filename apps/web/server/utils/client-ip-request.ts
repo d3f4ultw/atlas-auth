@@ -55,7 +55,7 @@ export function extractCanonicalClientIp(
   config: ClientIpConfig,
 ): CanonicalIp {
   const peerValue = event.node.req.socket.remoteAddress
-  if (peerValue === undefined) {
+  if (peerValue === undefined || peerValue === '') {
     throw new ClientIpBoundaryError('missing-peer')
   }
 
@@ -102,7 +102,25 @@ export function getCanonicalClientIp(event: ClientIpRequestEvent): CanonicalIp {
     },
     runtimeConfig.appEnv ?? '',
   )
-  return extractCanonicalClientIp(event, config)
+
+  try {
+    return extractCanonicalClientIp(event, config)
+  }
+  catch (error) {
+    // Nuxt dev can expose a synthetic request without a socket peer for
+    // in-process BFF calls. Keep this fallback development-only; production
+    // and trusted-header mode must still fail closed when the peer is absent.
+    const peerValue = event.node.req.socket.remoteAddress
+    if (
+      config.mode === CLIENT_IP_MODE.LOCAL_DEVELOPMENT
+      && (peerValue === undefined || peerValue === '')
+      && error instanceof ClientIpBoundaryError
+      && error.reason === 'missing-peer'
+    ) {
+      return parseCanonicalIp('127.0.0.1')
+    }
+    throw error
+  }
 }
 
 export function isClientIpBoundaryError(error: unknown): boolean {

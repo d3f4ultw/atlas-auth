@@ -14,10 +14,11 @@
 //! tests without re-implementing the boot sequence.
 
 use anyhow::Context;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use api::{
-    build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
+    AppState, build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db,
 };
 
 async fn shutdown_signal() {
@@ -126,6 +127,22 @@ async fn main() -> anyhow::Result<()> {
         );
     };
 
+    let google_oidc = if config.google_oauth_enabled {
+        let provider = api::modules::oauth::GoogleOidcProvider::discover_with_endpoints(
+            config.google_client_id.clone(),
+            config.google_client_secret.clone(),
+            config.google_oauth_redirect_url.clone(),
+            config.google_oidc_discovery_url.clone(),
+            config.google_oauth_userinfo_url.clone(),
+        )
+        .await
+        .context("failed to establish trusted Google OIDC provider")?;
+        tracing::info!("trusted Google OIDC provider initialized");
+        Some(Arc::new(provider))
+    } else {
+        None
+    };
+
     // ── Email provider boot validation ───────────────────────────
     //
     // `EMAIL_PROVIDER=log` writes verification codes to the tracing
@@ -196,7 +213,14 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(config, pool, redis_client, oauth_client, email_sender);
+    let state = AppState::new_with_google_oidc(
+        config,
+        pool,
+        redis_client,
+        oauth_client,
+        email_sender,
+        google_oidc,
+    );
     let app = build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)

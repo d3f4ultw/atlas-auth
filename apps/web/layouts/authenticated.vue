@@ -85,12 +85,14 @@ const PAGE_TITLES: Record<string, string> = {
   '/profile/authentication': 'Profile',
   '/profile/authentication/two-factor': 'Security',
   '/profile/password': 'Profile',
+  '/profile/password/update': 'Profile',
 }
 const DOCUMENT_TITLES: Record<string, string> = {
   '/dashboard': 'Dashboard',
   '/profile/settings': 'Settings',
   '/profile/sessions': 'Sessions',
   '/profile/password': 'Password',
+  '/profile/password/update': 'Update password',
   '/profile/authentication': 'Authentication',
   '/profile/authentication/two-factor': 'Two-Factor Authentication',
   '/settings': 'Settings',
@@ -415,11 +417,11 @@ html.dark .nav-sidebar {
     --atlas-light-dashboard-hover: #dce1e7;
     --atlas-light-profile-hover: #d1d7de;
     --atlas-light-nav-selected: #c5cdd6;
-    --atlas-light-nav-text: #56616d;
+    --atlas-light-nav-text: color-mix(in srgb, var(--color-foreground-muted) 68%, var(--color-background) 32%);
     --atlas-light-nav-text-hover: #25282d;
-    --atlas-light-nav-icon: #66717d;
-    --atlas-light-nav-accent: #be123c;
-    --atlas-light-nav-focus: rgb(190 18 60 / 0.25);
+    --atlas-light-nav-icon: color-mix(in srgb, var(--color-foreground-subtle) 66%, var(--color-background) 34%);
+    --atlas-light-nav-accent: var(--color-foreground);
+    --atlas-light-nav-focus: color-mix(in srgb, var(--color-link-focus) 25%, transparent);
     --atlas-nav-transition: 150ms cubic-bezier(0.22, 1, 0.36, 1);
     --desktop-highlight-width: 154px;
   }
@@ -528,7 +530,7 @@ html.dark .nav-sidebar {
     color: var(--atlas-light-nav-text-hover) !important;
   }
 
-  /* Selected Dashboard matches Dark behavior: accent text and icon without a permanent fill. */
+  /* Selected Dashboard uses the same visible selected surface as profile links. */
   html.light:not(.dark)
     .app-dashboard
     :deep(
@@ -536,7 +538,7 @@ html.dark .nav-sidebar {
         a[href="/dashboard"][aria-current="page"]
     ) {
     color: var(--atlas-light-nav-accent) !important;
-    background: transparent !important;
+    background: var(--atlas-light-nav-selected) !important;
   }
 
   html.light:not(.dark)

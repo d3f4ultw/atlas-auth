@@ -36,7 +36,7 @@ scripts/database-schema-bootstrap validate-fresh
 scripts/database-schema-bootstrap check-drift
 ```
 
-The checks assert that the API has 14 application tables plus
+The checks assert that the API has 15 application tables plus
 `_sqlx_migrations`, `pgcrypto`, the expected indexes/constraints/foreign keys,
 and zero application rows. The Web database has exactly three total tables:
 `app_user_profiles`, `user_preferences`, and `web_schema_migrations`; only the
@@ -47,14 +47,16 @@ The drift check compares both paths independently:
 
 ```text
 empty database → canonical migrations
-empty database → schema snapshot → canonical migrations
+empty database → final schema snapshot
 ```
 
-Their schema-only catalog dumps must match. Validation must use uniquely named,
-disposable development containers and must never reuse development Compose
-volumes or production resources. Migration-history rows are the only permitted
-post-migration writes; no users, sessions, tokens, OAuth state, profiles, or
-preferences are seeded.
+Their schema-only catalog dumps must match. The snapshot-only path must not run
+the migration runner afterward. Validation must use uniquely named, disposable
+development containers and must never reuse development Compose volumes or
+production resources. Migration-history rows are the only permitted writes on
+the canonical path; no users, sessions, tokens, OAuth state, profiles, or
+preferences are seeded. The snapshot-only path must contain zero migration
+history rows and zero application rows.
 
 ## Health and readiness order
 
@@ -140,3 +142,71 @@ QA until parameterized.
 Keep logs bounded. Redact passwords, database URLs with credentials, cookies,
 tokens, provider state, Turnstile values, and personal data. Disposable probes
 must use `--rm`; cleanup must be scoped to the development project.
+
+## Auth essential-test profiles
+
+The root commands select four deliberately separate profiles. They are strict
+contracts: a selected dependency or test that is unavailable is a profile
+failure, not a green skip. Each command writes the latest sanitized result to
+`reports/essential-test-profiles-execution-report.md` and prints executed,
+failed, skipped, and Not Applicable counts.
+
+```bash
+pnpm test:auth:local
+pnpm test:auth:local:extended
+pnpm test:auth:production:smoke
+pnpm test:auth:production:provider
+```
+
+`test:auth:local` starts the development-only OIDC provider on the local host,
+starts/reuses the development Compose API/Web/PostgreSQL stack, and requires
+all four containers plus Web, AuthServer, PostgreSQL, local provider, and
+OAuth-capability preflight to be healthy. The browser path is real:
+Browser → Web → BFF → AuthServer → PostgreSQL. Email is `EMAIL_PROVIDER=log`
+only in the development API, with a non-empty `EMAIL_FROM`; this lane requires
+Turnstile to be disabled and binds the local provider port to loopback. The
+code helper reads one fresh matching
+`email_sensitive` event by template and recipient hash; it never queries the
+database for a raw code and it is rejected for production profiles.
+
+The local provider is a development/test seam only. Its discovery document,
+authorization-code endpoint, PKCE S256 verifier, nonce, signed RS256 ID token,
+JWKS, UserInfo, and OAuth-plus-2FA branch are exercised through the real Web
+and BFF callback. `GOOGLE_OIDC_DISCOVERY_URL` and
+`GOOGLE_OAUTH_USERINFO_URL` accept local HTTP values only with
+`APP_ENV=development`; production startup requires the pinned Google values
+even when Google OAuth is disabled. The local runner refuses production
+provider credentials and never changes production configuration.
+
+`test:auth:local:extended` reuses explicit deep Rust integration/unit selectors
+for email, OAuth, password reset, 2FA, users.status, rate limits, and related
+security boundaries, plus the corresponding Web Auth/security directories. It
+does not discover the unrelated Web test tree or duplicate the daily browser
+flow suite. Harness-level `ignored`/`skipped` results, provider-test skip text,
+and a selector that executes zero tests are failures in this profile.
+
+`test:auth:production:smoke` accepts only an HTTPS public target with an
+explicit `AUTH_TEST_TARGET_ENV` of `production`, `qa`, or `staging`, and an
+exact hostname in `AUTH_TEST_PRODUCTION_ALLOWED_HOSTS`. It checks public Web
+health, HSTS/security headers, OpenAPI/Swagger unavailability,
+CORS/origin behavior, edge client-IP fail-closed behavior, browser reload and
+hydration, real-origin cookie flags when optional synthetic credentials are
+provided, and an optional private AuthServer boundary probe. It does not use
+Google, Turnstile, SMTP, a mailbox, or a mock login provider.
+
+`test:auth:production:provider` is the real-provider acceptance profile. It
+requires `AUTH_TEST_PROVIDER_MODE=real`, a dedicated synthetic account, a
+dedicated HTTPS mailbox adapter, the declared Google login mode, and an
+explicit Turnstile mode. The mailbox adapter contract is documented in
+`tests/auth/support/mailbox-adapter.ts`; it returns fresh messages for a
+recipient/template query and must not log message bodies or credentials. If a
+mailbox is unavailable, `AUTH_TEST_MANUAL_PROVIDER_ACCEPTANCE=true` explicitly
+selects manual acceptance and the automated email items are reported as Not
+Applicable. A provider disabled by target configuration is likewise N/A only
+when explicitly declared (for example `AUTH_TEST_GOOGLE_DISABLED=true`). No
+production profile accepts the local OIDC provider, logged email codes, fake
+mailbox data, or synthetic Turnstile responses.
+
+Use the sanitized variable names in `env-example/.env.auth-test.example` as a
+starting point. Keep values outside the repository and do not save them in the
+execution report, Playwright traces, shell history, or CI artifacts.

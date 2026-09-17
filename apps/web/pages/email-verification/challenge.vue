@@ -9,6 +9,7 @@ type ChallengeBootstrapState = 'checking' | 'valid' | 'error'
 interface ChallengeStatusResponse {
   readonly valid: boolean
   readonly type?: string
+  readonly email?: string
 }
 
 function isValidChallengeStatusResponse(value: unknown): value is ChallengeStatusResponse {
@@ -16,6 +17,8 @@ function isValidChallengeStatusResponse(value: unknown): value is ChallengeStatu
   const record = value as Record<string, unknown>
   if (typeof record.valid !== 'boolean') return false
   if (record.valid === true && 'type' in record && typeof record.type !== 'string') return false
+  if ('email' in record && typeof record.email !== 'string') return false
+  if (record.valid === false && 'email' in record) return false
   return true
 }
 
@@ -30,8 +33,12 @@ const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 const route = useRoute()
 
-const code = ref('')
-const codeInput = ref<{ inputRef: HTMLInputElement | null } | null>(null)
+const CODE_LENGTH = 8
+const codeDigits = ref<string[]>(Array.from({ length: CODE_LENGTH }, () => ''))
+const code = computed(() => codeDigits.value.join(''))
+const codeCharacters = computed(() => codeDigits.value)
+const codeInputs = ref<Array<HTMLInputElement | null>>([])
+const destinationEmail = ref<string | null>(null)
 const bootstrapState = ref<ChallengeBootstrapState>('checking')
 const isVerifying = ref(false)
 const isResending = ref(false)
@@ -43,6 +50,8 @@ const resendLimitReached = ref(false)
 const accountLimitReached = ref(false)
 const resendSuccess = ref(false)
 const isCodeInvalid = ref(false)
+const isCodeInputFocused = ref(false)
+const activeCodeIndex = ref(0)
 // C3 field-level descriptor: only present when the active error targets this
 // specific input. Tied to the existing UAlert so no parallel message is added.
 const codeErrorId = computed(() => isCodeInvalid.value ? 'email-verification-code-error' : null)
@@ -50,6 +59,10 @@ const codeErrorId = computed(() => isCodeInvalid.value ? 'email-verification-cod
 const RESEND_COOLDOWN_SECONDS = 180
 const resendCooldownRemaining = ref(0)
 let resendCooldownTimer: ReturnType<typeof setInterval> | null = null
+let isClientReady = false
+let codeEditRevision = 0
+let lastAutoAttemptedRevision = -1
+let stopAutoVerification: (() => void) | null = null
 
 const {
   data: challengeBootstrap,
@@ -106,6 +119,8 @@ const resendCooldownLabel = computed(() => {
 })
 
 onBeforeUnmount(() => {
+  isClientReady = false
+  stopAutoVerification?.()
   stopResendCooldown()
 })
 
@@ -116,6 +131,7 @@ async function applyChallengeBootstrap(response: unknown): Promise<void> {
   }
 
   if (response.valid && response.type === 'email_verification_login') {
+    destinationEmail.value = response.email ?? null
     bootstrapState.value = 'valid'
     return
   }
@@ -126,6 +142,7 @@ async function applyChallengeBootstrap(response: unknown): Promise<void> {
   }
 
   if (!response.valid) {
+    destinationEmail.value = null
     await navigateTo('/login', { replace: true })
     return
   }
@@ -162,6 +179,7 @@ else {
 }
 
 onMounted(() => {
+  isClientReady = true
   if (bootstrapState.value === 'valid' && route.query.codeSent === '1') {
     startResendCooldown(RESEND_COOLDOWN_SECONDS)
   }
@@ -174,8 +192,26 @@ const errorMessages: Record<string, string> = {
   SERVER_ERROR: t('auth.emailVerification.errors.generic'),
 }
 
-function setCode(value: string | number | null | undefined) {
-  code.value = String(value ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)
+function assignCodeInputRef(element: unknown, index: number): void {
+  codeInputs.value[index] = element instanceof HTMLInputElement ? element : null
+}
+
+function sanitizeCode(value: string | number | null | undefined): string {
+  return String(value ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)
+}
+
+function updateCodeDigits(nextDigits: readonly string[]): void {
+  const normalizedDigits = Array.from(
+    { length: CODE_LENGTH },
+    (_, index) => sanitizeCode(nextDigits[index]).slice(0, 1),
+  )
+  const changed = normalizedDigits.some((digit, index) => digit !== codeDigits.value[index])
+
+  if (changed) {
+    codeDigits.value = normalizedDigits
+    codeEditRevision += 1
+  }
+
   // Editing the code clears the field-level invalid discriminator so the
   // stale `aria-invalid` / `aria-describedby` cannot linger while the
   // user is still typing. The next VALIDATION_ERROR response in onSubmit
@@ -183,9 +219,139 @@ function setCode(value: string | number | null | undefined) {
   isCodeInvalid.value = false
 }
 
-function preventInvalidKey(event: KeyboardEvent) {
+function setCode(value: string | number | null | undefined): void {
+  const nextCode = String(value ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8)
+  const nextDigits = Array.from(
+    { length: CODE_LENGTH },
+    (_, index) => nextCode[index] ?? '',
+  )
+
+  updateCodeDigits(nextDigits)
+  if (nextCode.length === 0) {
+    activeCodeIndex.value = 0
+  }
+}
+
+function setCodeDigit(index: number, value: string): void {
+  const nextDigits = [...codeDigits.value]
+  nextDigits[index] = value
+  updateCodeDigits(nextDigits)
+}
+
+function setCodeDigitsAt(index: number, value: string): number {
+  const characters = sanitizeCode(value)
+    .slice(0, CODE_LENGTH - index)
+    .split('')
+  const nextDigits = [...codeDigits.value]
+
+  if (characters.length === 0) {
+    nextDigits[index] = ''
+  }
+  else {
+    characters.forEach((character, offset) => {
+      nextDigits[index + offset] = character
+    })
+  }
+
+  updateCodeDigits(nextDigits)
+  return characters.length
+}
+
+function focusCodeInput(index = activeCodeIndex.value): void {
+  const nextIndex = Math.min(Math.max(index, 0), CODE_LENGTH - 1)
+  activeCodeIndex.value = nextIndex
+
+  nextTick(() => {
+    const input = codeInputs.value[nextIndex]
+    if (!input) return
+    input.focus()
+    input.select()
+  })
+}
+
+function setCodeFromInput(event: Event, index: number): void {
+  const input = event.currentTarget as HTMLInputElement
+  const insertedLength = setCodeDigitsAt(index, input.value)
+  input.value = codeCharacters.value[index] ?? ''
+
+  if (insertedLength > 0) {
+    focusCodeInput(Math.min(index + insertedLength, CODE_LENGTH - 1))
+  }
+}
+
+function handleCodeInputFocus(index: number): void {
+  isCodeInputFocused.value = true
+  activeCodeIndex.value = index
+
+  nextTick(() => {
+    codeInputs.value[index]?.select()
+  })
+}
+
+function handleCodeInputBlur(): void {
+  isCodeInputFocused.value = false
+}
+
+function handleCodeInputClick(index: number): void {
+  activeCodeIndex.value = index
+  codeInputs.value[index]?.select()
+}
+
+function preventInvalidKey(event: KeyboardEvent, index: number): void {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+    event.preventDefault()
+    const nextIndex = event.key === 'ArrowLeft'
+      ? index - 1
+      : event.key === 'ArrowRight'
+        ? index + 1
+        : event.key === 'Home'
+          ? 0
+          : CODE_LENGTH - 1
+    focusCodeInput(nextIndex)
+    return
+  }
+
+  if (event.key === 'Backspace') {
+    event.preventDefault()
+    if (codeCharacters.value[index]) {
+      setCodeDigit(index, '')
+    }
+    else if (index > 0) {
+      setCodeDigit(index - 1, '')
+      focusCodeInput(index - 1)
+    }
+    return
+  }
+
+  if (event.key === 'Delete') {
+    event.preventDefault()
+    setCodeDigit(index, '')
+    return
+  }
+
   if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
-  if (!/[a-zA-Z0-9]/.test(event.key)) event.preventDefault()
+  if (!/[a-zA-Z0-9]/.test(event.key)) {
+    event.preventDefault()
+    return
+  }
+
+  event.preventDefault()
+  setCodeDigit(index, event.key)
+  focusCodeInput(Math.min(index + 1, CODE_LENGTH - 1))
+}
+
+function handleCodePaste(event: ClipboardEvent, index: number): void {
+  const pastedCode = event.clipboardData?.getData('text') ?? ''
+  if (!pastedCode) {
+    event.preventDefault()
+    return
+  }
+
+  event.preventDefault()
+  const insertedLength = setCodeDigitsAt(index, pastedCode)
+  if (insertedLength > 0) {
+    focusCodeInput(Math.min(index + insertedLength, CODE_LENGTH - 1))
+  }
 }
 
 function hasValidCode(): boolean {
@@ -282,7 +448,7 @@ function mapCaughtError(error: unknown): void {
     errorMessage.value = t('auth.emailVerification.errors.invalidCode')
     isCodeInvalid.value = true
     nextTick(() => {
-      codeInput.value?.inputRef?.focus()
+      focusCodeInput(activeCodeIndex.value)
     })
     return
   }
@@ -333,7 +499,7 @@ async function onSubmit() {
 
     // Keep the input focused so the user can retry on INVALID_CODE.
     nextTick(() => {
-      codeInput.value?.inputRef?.focus()
+      focusCodeInput(activeCodeIndex.value)
     })
   }
   catch (error) {
@@ -343,6 +509,24 @@ async function onSubmit() {
     isVerifying.value = false
   }
 }
+
+stopAutoVerification = watch(code, () => {
+  if (
+    !isClientReady
+    || !hasValidCode()
+    || isVerifying.value
+    || isResending.value
+    || isCompleting.value
+    || challengeExpired.value
+    || lastAutoAttemptedRevision === codeEditRevision
+  ) return
+
+  // Reserve this edit revision before calling the shared async submission
+  // function. This makes a paste, watcher flush, and button click converge on
+  // one request even when they occur in the same event loop turn.
+  lastAutoAttemptedRevision = codeEditRevision
+  void onSubmit()
+})
 
 async function onResend() {
   if (isResending.value || isVerifying.value || isCompleting.value || challengeExpired.value || resendLimitReached.value || accountLimitReached.value || resendCooldownRemaining.value > 0) return
@@ -357,6 +541,7 @@ async function onResend() {
     const response = await resendEmailVerification()
 
     if (response.status === 'ok') {
+      setCode('')
       resendSuccess.value = true
       startResendCooldown(
         typeof response.retryAfterSeconds === 'number' && response.retryAfterSeconds > 0
@@ -453,7 +638,11 @@ async function onResend() {
       <h1 class="mt-2 text-3xl font-semibold tracking-tight text-foreground">
         {{ $t('auth.emailVerification.title') }}
       </h1>
-      <p class="mt-3 text-sm leading-6 text-muted">
+      <p v-if="destinationEmail" class="mt-3 text-sm leading-6 text-muted">
+        {{ $t('auth.emailVerification.codeSentTo') }}
+        <strong class="break-all font-semibold text-foreground">{{ destinationEmail }}</strong>
+      </p>
+      <p v-else class="mt-3 text-sm leading-6 text-muted">
         {{ $t('auth.emailVerification.description') }}
       </p>
     </div>
@@ -481,30 +670,82 @@ async function onResend() {
 
     <form class="mt-6 flex flex-col gap-5" @submit.prevent="onSubmit">
       <div class="flex flex-col gap-2">
-        <label for="email-verification-code" class="text-sm font-medium text-foreground">
+        <label id="email-verification-code-label" for="email-verification-code-1" class="text-sm font-medium text-foreground">
           {{ $t('auth.emailVerification.codeLabel') }}
         </label>
-        <UInput
-          id="email-verification-code"
-          ref="codeInput"
-          :model-value="code"
-          type="text"
-          inputmode="text"
-          pattern="[A-Za-z0-9]*"
-          :maxlength="8"
-          name="code"
-          :placeholder="$t('auth.emailVerification.codePlaceholder')"
-          autocomplete="one-time-code"
-          spellcheck="false"
-          required
-          size="xl"
-          class="challenge-code"
-          :disabled="isVerifying || isResending || isCompleting || challengeExpired"
-          :aria-invalid="isCodeInvalid || undefined"
-          :aria-describedby="codeErrorId ?? undefined"
-          @update:model-value="setCode"
-          @keydown="preventInvalidKey"
-        />
+        <div
+          class="code-entry flex min-h-14 w-full min-w-0 items-center justify-center rounded-[var(--radius-control)] px-2"
+          role="group"
+          aria-labelledby="email-verification-code-label"
+        >
+          <div class="flex min-w-0 flex-1 gap-1.5">
+            <input
+              v-for="index in 4"
+              :key="`code-box-left-${index}`"
+              :id="`email-verification-code-${index}`"
+              :ref="element => assignCodeInputRef(element, index - 1)"
+              :value="codeCharacters[index - 1]"
+              :aria-label="`${$t('auth.emailVerification.codeLabel')} ${index} of ${CODE_LENGTH}`"
+              :aria-invalid="isCodeInvalid || undefined"
+              :aria-describedby="codeErrorId ?? undefined"
+              class="code-box flex h-12 min-w-0 flex-1 items-center justify-center rounded-[var(--radius-control)] border border-border bg-surface text-base font-semibold text-foreground sm:text-lg"
+              :class="{
+                'code-box-active': isCodeInputFocused && activeCodeIndex === index - 1,
+                'code-box-invalid': isCodeInvalid && isCodeInputFocused && activeCodeIndex === index - 1,
+              }"
+              type="text"
+              inputmode="text"
+              pattern="[A-Za-z0-9]"
+              maxlength="1"
+              :name="index === 1 ? 'code' : `code-digit-${index}`"
+              :autocomplete="index === 1 ? 'one-time-code' : 'off'"
+              :placeholder="index === 1 ? $t('auth.emailVerification.codePlaceholder') : undefined"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+              :disabled="isVerifying || isResending || isCompleting || challengeExpired"
+              @input="setCodeFromInput($event, index - 1)"
+              @focus="handleCodeInputFocus(index - 1)"
+              @blur="handleCodeInputBlur"
+              @click="handleCodeInputClick(index - 1)"
+              @paste="handleCodePaste($event, index - 1)"
+              @keydown="preventInvalidKey($event, index - 1)"
+            >
+          </div>
+          <div class="mx-4 flex min-w-0 flex-1 gap-1.5 sm:mx-5">
+            <input
+              v-for="index in 4"
+              :key="`code-box-right-${index}`"
+              :id="`email-verification-code-${index + 4}`"
+              :ref="element => assignCodeInputRef(element, index + 3)"
+              :value="codeCharacters[index + 3]"
+              :aria-label="`${$t('auth.emailVerification.codeLabel')} ${index + 4} of ${CODE_LENGTH}`"
+              :aria-invalid="isCodeInvalid || undefined"
+              :aria-describedby="codeErrorId ?? undefined"
+              class="code-box flex h-12 min-w-0 flex-1 items-center justify-center rounded-[var(--radius-control)] border border-border bg-surface text-base font-semibold text-foreground sm:text-lg"
+              :class="{
+                'code-box-active': isCodeInputFocused && activeCodeIndex === index + 3,
+                'code-box-invalid': isCodeInvalid && isCodeInputFocused && activeCodeIndex === index + 3,
+              }"
+              type="text"
+              inputmode="text"
+              pattern="[A-Za-z0-9]"
+              maxlength="1"
+              :name="`code-digit-${index + 4}`"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+              :disabled="isVerifying || isResending || isCompleting || challengeExpired"
+              @input="setCodeFromInput($event, index + 3)"
+              @focus="handleCodeInputFocus(index + 3)"
+              @blur="handleCodeInputBlur"
+              @click="handleCodeInputClick(index + 3)"
+              @paste="handleCodePaste($event, index + 3)"
+              @keydown="preventInvalidKey($event, index + 3)"
+            >
+          </div>
+        </div>
         <UButton
           v-if="!resendLimitReached && !accountLimitReached"
           type="button"
@@ -539,10 +780,18 @@ async function onResend() {
         class="btn-cream"
       >
         {{ isVerifying
-          ? $t('auth.emailVerification.actions.verifying')
-          : $t('auth.emailVerification.actions.verify') }}
+          ? $t('auth.emailVerification.actions.confirming')
+          : $t('auth.emailVerification.actions.confirmEmail') }}
       </UButton>
     </form>
+
+    <NuxtLink
+      to="/login"
+      replace
+      class="auth-link mx-auto mt-5 block w-fit text-sm font-medium"
+    >
+      {{ $t('auth.emailVerification.actions.goBack') }}
+    </NuxtLink>
 
     <p v-if="challengeExpired || rateLimited || resendLimitReached || accountLimitReached" class="mt-5 text-sm text-muted">
       {{ challengeExpired
@@ -558,13 +807,46 @@ async function onResend() {
 </template>
 
 <style scoped>
-.challenge-code :deep(input) {
+.code-entry {
+  background: var(--color-background);
+}
+
+.code-box {
+  cursor: text;
+  outline: none;
+}
+
+.code-box:disabled {
+  cursor: not-allowed;
+}
+
+.code-box:focus-visible,
+.code-box-active {
+  border-color: var(--color-link-focus) !important;
+  background-color: var(--color-surface-hover) !important;
+  box-shadow: none !important;
+  outline: 2px solid var(--color-link-focus) !important;
+  outline-offset: 0;
+}
+
+.code-box-invalid {
+  border-color: var(--color-error) !important;
+}
+
+.code-box-active.code-box-invalid {
+  outline: 2px solid var(--color-error) !important;
+  outline-offset: 0;
+}
+
+.code-box::placeholder {
+  color: transparent;
+}
+
+.code-box {
   text-align: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
   font-size: 1.125rem;
   font-weight: 600;
-  letter-spacing: 0.35em;
-  text-indent: 0.35em;
 }
 
 .auth-link {

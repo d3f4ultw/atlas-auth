@@ -1,12 +1,12 @@
 use rand::distributions::Alphanumeric;
 use rand::rngs::OsRng;
-use rand::Rng;
+use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
 
 pub const RAW_REFRESH_TOKEN_LEN: usize = 64;
 
-/// Length of the emailed email-verification code (8 alphanumeric chars,
-/// 62⁸ ≈ 2.2 × 10¹⁴ combinations).
+/// Length of the emailed email-verification code (8 lowercase hexadecimal
+/// chars, 16⁸ = 2³² combinations).
 pub const VERIFICATION_CODE_LEN: usize = 8;
 
 pub fn generate_refresh_token() -> String {
@@ -29,11 +29,9 @@ pub fn verify_refresh_token(token: &str, hash: &str) -> bool {
 /// Generates the raw email-verification code sent to the user.
 /// Only its SHA-256 hash is ever stored.
 pub fn generate_verification_code() -> String {
-    OsRng
-        .sample_iter(&Alphanumeric)
-        .take(VERIFICATION_CODE_LEN)
-        .map(char::from)
-        .collect()
+    let mut bytes = [0u8; VERIFICATION_CODE_LEN / 2];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// SHA-256 hex digest of an arbitrary string. Used for verification
@@ -90,10 +88,12 @@ mod tests {
     }
 
     #[test]
-    fn verification_code_is_8_alphanumeric_chars() {
+    fn verification_code_is_8_lowercase_hex_chars() {
         let code = generate_verification_code();
         assert_eq!(code.len(), VERIFICATION_CODE_LEN);
-        assert!(code.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert!(code
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)));
     }
 
     #[test]

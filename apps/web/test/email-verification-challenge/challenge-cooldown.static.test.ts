@@ -71,7 +71,10 @@ test('countdown reaches zero and never becomes negative', () => {
 })
 
 test('unmount uses page-local cleanup that clears, nulls, and resets the timer', () => {
-  assert.match(cleanupSource, /onBeforeUnmount\(\(\)\s*=>\s*\{\s*stopResendCooldown\(\)\s*\}\)/)
+  assert.match(
+    cleanupSource,
+    /onBeforeUnmount\(\(\)\s*=>\s*\{[\s\S]*?stopAutoVerification\?\.\(\)[\s\S]*?stopResendCooldown\(\)\s*\}\)/,
+  )
 
   const stopSource = extractFunctionBody(source, 'function stopResendCooldown')
   assert.match(stopSource, /clearInterval\(resendCooldownTimer\)/)

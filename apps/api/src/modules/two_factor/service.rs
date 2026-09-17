@@ -19,18 +19,20 @@ use sha2::{Digest, Sha256};
 use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
 
+use crate::common::authz;
 use crate::common::crypto;
 use crate::common::errors::{AppError, AppResult};
 use crate::common::rate_limit::key::MfaOperation;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 
 use crate::modules::auth::dto::LoginResponse;
-use crate::modules::{security_events, users};
+use crate::modules::{security_events, sessions, users};
 use crate::AppState;
 
 use super::dto::{
     ChallengeStatusResponse, ConfirmResponse, EnrollResponse, RecoveryCodesRegenerateResponse,
-    StatusResponse,
+    SensitiveReauthAction, SensitiveReauthFinalizeResponse, SensitiveReauthPasswordResponse,
+    SensitiveReauthStartResponse, SensitiveReauthStep, StatusResponse,
 };
 use super::repository::{self, ChallengeRow};
 
@@ -46,6 +48,15 @@ const RECOVERY_CODE_LENGTH: usize = 10;
 const PENDING_SECRET_TTL_SECONDS: i64 = 600;
 /// Maximum number of failed verification attempts allowed per challenge.
 const MAX_FAILED_ATTEMPTS: i32 = 5;
+/// How long a pending password-backed sensitive re-authentication challenge is
+/// usable. The handle is held in the BFF's HttpOnly cookie. Once an access
+/// challenge has been promoted into a management visit, mutation challenges
+/// inherit the visit deadline instead of using this pending-challenge TTL.
+const SENSITIVE_REAUTH_TTL_SECONDS: i64 = 300;
+/// Bounded safety lifetime for an active Two-Factor management visit. This is
+/// independent from the pending Confirm Access challenge TTL and is not
+/// renewed by route validation or mutation actions.
+const SENSITIVE_REAUTH_VISIT_TTL_SECONDS: i64 = 1_800;
 
 // ---------------------------------------------------------------------------
 // Private helpers
@@ -141,6 +152,820 @@ pub async fn try_consume_recovery_code(
 // Public API
 // ---------------------------------------------------------------------------
 
+fn sensitive_password_failure_key(user_id: Uuid) -> RateLimitKey {
+    RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(MfaOperation::Password),
+    ]))
+}
+
+fn sensitive_factor_failure_key(
+    user_id: Uuid,
+    action: SensitiveReauthAction,
+) -> AppResult<RateLimitKey> {
+    let operation = match action {
+        // Preserve the existing disable combined TOTP/recovery bucket.
+        SensitiveReauthAction::DisableTwoFactor => MfaOperation::Recovery,
+        // The regeneration bucket now covers either accepted factor method.
+        SensitiveReauthAction::RegenerateRecoveryCodes => MfaOperation::TotpRegenerate,
+        // Page access is password-only and must never enter factor
+        // verification or consume a factor rate-limit budget.
+        SensitiveReauthAction::AccessTwoFactorManagement => {
+            return Err(invalid_sensitive_challenge())
+        }
+        // Password-update page access has its own sensitive-factor bucket so
+        // it cannot consume or inherit a Two-Factor management budget.
+        SensitiveReauthAction::AccessPasswordUpdate => MfaOperation::PasswordUpdate,
+    };
+
+    Ok(RateLimitKey::Composite(Box::new([
+        RateLimitKey::Flow(RateLimitFlow::Mfa),
+        RateLimitKey::UserId(user_id),
+        RateLimitKey::MfaOperation(operation),
+    ])))
+}
+
+fn parse_sensitive_action(value: &str) -> AppResult<SensitiveReauthAction> {
+    match value {
+        "disable_two_factor" => Ok(SensitiveReauthAction::DisableTwoFactor),
+        "regenerate_recovery_codes" => Ok(SensitiveReauthAction::RegenerateRecoveryCodes),
+        "access_two_factor_management" => Ok(SensitiveReauthAction::AccessTwoFactorManagement),
+        "access_password_update" => Ok(SensitiveReauthAction::AccessPasswordUpdate),
+        _ => Err(AppError::Validation(
+            "sensitive re-authentication challenge is invalid or expired".into(),
+        )),
+    }
+}
+
+fn invalid_sensitive_challenge() -> AppError {
+    AppError::Validation("sensitive re-authentication challenge is invalid or expired".into())
+}
+
+fn invalid_authenticated_session() -> AppError {
+    AppError::Authentication("invalid or expired session".into())
+}
+
+/// Start an action-bound sensitive-action re-authentication challenge. The
+/// password-update action is factor-only and starts with the existing pending
+/// challenge deadline; it is promoted into a view grant after factor success.
+/// Management mutations retain their existing visit-lineage behavior.
+pub async fn start_sensitive_reauth(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    action: SensitiveReauthAction,
+    access_grant_id: Option<Uuid>,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<SensitiveReauthStartResponse> {
+    let mut tx = state.db.begin().await?;
+    let current_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&current_user, invalid_authenticated_session())?;
+
+    let (password_required, inherited_password_verified_at, password_proof_source_challenge_id, expires_at) =
+        if matches!(action, SensitiveReauthAction::AccessTwoFactorManagement) {
+            if current_user.password_hash.is_none() {
+                return Err(AppError::Validation(
+                    "a local password is required to confirm access".into(),
+                ));
+            }
+
+            (
+                true,
+                None,
+                None,
+                Utc::now() + Duration::seconds(SENSITIVE_REAUTH_TTL_SECONDS),
+            )
+        } else if matches!(action, SensitiveReauthAction::AccessPasswordUpdate) {
+            if current_user.password_hash.is_none() {
+                return Err(AppError::Validation(
+                    "a local password is required to change the password".into(),
+                ));
+            }
+            if repository::get_user_totp_status(&mut *tx, user_id)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Validation(
+                    "password-update factor verification requires enabled TOTP".into(),
+                ));
+            }
+
+            (
+                false,
+                None,
+                None,
+                Utc::now() + Duration::seconds(SENSITIVE_REAUTH_TTL_SECONDS),
+            )
+        } else {
+            // Mutation challenges are valid only as children of the current
+            // active management visit. A missing, expired, cancelled,
+            // replaced, wrong-user, or wrong-session source is deliberately
+            // indistinguishable from no visit so callers must re-enter via
+            // Confirm Access; no second password challenge is created here.
+            let access_grant_id = access_grant_id.ok_or(AppError::TwoFactorVisitRequired)?;
+            let access_grant = repository::find_verified_sensitive_reauth_access_for_update(
+                &mut *tx,
+                access_grant_id,
+                user_id,
+                session_id,
+            )
+            .await?
+            .ok_or(AppError::TwoFactorVisitRequired)?;
+            let password_verified_at = access_grant
+                .password_verified_at
+                .ok_or(AppError::TwoFactorVisitRequired)?;
+            let visit_expires_at = access_grant
+                .visit_expires_at
+                .ok_or(AppError::TwoFactorVisitRequired)?;
+
+            // The mutation is already inside an active, password-verified
+            // management visit. Do not start a second five-minute clock when
+            // the user opens Disable or Regenerate; the source visit remains
+            // the single server-side safety boundary for the whole flow.
+            (
+                true,
+                Some(password_verified_at),
+                Some(access_grant.id),
+                visit_expires_at,
+            )
+        };
+
+    repository::invalidate_sensitive_reauth_challenges(
+        &mut *tx,
+        user_id,
+        session_id,
+        action.as_str(),
+    )
+    .await?;
+    let challenge_id = repository::create_sensitive_reauth_challenge(
+        &mut *tx,
+        user_id,
+        session_id,
+        action.as_str(),
+        password_required,
+        inherited_password_verified_at,
+        password_proof_source_challenge_id,
+        expires_at,
+    )
+    .await?;
+    tx.commit().await?;
+
+    if let Err(_e) = security_events::repository::create_security_event(
+        &state.db,
+        Some(user_id),
+        Some(session_id),
+        "auth.2fa.sensitive_reauth_started",
+        ip,
+        ua,
+        json!({ "action": action.as_str() }),
+    )
+    .await
+    {
+        tracing::warn!("failed to write security event (auth.2fa.sensitive_reauth_started)");
+    }
+
+    Ok(SensitiveReauthStartResponse {
+        challenge_id,
+        step: if inherited_password_verified_at.is_some() || !password_required {
+            SensitiveReauthStep::Factor
+        } else {
+            SensitiveReauthStep::Password
+        },
+    })
+}
+
+/// Verify the password step without executing a sensitive action. The
+/// challenge row remains the server-side authority for the later factor step
+/// or page-access validation.
+pub async fn verify_sensitive_reauth_password(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+    password: &str,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<SensitiveReauthPasswordResponse> {
+    let password_key = sensitive_password_failure_key(user_id);
+    let mut tx = state.db.begin().await?;
+    let challenge = repository::find_sensitive_reauth_for_update(
+        &mut *tx,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?
+    .ok_or_else(invalid_sensitive_challenge)?;
+    let action = parse_sensitive_action(&challenge.action)?;
+
+    if challenge.failed_attempts >= MAX_FAILED_ATTEMPTS
+        || !challenge.password_required
+        || challenge.password_verified_at.is_some()
+    {
+        return Err(invalid_sensitive_challenge());
+    }
+
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+    let password_hash = user
+        .password_hash
+        .as_deref()
+        .ok_or_else(invalid_sensitive_challenge)?;
+    let valid = crypto::verify_password(password, password_hash)
+        .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
+
+    if !valid {
+        let decision = state.rate_limiter.check_and_increment(
+            &password_key,
+            &RateLimitPolicy::five_per_sixty(),
+            Instant::now(),
+        );
+        if !decision.is_allowed() {
+            return Err(AppError::RateLimited);
+        }
+
+        repository::increment_sensitive_reauth_failed_attempts(
+            &mut *tx,
+            challenge_id,
+            MAX_FAILED_ATTEMPTS,
+        )
+        .await?;
+        tx.commit().await?;
+
+        if let Err(_e) = security_events::repository::create_security_event(
+            &state.db,
+            Some(user_id),
+            Some(session_id),
+            "auth.2fa.sensitive_reauth_failed",
+            ip,
+            ua,
+            json!({ "reason": "password" }),
+        )
+        .await
+        {
+            tracing::warn!("failed to write security event (auth.2fa.sensitive_reauth_failed)");
+        }
+        return Err(AppError::Validation("incorrect password".into()));
+    }
+
+    let visit_expires_at = if matches!(action, SensitiveReauthAction::AccessTwoFactorManagement) {
+        Some(Utc::now() + Duration::seconds(SENSITIVE_REAUTH_VISIT_TTL_SECONDS))
+    } else {
+        None
+    };
+    let marked = repository::mark_sensitive_reauth_password_verified(
+        &mut *tx,
+        challenge_id,
+        visit_expires_at,
+    )
+    .await?;
+    if !marked {
+        return Err(invalid_sensitive_challenge());
+    }
+    tx.commit().await?;
+
+    state.rate_limiter.clear_key(&password_key);
+
+    Ok(SensitiveReauthPasswordResponse {
+        step: if matches!(action, SensitiveReauthAction::AccessTwoFactorManagement) {
+            SensitiveReauthStep::Access
+        } else {
+            SensitiveReauthStep::Factor
+        },
+    })
+}
+
+/// Validate a password-verified page-access grant without consuming it. The
+/// grant remains usable for the bounded active-visit lifetime so SSR,
+/// hydration, and reloads can all perform the same route check safely.
+pub async fn validate_sensitive_reauth_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+) -> AppResult<()> {
+    let user = users::repository::find_user_by_id(&state.db, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+
+    let valid = repository::has_active_sensitive_reauth_visit(
+        &state.db,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?;
+
+    if !valid {
+        return Err(invalid_sensitive_challenge());
+    }
+
+    Ok(())
+}
+
+/// Validate the dedicated password-update page access handle. A disabled
+/// account needs no factor grant, while an enabled account must present the
+/// active action-bound row. This is intentionally separate from the
+/// management visit validator.
+pub async fn validate_password_update_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Option<Uuid>,
+) -> AppResult<()> {
+    let user = users::repository::find_user_by_id(&state.db, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+
+    if user.password_hash.is_none() {
+        return Err(AppError::Validation(
+            "a local password is required to change the password".into(),
+        ));
+    }
+
+    if repository::get_user_totp_status(&state.db, user_id)
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+
+    let challenge_id = challenge_id.ok_or(AppError::PasswordUpdateAccessRequired)?;
+    let valid = repository::has_active_password_update_access(
+        &state.db,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?;
+
+    if !valid {
+        return Err(AppError::PasswordUpdateAccessRequired);
+    }
+
+    Ok(())
+}
+
+/// Verify the factor for the password-update view. A successful factor
+/// promotes the same pending row into an active, session-bound grant. It does
+/// not consume the row or a recovery code.
+pub async fn finalize_password_update_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+    code: &str,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<SensitiveReauthFinalizeResponse> {
+    let mut tx = state.db.begin().await?;
+    let challenge = repository::find_sensitive_reauth_for_update(
+        &mut *tx,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?
+    .ok_or_else(invalid_sensitive_challenge)?;
+
+    if challenge.action != SensitiveReauthAction::AccessPasswordUpdate.as_str()
+        || challenge.password_required
+        || challenge.password_verified_at.is_some()
+        || challenge.password_proof_source_challenge_id.is_some()
+        || challenge.visit_expires_at.is_some()
+        || challenge.access_granted_at.is_some()
+        || challenge.failed_attempts >= MAX_FAILED_ATTEMPTS
+    {
+        return Err(invalid_sensitive_challenge());
+    }
+
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+    if user.password_hash.is_none() {
+        return Err(AppError::Validation(
+            "a local password is required to change the password".into(),
+        ));
+    }
+
+    let Some((encrypted_secret, _enabled_at)) =
+        repository::get_user_totp_status(&mut *tx, user_id).await?
+    else {
+        return Err(invalid_sensitive_challenge());
+    };
+
+    let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
+    let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
+    let totp = build_totp(&secret_bytes, &state.config.totp_issuer, &user.email)?;
+    let totp_valid = totp
+        .check_current(code)
+        .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
+
+    let factor_key = sensitive_factor_failure_key(
+        user_id,
+        SensitiveReauthAction::AccessPasswordUpdate,
+    )?;
+    let recovery_code_id = if totp_valid {
+        None
+    } else {
+        let code_hash = hash_recovery_code(code);
+        let recovery_row = repository::find_usable_recovery_code_for_update(
+            &mut *tx,
+            user_id,
+            &code_hash,
+        )
+        .await?;
+
+        let Some(recovery_row) = recovery_row else {
+            let decision = state.rate_limiter.check_and_increment(
+                &factor_key,
+                &RateLimitPolicy::five_per_sixty(),
+                Instant::now(),
+            );
+            if !decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+
+            repository::increment_sensitive_reauth_failed_attempts(
+                &mut *tx,
+                challenge_id,
+                MAX_FAILED_ATTEMPTS,
+            )
+            .await?;
+            tx.commit().await?;
+
+            if let Err(_e) = security_events::repository::create_security_event(
+                &state.db,
+                Some(user_id),
+                Some(session_id),
+                "auth.2fa.sensitive_reauth_failed",
+                ip,
+                ua,
+                json!({
+                    "reason": "factor",
+                    "action": SensitiveReauthAction::AccessPasswordUpdate.as_str(),
+                }),
+            )
+            .await
+            {
+                tracing::warn!("failed to write password-update factor failure event");
+            }
+            return Err(AppError::Validation("invalid TOTP or recovery code".into()));
+        };
+
+        // The row is only referenced at this stage. Its used_at value remains
+        // NULL until the password mutation succeeds.
+        Some(recovery_row.id)
+    };
+
+    let session = sessions::repository::find_session_by_id(&mut *tx, session_id)
+        .await?
+        .filter(|session| session.user_id == user_id)
+        .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
+
+    let promoted = repository::promote_password_update_access(
+        &mut *tx,
+        challenge_id,
+        session.expires_at,
+        recovery_code_id,
+    )
+    .await?;
+    if !promoted {
+        return Err(invalid_sensitive_challenge());
+    }
+
+    if let Err(_e) = security_events::repository::create_security_event(
+        &mut *tx,
+        Some(user_id),
+        Some(session_id),
+        "auth.2fa.password_update_access_granted",
+        ip,
+        ua,
+        json!({
+            "recovery_code_reference_stored": recovery_code_id.is_some(),
+        }),
+    )
+    .await
+    {
+        tracing::warn!("failed to write password-update access grant event");
+    }
+
+    tx.commit().await?;
+    state.rate_limiter.clear_key(&factor_key);
+
+    Ok(SensitiveReauthFinalizeResponse {
+        action: SensitiveReauthAction::AccessPasswordUpdate,
+        recovery_codes: None,
+    })
+}
+
+/// End the password-update view grant. This operation is deliberately
+/// idempotent so route cleanup can race a terminal or already-expired row.
+pub async fn end_password_update_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+) -> AppResult<()> {
+    repository::end_password_update_access(&state.db, challenge_id, user_id, session_id).await
+}
+
+/// Cancel either a pending or promoted password-update row without touching
+/// any management challenge or recovery code.
+pub async fn cancel_password_update_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+) -> AppResult<()> {
+    end_password_update_access(state, user_id, session_id, challenge_id).await
+}
+
+/// Verify the final factor and execute the action selected when the
+/// challenge was created. All factor consumption and sensitive mutation is
+/// committed as one transaction, so a failed transaction cannot consume a
+/// recovery code.
+pub async fn finalize_sensitive_reauth(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+    code: &str,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<SensitiveReauthFinalizeResponse> {
+    let mut tx = state.db.begin().await?;
+    // Discover lineage before locking the target. Mutation start locks the
+    // source visit first and then replaces the action row; the finalizer uses
+    // the same order to avoid a source/target lock inversion under concurrent
+    // cancel, replacement, or finalization requests.
+    let challenge_preview = repository::find_sensitive_reauth(
+        &mut *tx,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?
+    .ok_or_else(invalid_sensitive_challenge)?;
+
+    let source = if let Some(source_challenge_id) =
+        challenge_preview.password_proof_source_challenge_id
+    {
+        let source = repository::find_verified_sensitive_reauth_access_for_update(
+            &mut *tx,
+            source_challenge_id,
+            user_id,
+            session_id,
+        )
+        .await?
+        .ok_or(AppError::TwoFactorVisitRequired)?;
+
+        if challenge_preview.password_verified_at != source.password_verified_at {
+            return Err(AppError::TwoFactorVisitRequired);
+        }
+        Some(source)
+    } else {
+        None
+    };
+
+    let challenge = repository::find_sensitive_reauth_for_update(
+        &mut *tx,
+        challenge_id,
+        user_id,
+        session_id,
+    )
+    .await?
+    .ok_or_else(invalid_sensitive_challenge)?;
+
+    if challenge.failed_attempts >= MAX_FAILED_ATTEMPTS {
+        return Err(invalid_sensitive_challenge());
+    }
+    if challenge.password_required && challenge.password_verified_at.is_none() {
+        return Err(AppError::Validation(
+            "password verification is required".into(),
+        ));
+    }
+
+    let action = parse_sensitive_action(&challenge.action)?;
+    if matches!(action, SensitiveReauthAction::AccessTwoFactorManagement) {
+        // A page-access grant is proof of entry only. It cannot be upgraded
+        // into the OTP/recovery-code finalizer used by mutations.
+        return Err(invalid_sensitive_challenge());
+    }
+
+    let Some(_source) = source else {
+        // New mutation challenges always carry the current management-visit
+        // lineage. Older or malformed rows must not regain the former direct
+        // Password -> Factor path after this visit-scoped change.
+        return Err(AppError::TwoFactorVisitRequired);
+    };
+
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+    let Some((encrypted_secret, _enabled_at)) =
+        repository::get_user_totp_status(&mut *tx, user_id).await?
+    else {
+        return Err(AppError::Validation("TOTP is not enabled for this user".into()));
+    };
+
+    let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
+    let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
+    let totp = build_totp(&secret_bytes, &state.config.totp_issuer, &user.email)?;
+    let totp_valid = totp
+        .check_current(code)
+        .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
+
+    let factor_key = sensitive_factor_failure_key(user_id, action)?;
+    let recovery_used = if totp_valid {
+        false
+    } else {
+        let code_hash = hash_recovery_code(code);
+        let recovery_row = repository::find_usable_recovery_code(
+            &mut *tx,
+            user_id,
+            &code_hash,
+        )
+        .await?;
+
+        let Some(recovery_row) = recovery_row else {
+            let decision = state.rate_limiter.check_and_increment(
+                &factor_key,
+                &RateLimitPolicy::five_per_sixty(),
+                Instant::now(),
+            );
+            if !decision.is_allowed() {
+                return Err(AppError::RateLimited);
+            }
+            repository::increment_sensitive_reauth_failed_attempts(
+                &mut *tx,
+                challenge_id,
+                MAX_FAILED_ATTEMPTS,
+            )
+            .await?;
+            tx.commit().await?;
+
+            if let Err(_e) = security_events::repository::create_security_event(
+                &state.db,
+                Some(user_id),
+                Some(session_id),
+                "auth.2fa.sensitive_reauth_failed",
+                ip,
+                ua,
+                json!({ "reason": "factor", "action": action.as_str() }),
+            )
+            .await
+            {
+                tracing::warn!("failed to write security event (auth.2fa.sensitive_reauth_failed)");
+            }
+            return Err(AppError::Validation("invalid TOTP or recovery code".into()));
+        };
+
+        if !repository::consume_recovery_code(
+            &mut *tx,
+            recovery_row.id,
+            ip.unwrap_or("0.0.0.0"),
+        )
+        .await?
+        {
+            return Err(AppError::Validation("invalid TOTP or recovery code".into()));
+        }
+
+        if let Err(_e) = security_events::repository::create_security_event(
+            &mut *tx,
+            Some(user_id),
+            Some(session_id),
+            "auth.2fa.recovery_code_used",
+            ip,
+            ua,
+            json!({ "action": action.as_str() }),
+        )
+        .await
+        {
+            tracing::warn!("failed to write security event (auth.2fa.recovery_code_used)");
+        }
+        true
+    };
+
+    let recovery_codes = match action {
+        SensitiveReauthAction::DisableTwoFactor => {
+            repository::clear_user_totp(&mut *tx, user_id).await?;
+            repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
+            None
+        }
+        SensitiveReauthAction::RegenerateRecoveryCodes => {
+            repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
+            let recovery_codes = generate_recovery_codes();
+            let hashes: Vec<String> = recovery_codes.iter().map(|c| hash_recovery_code(c)).collect();
+            repository::insert_recovery_codes(&mut *tx, user_id, &hashes).await?;
+            Some(recovery_codes)
+        }
+        SensitiveReauthAction::AccessTwoFactorManagement => {
+            return Err(invalid_sensitive_challenge())
+        }
+        SensitiveReauthAction::AccessPasswordUpdate => {
+            return Err(invalid_sensitive_challenge())
+        }
+    };
+
+    let marked = repository::mark_sensitive_reauth_used(&mut *tx, challenge_id).await?;
+    if !marked {
+        return Err(invalid_sensitive_challenge());
+    }
+
+    let event_type = match action {
+        SensitiveReauthAction::DisableTwoFactor => "auth.2fa.disabled",
+        SensitiveReauthAction::RegenerateRecoveryCodes => "auth.2fa.recovery_codes_regenerated",
+        SensitiveReauthAction::AccessTwoFactorManagement => {
+            return Err(invalid_sensitive_challenge())
+        }
+        SensitiveReauthAction::AccessPasswordUpdate => {
+            return Err(invalid_sensitive_challenge())
+        }
+    };
+    let mut metadata = json!({
+        "ip_address": ip,
+        "user_agent": ua,
+        "recovery_code_used": recovery_used,
+    });
+    if let Some(object) = metadata.as_object_mut() {
+        if matches!(action, SensitiveReauthAction::RegenerateRecoveryCodes) {
+            object.insert("recovery_codes_issued".into(), json!(RECOVERY_CODE_COUNT));
+        }
+    }
+    if let Err(_e) = security_events::repository::create_security_event(
+        &mut *tx,
+        Some(user_id),
+        Some(session_id),
+        event_type,
+        ip,
+        ua,
+        metadata,
+    )
+    .await
+    {
+        tracing::warn!("failed to write sensitive 2FA security event");
+    }
+
+    tx.commit().await?;
+    state.rate_limiter.clear_key(&factor_key);
+    state.rate_limiter.clear_key(&sensitive_password_failure_key(user_id));
+
+    Ok(SensitiveReauthFinalizeResponse {
+        action,
+        recovery_codes,
+    })
+}
+
+/// End the current Two-Factor Authentication management visit. This is
+/// idempotent so navigation cleanup can safely race expiry or replacement.
+pub async fn end_sensitive_reauth_access(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+) -> AppResult<()> {
+    // This operation is deliberately idempotent. A browser can race an
+    // already-expired/replaced visit or repeat navigation cleanup; in all of
+    // those cases the opaque handle must simply stop being usable.
+    repository::end_sensitive_reauth_access(&state.db, challenge_id, user_id, session_id).await
+}
+
+/// Cancel a challenge. Finalization remains safe if cancellation fails because
+/// the row also has expiry, session/action binding, and one-shot state.
+pub async fn cancel_sensitive_reauth(
+    state: &AppState,
+    user_id: Uuid,
+    session_id: Uuid,
+    challenge_id: Uuid,
+) -> AppResult<()> {
+    let result = sqlx::query(
+        "UPDATE sensitive_reauth_challenges SET used_at = NOW() \
+         WHERE id = $1 AND user_id = $2 AND session_id = $3 AND used_at IS NULL",
+    )
+    .bind(challenge_id)
+    .bind(user_id)
+    .bind(session_id)
+    .execute(&state.db)
+    .await
+    .map_err(AppError::from)?;
+
+    if result.rows_affected() == 0 {
+        return Err(invalid_sensitive_challenge());
+    }
+    Ok(())
+}
+
 /// Begin TOTP enrollment: generate a random secret, encrypt it, store a
 /// pending row (10-min TTL), and return the `otpauth://` URI + Base32
 /// display secret.
@@ -153,6 +978,16 @@ pub async fn enroll(
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+
+    if repository::get_user_totp_status(&state.db, user_id)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Validation(
+            "TOTP is already enabled; disable it with re-authentication before enrolling a new authenticator".into(),
+        ));
+    }
 
     let secret = Secret::default();
     let secret_bytes = secret
@@ -167,7 +1002,13 @@ pub async fn enroll(
     let secret_encrypted = crypto::totp::encrypt_totp_secret(&key, &secret_bytes)?;
 
     let expires_at = Utc::now() + Duration::seconds(PENDING_SECRET_TTL_SECONDS);
-    repository::upsert_pending_secret(&state.db, user_id, &secret_encrypted, expires_at).await?;
+    let mut tx = state.db.begin().await?;
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&locked_user, invalid_authenticated_session())?;
+    repository::upsert_pending_secret(&mut *tx, user_id, &secret_encrypted, expires_at).await?;
+    tx.commit().await?;
 
     if let Err(_e) = security_events::repository::create_security_event(
         &state.db,
@@ -199,29 +1040,40 @@ pub async fn confirm(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<ConfirmResponse> {
-    let pending = repository::find_pending_secret(&state.db, user_id)
+    // The account row is the serialization point for enrollment start,
+    // confirmation, and the other TOTP state mutations. All authoritative
+    // reads and finalization writes below use this same transaction.
+    let mut tx = state.db.begin().await?;
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+
+    if repository::get_user_totp_status(&mut *tx, user_id)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Validation(
+            "TOTP is already enabled; disable it with re-authentication before enrolling a new authenticator".into(),
+        ));
+    }
+
+    let pending = repository::find_pending_secret_for_update(&mut *tx, user_id)
         .await?
         .ok_or_else(|| {
             AppError::Validation("no pending TOTP enrollment found or it has expired".into())
         })?;
 
-    let user = users::repository::find_user_by_id(&state.db, user_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-
     let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
     let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &pending.secret_encrypted)?;
-
     let totp = build_totp(&secret_bytes, &state.config.totp_issuer, &user.email)?;
-
     let valid = totp
         .check_current(code)
         .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
 
     // ── Identity key: constructed after safe user resolution ──────────────
-    // Enrollment confirmation — TotpConfirm budget.  Only incremented on
+    // Enrollment confirmation — TotpConfirm budget. Only incremented on
     // invalid TOTP; cleared on successful enrollment.
-    // Uses five_per_sixty() — 5 failed attempts per identity per 60 s.
     let confirm_key = RateLimitKey::Composite(Box::new([
         RateLimitKey::Flow(RateLimitFlow::Mfa),
         RateLimitKey::UserId(user_id),
@@ -229,6 +1081,11 @@ pub async fn confirm(
     ]));
 
     if !valid {
+        // No enrollment-state write has occurred. Roll back the transaction
+        // before applying the existing best-effort failure accounting/event
+        // so the user/pending/recovery locks are not held across pool I/O.
+        tx.rollback().await?;
+
         // ── Invalid proof: increment identity failure counter ──────────
         let decision = state.rate_limiter.check_and_increment(
             &confirm_key,
@@ -255,22 +1112,27 @@ pub async fn confirm(
         return Err(AppError::Validation("invalid TOTP code".into()));
     }
 
-    // Persist the confirmed secret on the user row.
-    let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
+    // Generate/hash the raw recovery codes in memory. They are not returned
+    // until the transaction commits successfully.
     let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret_bytes)?;
-    repository::set_user_totp_enabled(&state.db, user_id, &encrypted).await?;
-    repository::delete_pending_secret(&state.db, user_id).await?;
-
-    // Issue fresh recovery codes.
     let recovery_codes = generate_recovery_codes();
     let hashes: Vec<String> = recovery_codes
         .iter()
         .map(|c| hash_recovery_code(c))
         .collect();
-    repository::insert_recovery_codes(&state.db, user_id, &hashes).await?;
+
+    // The conditional update remains the final defense against an already
+    // enabled factor even though the locked status was rechecked above.
+    repository::set_user_totp_enabled(&mut *tx, user_id, &encrypted).await?;
+    repository::delete_pending_secret(&mut *tx, user_id).await?;
+
+    // Replace, rather than append to, any stale recovery rows. Both calls
+    // remain inside the same transaction as TOTP activation and cleanup.
+    repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
+    repository::insert_recovery_codes(&mut *tx, user_id, &hashes).await?;
 
     if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
+        &mut *tx,
         Some(user_id),
         None,
         "auth.2fa.enabled",
@@ -286,6 +1148,8 @@ pub async fn confirm(
     {
         tracing::warn!("failed to write security event (auth.2fa.enabled)");
     }
+
+    tx.commit().await?;
 
     // ── Successful proof clears matching identity failure state ────────
     state.rate_limiter.clear_key(&confirm_key);
@@ -315,6 +1179,7 @@ pub async fn verify_totp_or_recovery_code(
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
 
     let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
     let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
@@ -417,6 +1282,7 @@ pub async fn disable(
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
 
     // Password gate — required when the user has a local password.
     // OAuth-only users (no password_hash) skip this check.
@@ -440,12 +1306,20 @@ pub async fn disable(
         }
     }
 
+    // Recheck the status under the final account lock before changing the
+    // factor state. The preceding proof may have taken time to complete.
+    let mut tx = state.db.begin().await?;
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&locked_user, invalid_authenticated_session())?;
+
     // Remove TOTP secret and all recovery codes.
-    repository::clear_user_totp(&state.db, user_id).await?;
-    repository::delete_recovery_codes_for_user(&state.db, user_id).await?;
+    repository::clear_user_totp(&mut *tx, user_id).await?;
+    repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
 
     if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
+        &mut *tx,
         Some(user_id),
         None,
         "auth.2fa.disabled",
@@ -461,6 +1335,8 @@ pub async fn disable(
     {
         tracing::warn!("failed to write security event (auth.2fa.disabled)");
     }
+
+    tx.commit().await?;
 
     // ── Successful proof clears matching identity failure state ──────────
     state.rate_limiter.clear_key(&disable_recovery_key);
@@ -484,6 +1360,7 @@ pub async fn regenerate_recovery_codes(
     let user = users::repository::find_user_by_id(&state.db, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_authenticated_session())?;
 
     let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
     let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
@@ -518,18 +1395,23 @@ pub async fn regenerate_recovery_codes(
         ));
     }
 
-    // Replace old codes with fresh ones.
-    repository::delete_recovery_codes_for_user(&state.db, user_id).await?;
+    // Replace old codes with fresh ones under the final account lock.
+    let mut tx = state.db.begin().await?;
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&locked_user, invalid_authenticated_session())?;
+    repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
 
     let recovery_codes = generate_recovery_codes();
     let hashes: Vec<String> = recovery_codes
         .iter()
         .map(|c| hash_recovery_code(c))
         .collect();
-    repository::insert_recovery_codes(&state.db, user_id, &hashes).await?;
+    repository::insert_recovery_codes(&mut *tx, user_id, &hashes).await?;
 
     if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
+        &mut *tx,
         Some(user_id),
         None,
         "auth.2fa.recovery_codes_regenerated",
@@ -542,6 +1424,8 @@ pub async fn regenerate_recovery_codes(
         tracing::warn!("failed to write security event (auth.2fa.recovery_codes_regenerated)");
     }
 
+    tx.commit().await?;
+
     // ── Successful proof clears matching identity failure state ──────────
     state.rate_limiter.clear_key(&regen_key);
 
@@ -551,6 +1435,11 @@ pub async fn regenerate_recovery_codes(
 /// Return the current TOTP status for a user: whether 2FA is enabled, when
 /// it was enrolled, and how many unused recovery codes remain.
 pub async fn status(state: &AppState, user_id: Uuid) -> AppResult<StatusResponse> {
+    let user = users::repository::find_user_by_id(&state.db, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&user, invalid_authenticated_session())?;
+
     let totp_status = repository::get_user_totp_status(&state.db, user_id).await?;
 
     let (enabled, totp_enrolled_at) = match totp_status {
@@ -605,6 +1494,7 @@ pub async fn verify_challenge(
     let user = users::repository::find_user_by_id(&state.db, challenge.user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(&user, invalid_sensitive_challenge())?;
 
     let totp_verifier = resolve_totp_verifier(state, challenge.user_id, &user.email).await?;
 
@@ -617,6 +1507,10 @@ pub async fn verify_challenge(
     // the initial validity check, or (b) a valid recovery code and a fifth
     // failed attempt interleave and consume the recovery code after lock.
     let mut tx = state.db.begin().await?;
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, challenge.user_id)
+        .await?
+        .ok_or_else(|| AppError::Validation("challenge not found, expired, or already used".into()))?;
+    authz::require_active(&locked_user, invalid_sensitive_challenge())?;
     let locked = sqlx::query_as::<_, ChallengeRow>(
         "SELECT id, user_id, challenge_type, failed_attempts, \
                 expires_at, used_at, created_at \
@@ -683,7 +1577,19 @@ pub async fn verify_challenge(
         repository::mark_challenge_used(&mut *tx, challenge_id).await?;
         repository::mark_recovery_code_used(&mut *tx, recovery_row.id, ip.unwrap_or("0.0.0.0"))
             .await?;
+        true
+    };
 
+    if !recovery_used {
+        repository::mark_challenge_used(&mut *tx, challenge_id).await?;
+    }
+
+    tx.commit().await?;
+
+    // Emit audit events only after the challenge transaction commits. The
+    // transaction locks the user row; inserting through the pool before the
+    // commit would make the FK check wait on that same row and deadlock.
+    if recovery_used {
         if let Err(_e) = security_events::repository::create_security_event(
             &state.db,
             Some(challenge.user_id),
@@ -697,11 +1603,6 @@ pub async fn verify_challenge(
         {
             tracing::warn!("failed to write security event (auth.2fa.recovery_code_used)");
         }
-        true
-    };
-
-    if !recovery_used {
-        repository::mark_challenge_used(&mut *tx, challenge_id).await?;
     }
 
     if let Err(_e) = security_events::repository::create_security_event(
@@ -723,8 +1624,6 @@ pub async fn verify_challenge(
         tracing::warn!("failed to write security event (auth.2fa.challenge_success)");
     }
 
-    tx.commit().await?;
-
     // ── Successful proof clears volatile challenge-attempt state ────────
     state.rate_limiter.clear_key(&challenge_attempt_key);
 
@@ -742,8 +1641,15 @@ pub async fn create_login_challenge(
     _ip: Option<&str>,
     _ua: Option<&str>,
 ) -> AppResult<(Uuid, String)> {
+    let mut tx = state.db.begin().await?;
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+    authz::require_authentication_eligibility(&user)?;
+
     let expires_at = Utc::now() + Duration::seconds(state.config.totp_challenge_ttl_seconds);
-    let challenge = repository::create_challenge(&state.db, user_id, "totp", expires_at).await?;
+    let challenge = repository::create_challenge(&mut *tx, user_id, "totp", expires_at).await?;
+    tx.commit().await?;
     Ok((challenge.id, "totp".to_string()))
 }
 
@@ -759,14 +1665,30 @@ pub async fn check_challenge_status(
 
     match challenge {
         Some(ch) if ch.expires_at > Utc::now() && ch.used_at.is_none() => {
+            let user = users::repository::find_user_by_id(&state.db, ch.user_id).await?;
+            let Some(user) = user.filter(|user| authz::is_active_user(user)) else {
+                return Ok(ChallengeStatusResponse {
+                    valid: false,
+                    r#type: None,
+                    email: None,
+                });
+            };
+            let email = if ch.challenge_type == "email_verification_login" {
+                Some(user.email)
+            } else {
+                None
+            };
+
             Ok(ChallengeStatusResponse {
                 valid: true,
                 r#type: Some(ch.challenge_type),
+                email,
             })
         }
         _ => Ok(ChallengeStatusResponse {
             valid: false,
             r#type: None,
+            email: None,
         }),
     }
 }
@@ -778,6 +1700,98 @@ pub async fn check_challenge_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensitive_reauth_actions_use_server_side_wire_names() {
+        assert_eq!(SensitiveReauthAction::DisableTwoFactor.as_str(), "disable_two_factor");
+        assert_eq!(
+            SensitiveReauthAction::RegenerateRecoveryCodes.as_str(),
+            "regenerate_recovery_codes"
+        );
+        assert_eq!(
+            SensitiveReauthAction::AccessTwoFactorManagement.as_str(),
+            "access_two_factor_management"
+        );
+        assert_eq!(
+            SensitiveReauthAction::AccessPasswordUpdate.as_str(),
+            "access_password_update"
+        );
+        assert_eq!(
+            serde_json::to_value(SensitiveReauthStep::Password).unwrap(),
+            "password"
+        );
+        assert_eq!(
+            serde_json::to_value(SensitiveReauthStep::Factor).unwrap(),
+            "factor"
+        );
+        assert_eq!(
+            serde_json::to_value(SensitiveReauthStep::Access).unwrap(),
+            "access"
+        );
+    }
+
+    #[test]
+    fn sensitive_reauth_action_parser_rejects_unknown_actions() {
+        assert_eq!(
+            parse_sensitive_action("disable_two_factor").unwrap(),
+            SensitiveReauthAction::DisableTwoFactor
+        );
+        assert_eq!(
+            parse_sensitive_action("regenerate_recovery_codes").unwrap(),
+            SensitiveReauthAction::RegenerateRecoveryCodes
+        );
+        assert_eq!(
+            parse_sensitive_action("access_two_factor_management").unwrap(),
+            SensitiveReauthAction::AccessTwoFactorManagement
+        );
+        assert_eq!(
+            parse_sensitive_action("access_password_update").unwrap(),
+            SensitiveReauthAction::AccessPasswordUpdate
+        );
+        assert!(parse_sensitive_action("disable").is_err());
+    }
+
+    #[test]
+    fn sensitive_reauth_factor_buckets_are_separate_by_action() {
+        let user_id = Uuid::nil();
+        let disable_key =
+            sensitive_factor_failure_key(user_id, SensitiveReauthAction::DisableTwoFactor).unwrap();
+        let regenerate_key =
+            sensitive_factor_failure_key(user_id, SensitiveReauthAction::RegenerateRecoveryCodes)
+                .unwrap();
+        let password_update_key = sensitive_factor_failure_key(
+            user_id,
+            SensitiveReauthAction::AccessPasswordUpdate,
+        )
+        .unwrap();
+
+        assert_ne!(
+            disable_key, regenerate_key,
+            "Disable and Regenerate must not share factor identity state"
+        );
+        let password_key = sensitive_password_failure_key(user_id);
+        assert_ne!(
+            password_key, disable_key,
+            "password failures must remain separate from Disable factor failures"
+        );
+        assert_ne!(
+            password_key, regenerate_key,
+            "password failures must remain separate from Regenerate factor failures"
+        );
+        assert_ne!(
+            password_update_key, disable_key,
+            "password-update factor failures must remain separate from Disable"
+        );
+        assert_ne!(
+            password_update_key, regenerate_key,
+            "password-update factor failures must remain separate from Regenerate"
+        );
+        assert!(sensitive_factor_failure_key(
+            user_id,
+            SensitiveReauthAction::AccessTwoFactorManagement
+        )
+        .is_err());
+    }
 
     // ── Crypto round-trip ─────────────────────────────────────────
 
@@ -970,6 +1984,7 @@ mod tests {
         let resp = ChallengeStatusResponse {
             valid: true,
             r#type: Some("totp".to_string()),
+            email: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["valid"], true);
@@ -981,6 +1996,7 @@ mod tests {
         let resp = ChallengeStatusResponse {
             valid: false,
             r#type: None,
+            email: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["valid"], false);

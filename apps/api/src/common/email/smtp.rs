@@ -141,7 +141,7 @@ mod tests {
             plain_body: "Hello!".to_string(),
             html_body: "<p>Hello!</p>".to_string(),
             template_kind: "email_verification".to_string(),
-            sensitive_code: "ABCD1234".to_string(),
+            sensitive_code: "9b4e4bc2".to_string(),
         }
     }
 

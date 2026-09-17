@@ -2,6 +2,10 @@ import { defineEventHandler, readBody } from 'h3'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
 import { requireSession, type AuthSession } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
+import {
+  clearPasswordUpdateAccessCookie,
+  getPasswordUpdateAccessCookie,
+} from '~/server/utils/sensitive-reauth-cookie'
 import { withTokenRefresh } from '~/server/utils/withTokenRefresh'
 
 const PASSWORD_REUSE_MESSAGE = 'new password must differ from current password'
@@ -39,7 +43,6 @@ function isMissingSessionError(err: unknown): boolean {
 interface ChangePasswordRequest {
   currentPassword: string
   newPassword: string
-  totpCode?: string
 }
 
 // ── Route ────────────────────────────────────────────────────────────────
@@ -72,6 +75,11 @@ export default defineEventHandler(async (event) => {
     return sendBffError(event, BffErrorCode.VALIDATION_ERROR, 400)
   }
 
+  // The browser never supplies this pointer. The cookie is HttpOnly and the
+  // AuthServer request is the only place where the opaque grant handle is
+  // forwarded.
+  const passwordUpdateAccessGrantId = getPasswordUpdateAccessCookie(event)
+
   try {
     await withTokenRefresh(event, session, async (token) => {
       await callAuthServer(event, '/auth/change-password', {
@@ -79,13 +87,19 @@ export default defineEventHandler(async (event) => {
         body: {
           current_password: body.currentPassword,
           new_password: body.newPassword,
-          ...(body.totpCode ? { totp_code: body.totpCode } : {}),
+          ...(passwordUpdateAccessGrantId
+            ? { password_update_access_grant_id: passwordUpdateAccessGrantId }
+            : {}),
         },
         token,
         expectNoData: true,
       })
     })
 
+    // AuthServer consumes the active grant atomically with the password
+    // mutation. Remove the private pointer immediately as well so a later
+    // route-exit or bfcache callback cannot reuse a terminal handle.
+    clearPasswordUpdateAccessCookie(event)
     return { status: 'ok' }
   } catch (err) {
     // Distinguish wrong current password from other 401s.
@@ -100,6 +114,22 @@ export default defineEventHandler(async (event) => {
 
     // All other errors propagate through the standard mapping chain.
     const statusMessage = getH3ErrorMessage(err)
+
+    if (
+      statusMessage === AuthErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED
+      || statusMessage === BffErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED
+    ) {
+      clearPasswordUpdateAccessCookie(event)
+      return sendBffError(event, BffErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED, 403)
+    }
+
+    if (
+      statusMessage === AuthErrorCode.SESSION_REVOKED
+      || statusMessage === BffErrorCode.SESSION_EXPIRED
+      || statusMessage === BffErrorCode.SESSION_REVOKED
+    ) {
+      clearPasswordUpdateAccessCookie(event)
+    }
 
     if (isBffErrorCode(statusMessage)) {
       throw err

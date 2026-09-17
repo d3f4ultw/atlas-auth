@@ -1,9 +1,12 @@
 import { createError, type H3Event } from 'h3'
 import { AuthErrorCode } from './auth-client'
-import { clearBffSession, type AuthSession } from './authserver'
+import { callAuthServer } from './auth-client'
+import { clearBffSession, type AuthJwtUser, type AuthSession } from './authserver'
 import { finalizeBffSession } from './bff-session-finalization'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
 import { coordinateRefresh } from './refresh-coordinator'
+import { isUserObject } from './auth-validators'
+import { normalizeAuthUser } from '~/utils/auth-identity'
 
 /**
  * Wraps an AuthServer API call with automatic token-refresh-and-retry.
@@ -63,17 +66,7 @@ async function refreshAndRetry<T>(
 ): Promise<T> {
   let refreshError: unknown
   try {
-    const tokens = await coordinateRefresh(event, session)
-
-    await finalizeBffSession(
-      event,
-      { id: session.id, email: session.email, name: session.name },
-      tokens,
-      {
-        operation: 'refresh',
-        compensation: 'none',
-      },
-    )
+    const tokens = await refreshSessionAndFinalize(event, session)
 
     return operation(tokens.accessToken)
   } catch (err) {
@@ -99,4 +92,52 @@ async function refreshAndRetry<T>(
   // original refresh error. The access token is still valid on the wire,
   // so clearing the cookie is unwarranted.
   throw refreshError
+}
+
+/**
+ * Rotates tokens and reconciles the sealed identity with authoritative
+ * `/auth/me` data. A transient identity lookup must not turn a successful
+ * rotation into a logout, so the old safe projection is retained while the
+ * new token pair is sealed. A confirmed id mismatch is session loss.
+ */
+export async function refreshSessionAndFinalize(
+  event: H3Event,
+  session: AuthSession,
+): Promise<{ accessToken: string; refreshToken: string }> {
+  const tokens = await coordinateRefresh(event, session)
+  let user: AuthJwtUser = {
+    id: session.id,
+    email: session.email,
+    name: session.name,
+    firstName: session.firstName,
+    lastName: session.lastName,
+  }
+
+  try {
+    const authoritative = await callAuthServer(event, '/auth/me', {
+      token: tokens.accessToken,
+      validate: isUserObject,
+    })
+
+    if (authoritative.id !== session.id) {
+      throw createError({
+        statusCode: 401,
+        statusMessage: AuthErrorCode.SESSION_REVOKED,
+      })
+    }
+
+    user = normalizeAuthUser(authoritative)
+  } catch (err) {
+    if (getH3ErrorMessage(err) === AuthErrorCode.SESSION_REVOKED) {
+      throw err
+    }
+    console.warn('[BFF refresh identity reconciliation deferred]')
+  }
+
+  await finalizeBffSession(event, user, tokens, {
+    operation: 'refresh',
+    compensation: 'none',
+  })
+
+  return tokens
 }

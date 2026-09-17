@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { displayAuthIdentity } from '~/utils/auth-identity'
+import { normalizeRequiredNamePart } from '~/utils/name-validation'
+import type { AuthMeResponse } from '~/composables/useAuthMe'
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
 import { normalizeThemePreference } from '~/utils/theme'
 import type { ThemeMode } from '~/utils/theme'
@@ -61,6 +64,7 @@ const hasError = computed(() => false) // useAuth() has no error state; layout h
 const {
   data: authMeData,
   pending: authMePending,
+  error: authMeError,
 } = useAuthMe()
 
 type EmailVerificationState = 'loading' | 'verified' | 'unverified'
@@ -80,83 +84,48 @@ const isGoogleManagedAccount = computed(() =>
   !authMePending.value && authMeData.value?.user?.has_password === false,
 )
 
-// App Profile
-const {
-  profile,
-  pending: profilePending,
-  error: profileError,
-  updateProfile,
-} = useProfile()
+// AuthServer owns identity; opening the form never infers legacy name parts.
+const fullName = computed(() => displayAuthIdentity(authMeData.value?.user) ?? t('settings.fullName.empty'))
+const isNameModalOpen = ref(false)
+const firstName = ref('')
+const lastName = ref('')
+const isSavingName = ref(false)
+const nameSaveError = ref<string | null>(null)
+const nameSubmitted = ref(false)
+const firstNameError = computed(() => nameSubmitted.value && !normalizeRequiredNamePart(firstName.value) ? t('settings.fullName.invalid') : undefined)
+const lastNameError = computed(() => nameSubmitted.value && !normalizeRequiredNamePart(lastName.value) ? t('settings.fullName.invalid') : undefined)
 
-const localProfile = ref({
-  display_name: '',
-})
+function openNameModal() {
+  firstName.value = authMeData.value?.user?.firstName ?? ''
+  lastName.value = authMeData.value?.user?.lastName ?? ''
+  nameSaveError.value = null
+  nameSubmitted.value = false
+  isNameModalOpen.value = true
+}
 
-const isSavingProfile = ref(false)
-const profileSaveError = ref<string | null>(null)
-
-watchEffect(() => {
-  if (profile.value) {
-    localProfile.value.display_name = profile.value.display_name ?? ''
-  }
-})
-
-async function saveProfile() {
-  isSavingProfile.value = true
-  profileSaveError.value = null
-
-  const submittedName = localProfile.value.display_name
-
+async function saveName() {
+  if (isSavingName.value) return
+  nameSubmitted.value = true
+  const first = normalizeRequiredNamePart(firstName.value)
+  const last = normalizeRequiredNamePart(lastName.value)
+  if (!first || !last) return
+  isSavingName.value = true
+  nameSaveError.value = null
   try {
-    const result = await updateProfile({
-      display_name: submittedName || null,
+    const result = await $fetch<AuthMeResponse>('/api/bff/auth/me', {
+      method: 'PATCH', body: { firstName: first, lastName: last },
     })
-    // Use the PATCH response as the immediate source of truth for local
-    // state so the card and modal never show a stale cached value.
-    const updatedDisplayName = result.profile.display_name ?? ''
-    localProfile.value.display_name = updatedDisplayName
-    toast.add({
-      title: t('settings.displayName.toasts.updated'),
-      icon: 'i-lucide-check-circle-2',
-      color: 'success',
-      class: toastClass,
-    })
+    // Replace the existing shared AUTH_ME_KEY data with the authoritative response.
+    authMeData.value = result
+    isNameModalOpen.value = false
+    toast.add({ title: t('settings.fullName.updated'), icon: 'i-lucide-check-circle-2', color: 'success', class: toastClass })
   }
   catch (err) {
     if (await handleConfirmedSessionLoss(err)) return
-    profileSaveError.value = getBffErrorMessage(err, t('settings.displayName.errors.saveDescription'))
-    toast.add({
-      title: t('settings.displayName.errors.updateTitle'),
-      description: profileSaveError.value,
-      icon: 'i-lucide-circle-alert',
-      color: 'error',
-      class: toastClass,
-    })
+    nameSaveError.value = getBffErrorMessage(err, t('settings.fullName.saveError'))
   }
   finally {
-    isSavingProfile.value = false
-  }
-}
-
-// Display name modal
-const isDisplayNameModalOpen = ref(false)
-const modalDisplayName = ref('')
-
-function openDisplayNameModal() {
-  modalDisplayName.value = localProfile.value.display_name ?? ''
-  profileSaveError.value = null
-  isDisplayNameModalOpen.value = true
-}
-
-function closeDisplayNameModal() {
-  isDisplayNameModalOpen.value = false
-}
-
-async function saveDisplayNameFromModal() {
-  localProfile.value.display_name = modalDisplayName.value
-  await saveProfile()
-  if (!profileSaveError.value) {
-    isDisplayNameModalOpen.value = false
+    isSavingName.value = false
   }
 }
 
@@ -168,7 +137,7 @@ const {
   updatePreferences,
 } = usePreferences()
 
-watch([profileError, preferencesError], (errors) => {
+watch([authMeError, preferencesError], (errors) => {
   if (!import.meta.client) return
   const confirmedLoss = errors.find(error => isConfirmedSessionLoss(error))
   if (confirmedLoss) void handleSessionLoss()
@@ -450,7 +419,7 @@ async function saveTimezone() {
   <UToaster :expand="false">
     <div class="mx-auto w-full max-w-5xl space-y-4">
       <div v-if="fetchStatus === 'loading'" class="space-y-4">
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:items-center sm:gap-4">
             <div class="flex items-center gap-2">
               <h2 class="text-sm font-medium text-default">
@@ -462,10 +431,10 @@ async function saveTimezone() {
           </div>
         </UCard>
 
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
             <h2 class="text-sm font-medium text-default">
-              {{ $t('settings.displayName.label') }}
+              {{ $t('settings.fullName.label') }}
             </h2>
             <USkeleton class="h-10 w-full rounded-lg" />
             <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
@@ -476,7 +445,7 @@ async function saveTimezone() {
           v-for="label in ['Language', 'Appearance', 'Timezone']"
           :key="label"
           :ui="compactSettingsCardUi"
-          class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto"
+          class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
             <div class="min-w-0 flex-1">
@@ -502,7 +471,7 @@ async function saveTimezone() {
 
       <template v-else-if="user">
         <!-- Email / Identity card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div
             :class="isGoogleManagedAccount
               ? 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4'
@@ -558,93 +527,56 @@ async function saveTimezone() {
           </div>
         </UCard>
 
-        <!-- Display name card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
-          <div v-if="profilePending && !profile" class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
-              <h2 class="text-sm font-medium text-default">
-                Display name
-              </h2>
-              <USkeleton class="h-10 w-full rounded-lg" />
-              <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
-            </div>
-
-            <UAlert
-              v-else-if="profileError"
-              role="alert"
-              color="error"
-              variant="soft"
-              :title="$t('settings.displayName.errors.loadTitle')"
-              :description="$t('settings.displayName.errors.loadDescription')"
+        <!-- Authoritative full name -->
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
+          <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
+            <h2 class="text-sm font-medium text-default">{{ $t('settings.fullName.label') }}</h2>
+            <USkeleton v-if="authMePending && !authMeData?.user" class="h-10 w-full rounded-lg" />
+            <UInput
+              v-else
+              id="auth-full-name"
+              :model-value="fullName"
+              :aria-label="$t('settings.fullName.label')"
+              disabled
+              readonly
+              class="w-full"
             />
-
-          <div v-else>
-            <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
-              <div class="min-w-0">
-                <h2 class="text-sm font-medium text-default">
-                  {{ $t('settings.displayName.label') }}
-                </h2>
-              </div>
-              <div class="min-w-0">
-                <UInput
-                  id="app-profile-display-name"
-                  :model-value="localProfile.display_name"
-                  :placeholder="$t('settings.displayName.placeholder')"
-                  disabled
-                  readonly
-                  class="w-full"
-                />
-              </div>
-              <UButton
-                class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
-                size="xs"
-                @click="openDisplayNameModal"
-              >
-                {{ $t('settings.displayName.actions.update') }}
-              </UButton>
-            </div>
+            <UButton
+              class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
+              size="xs"
+              :disabled="authMePending || !!authMeError || !authMeData?.user"
+              @click="openNameModal"
+            >{{ $t('settings.fullName.edit') }}</UButton>
           </div>
+          <p v-if="authMeError" role="alert" class="mt-2 text-sm text-error">{{ $t('settings.fullName.loadError') }}</p>
         </UCard>
 
-        <!-- Display name update modal -->
         <UModal
-          v-model:open="isDisplayNameModalOpen"
-          :title="$t('settings.displayName.modal.title')"
-
-  :ui="{
-    overlay: 'bg-[var(--color-backdrop)]',
-    content: 'bg-[var(--color-modal-surface)]',
-    footer: 'justify-end',
-  }"
->
+          v-model:open="isNameModalOpen"
+          :title="$t('settings.fullName.edit')"
+          :dismissible="!isSavingName"
+          :close="!isSavingName"
+          :ui="{ overlay: 'bg-[var(--color-backdrop)]', content: 'bg-[var(--color-modal-surface)]', footer: 'justify-end' }"
+        >
           <template #body>
-            <div class="space-y-4">
-              <UFormField :label="$t('settings.displayName.label')" required>
-                <UInput
-                  v-model="modalDisplayName"
-                  :placeholder="$t('settings.displayName.placeholder')"
-                  :disabled="isSavingProfile"
-                  class="w-full"
-                  @keydown.enter="saveDisplayNameFromModal"
-                />
-              </UFormField>
-            </div>
+            <form id="edit-name-form" class="space-y-4" @submit.prevent="saveName">
+              <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <UFormField :label="$t('auth.register.firstName')" :error="firstNameError" required>
+                  <UInput v-model="firstName" autocomplete="given-name" autofocus :disabled="isSavingName" class="w-full" />
+                </UFormField>
+                <UFormField :label="$t('auth.register.lastName')" :error="lastNameError" required>
+                  <UInput v-model="lastName" autocomplete="family-name" :disabled="isSavingName" class="w-full" />
+                </UFormField>
+              </div>
+              <p v-if="nameSaveError" role="alert" class="text-sm text-error">{{ nameSaveError }}</p>
+            </form>
           </template>
-
           <template #footer>
-            <UButton
-              class="btn-dark-secondary"
-              :disabled="isSavingProfile"
-              @click="closeDisplayNameModal"
-            >
-              {{ $t('settings.displayName.actions.cancel') }}
+            <UButton class="btn-dark-secondary" :disabled="isSavingName" @click="() => { isNameModalOpen = false }">
+              {{ $t('settings.fullName.actions.cancel') }}
             </UButton>
-            <UButton
-              class="btn-cream"
-              :loading="isSavingProfile"
-              :disabled="isSavingProfile"
-              @click="saveDisplayNameFromModal"
-            >
-              {{ $t('settings.displayName.actions.save') }}
+            <UButton class="btn-cream" type="submit" form="edit-name-form" :loading="isSavingName" :disabled="isSavingName">
+              {{ $t('settings.fullName.actions.save') }}
             </UButton>
           </template>
         </UModal>
@@ -655,7 +587,7 @@ async function saveTimezone() {
               v-for="label in ['Language', 'Appearance', 'Timezone']"
               :key="label"
               :ui="compactSettingsCardUi"
-              class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto"
+              class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto"
             >
               <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
                 <div class="min-w-0 flex-1">
@@ -681,7 +613,7 @@ async function saveTimezone() {
 
         <template v-else>
           <!-- Language card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -708,7 +640,7 @@ async function saveTimezone() {
           </UCard>
 
           <!-- Appearance / Theme card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -732,7 +664,7 @@ async function saveTimezone() {
           </UCard>
 
           <!-- Timezone card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">

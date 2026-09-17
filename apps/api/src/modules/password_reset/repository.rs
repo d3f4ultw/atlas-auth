@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
@@ -252,6 +252,32 @@ pub async fn find_valid_token_pg(
     .map_err(AppError::from)
 }
 
+/// Authoritative PostgreSQL lookup for reset confirmation. The caller must
+/// keep the transaction alive through token consumption and the password
+/// mutation so a concurrent confirmation cannot observe the same active row.
+pub async fn find_valid_token_pg_for_update(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+    token_hash: &str,
+) -> AppResult<Option<PasswordResetTokenRow>> {
+    sqlx::query_as::<_, PasswordResetTokenRow>(
+        "SELECT id, user_id, token_hash, expires_at, used_at, created_at \
+         FROM password_reset_tokens \
+         WHERE user_id = $1 \
+           AND token_hash = $2 \
+           AND used_at IS NULL \
+           AND expires_at > clock_timestamp() \
+         ORDER BY created_at DESC \
+         LIMIT 1 \
+         FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .fetch_optional(executor)
+    .await
+    .map_err(AppError::from)
+}
+
 /// Identity-only lookup: returns the UUID of any active (not used, not
 /// expired) reset-token row for the user.  Does NOT inspect `token_hash` —
 /// this is safe for building rate-limit identity keys without validating or
@@ -274,21 +300,27 @@ pub async fn find_active_token_identity_pg(
     .map_err(AppError::from)
 }
 
-pub async fn mark_token_used_pg(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn mark_token_used_pg(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    id: Uuid,
+) -> AppResult<()> {
     sqlx::query("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map_err(AppError::from)?;
     Ok(())
 }
 
-pub async fn mark_all_tokens_for_user_used_pg(pool: &PgPool, user_id: Uuid) -> AppResult<()> {
+pub async fn mark_all_tokens_for_user_used_pg(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+) -> AppResult<()> {
     sqlx::query(
         "UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL",
     )
     .bind(user_id)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(AppError::from)?;
     Ok(())

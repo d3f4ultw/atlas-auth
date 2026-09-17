@@ -5,12 +5,15 @@ import { getCanonicalClientIp, isClientIpBoundaryError } from './client-ip-reque
 
 export enum AuthErrorCode {
   INVALID_CREDENTIALS = 'INVALID_CREDENTIALS',
+  PASSWORD_REQUIRED = 'PASSWORD_REQUIRED',
   VALIDATION_ERROR = 'VALIDATION_ERROR',
   ACCESS_TOKEN_EXPIRED = 'ACCESS_TOKEN_EXPIRED',
   REFRESH_TOKEN_EXPIRED = 'REFRESH_TOKEN_EXPIRED',
   REFRESH_REUSE_DETECTED = 'REFRESH_REUSE_DETECTED',
   SESSION_REVOKED = 'SESSION_REVOKED',
   CHALLENGE_INVALID = 'CHALLENGE_INVALID',
+  TWO_FACTOR_VISIT_REQUIRED = 'TWO_FACTOR_VISIT_REQUIRED',
+  PASSWORD_UPDATE_ACCESS_REQUIRED = 'PASSWORD_UPDATE_ACCESS_REQUIRED',
   NETWORK_ERROR = 'NETWORK_ERROR',
   RATE_LIMITED = 'RATE_LIMITED',
   RESEND_COOLDOWN = 'RESEND_COOLDOWN',
@@ -71,6 +74,9 @@ export function extractErrorCode(response: AuthServerResponse<unknown> | null | 
   if (message.includes('invalid credentials')) {
     return AuthErrorCode.INVALID_CREDENTIALS
   }
+  if (message.includes('local password is required to confirm access')) {
+    return AuthErrorCode.PASSWORD_REQUIRED
+  }
   if (message.includes('user not found')) {
     return AuthErrorCode.INVALID_CREDENTIALS
   }
@@ -91,6 +97,21 @@ export function extractErrorCode(response: AuthServerResponse<unknown> | null | 
   }
   if (message.includes('challenge not found, expired, or already used')) {
     return AuthErrorCode.CHALLENGE_INVALID
+  }
+  if (message.includes('sensitive re-authentication challenge is invalid or expired')) {
+    return AuthErrorCode.CHALLENGE_INVALID
+  }
+  if (
+    coarseCode === 'two_factor_visit_required'
+    || message.includes('active two-factor management visit is required')
+  ) {
+    return AuthErrorCode.TWO_FACTOR_VISIT_REQUIRED
+  }
+  if (
+    coarseCode === 'password_update_access_required'
+    || message.includes('active password-update access grant is required')
+  ) {
+    return AuthErrorCode.PASSWORD_UPDATE_ACCESS_REQUIRED
   }
   if (message.includes('turnstile token required') || message.includes('turnstile verification failed')) {
     return AuthErrorCode.VALIDATION_ERROR

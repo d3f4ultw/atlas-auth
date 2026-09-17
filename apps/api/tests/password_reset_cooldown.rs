@@ -16,13 +16,13 @@ use api::common::email::DynEmailSender;
 use api::common::tokens::sha256_hex;
 use api::config::AppConfig;
 use api::modules::password_reset::repository;
-use api::{build_app, AppState};
+use api::{AppState, build_app};
+use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
-use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -77,6 +77,12 @@ struct TestUser {
 struct TokenSeed<'a> {
     code: &'a str,
     age: &'a str,
+}
+
+struct TestTrigger {
+    table: &'static str,
+    trigger_name: String,
+    function_name: String,
 }
 
 async fn create_local_user(pool: &PgPool) -> TestUser {
@@ -242,18 +248,241 @@ async fn auth_challenge_count(pool: &PgPool, user_id: Uuid) -> i64 {
         .expect("count auth challenges")
 }
 
-async fn insert_token(pool: &PgPool, user_id: Uuid, seed: TokenSeed<'_>) {
-    sqlx::query(
+async fn insert_token_returning_id(pool: &PgPool, user_id: Uuid, seed: TokenSeed<'_>) -> Uuid {
+    sqlx::query_scalar(
         "INSERT INTO password_reset_tokens \
          (user_id, token_hash, expires_at, created_at) \
-         VALUES ($1, $2, NOW() + INTERVAL '30 minutes', NOW() - $3::interval)",
+         VALUES ($1, $2, NOW() + INTERVAL '30 minutes', NOW() - $3::interval) \
+         RETURNING id",
     )
     .bind(user_id)
     .bind(sha256_hex(seed.code))
     .bind(seed.age)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .expect("insert password-reset token fixture");
+    .expect("insert password-reset token fixture")
+}
+
+async fn insert_token(pool: &PgPool, user_id: Uuid, seed: TokenSeed<'_>) {
+    let _ = insert_token_returning_id(pool, user_id, seed).await;
+}
+
+async fn insert_expired_token(pool: &PgPool, user_id: Uuid, code: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO password_reset_tokens \
+         (user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, NOW() - INTERVAL '1 minute', NOW() - INTERVAL '2 minutes') \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(sha256_hex(code))
+    .fetch_one(pool)
+    .await
+    .expect("insert expired password-reset token fixture")
+}
+
+async fn token_used_at(pool: &PgPool, token_id: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT used_at FROM password_reset_tokens WHERE id = $1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .expect("read password-reset token used_at")
+}
+
+async fn password_hash(pool: &PgPool, user_id: Uuid) -> String {
+    sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("read password hash")
+}
+
+async fn insert_session_with_refresh(pool: &PgPool, user_id: Uuid) -> (Uuid, Uuid) {
+    let session_id = sqlx::query_scalar(
+        "INSERT INTO sessions (user_id, expires_at) \
+         VALUES ($1, NOW() + INTERVAL '1 day') \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert session fixture");
+    let refresh_token_id = sqlx::query_scalar(
+        "INSERT INTO refresh_tokens \
+         (session_id, token_hash, token_family_id, expires_at) \
+         VALUES ($1, $2, $3, NOW() + INTERVAL '1 day') \
+         RETURNING id",
+    )
+    .bind(session_id)
+    .bind(format!("password-reset-refresh-{}", Uuid::new_v4()))
+    .bind(Uuid::new_v4())
+    .fetch_one(pool)
+    .await
+    .expect("insert refresh-token fixture");
+    (session_id, refresh_token_id)
+}
+
+async fn session_revoked_at(pool: &PgPool, session_id: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .expect("read session revoked_at")
+}
+
+async fn refresh_token_revoked_at(pool: &PgPool, token_id: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT revoked_at FROM refresh_tokens WHERE id = $1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .expect("read refresh-token revoked_at")
+}
+
+async fn install_test_trigger(
+    pool: &PgPool,
+    table: &'static str,
+    column: &'static str,
+    when: String,
+    function_body: &str,
+) -> TestTrigger {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let trigger_name = format!("password_reset_test_trigger_{suffix}");
+    let function_name = format!("password_reset_test_function_{suffix}");
+    let function_sql = format!(
+        "CREATE FUNCTION public.{function_name}() RETURNS trigger \
+         LANGUAGE plpgsql AS $password_reset_test$ \
+         {function_body} \
+         $password_reset_test$",
+    );
+    sqlx::query(&function_sql)
+        .execute(pool)
+        .await
+        .expect("create password-reset test trigger function");
+    let trigger_sql = format!(
+        "CREATE TRIGGER {trigger_name} \
+         BEFORE UPDATE OF {column} ON {table} \
+         FOR EACH ROW WHEN ({when}) \
+         EXECUTE FUNCTION public.{function_name}()",
+    );
+    sqlx::query(&trigger_sql)
+        .execute(pool)
+        .await
+        .expect("create password-reset test trigger");
+    TestTrigger {
+        table,
+        trigger_name,
+        function_name,
+    }
+}
+
+async fn remove_test_trigger(pool: &PgPool, trigger: TestTrigger) {
+    let drop_trigger = format!(
+        "DROP TRIGGER IF EXISTS {} ON {}",
+        trigger.trigger_name, trigger.table
+    );
+    let drop_function = format!("DROP FUNCTION IF EXISTS public.{}()", trigger.function_name);
+
+    for attempt in 0..20 {
+        let mut connection = pool
+            .acquire()
+            .await
+            .expect("acquire connection to drop password-reset test trigger");
+        sqlx::query("SET lock_timeout = '100ms'")
+            .execute(&mut *connection)
+            .await
+            .expect("set test trigger drop lock timeout");
+        let drop_result = sqlx::query(&drop_trigger).execute(&mut *connection).await;
+        let _ = sqlx::query("SET lock_timeout = '0'")
+            .execute(&mut *connection)
+            .await;
+        match drop_result {
+            Ok(_) => {
+                sqlx::query(&drop_function)
+                    .execute(&mut *connection)
+                    .await
+                    .expect("drop password-reset test trigger function");
+                return;
+            }
+            Err(err) if attempt < 19 => {
+                drop(connection);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                eprintln!("retrying test trigger cleanup after database lock: {err}");
+            }
+            Err(err) => panic!("drop password-reset test trigger: {err}"),
+        }
+    }
+}
+
+async fn install_token_failure_trigger(pool: &PgPool, token_id: Uuid) -> TestTrigger {
+    install_test_trigger(
+        pool,
+        "password_reset_tokens",
+        "used_at",
+        format!("OLD.id = '{token_id}'::uuid AND NEW.used_at IS NOT NULL"),
+        "BEGIN RAISE EXCEPTION 'password-reset token consume test failure'; RETURN NEW; END;",
+    )
+    .await
+}
+
+async fn install_password_update_failure_trigger(pool: &PgPool, user_id: Uuid) -> TestTrigger {
+    install_test_trigger(
+        pool,
+        "users",
+        "password_hash",
+        format!(
+            "OLD.id = '{user_id}'::uuid AND NEW.password_hash IS DISTINCT FROM OLD.password_hash"
+        ),
+        "BEGIN RAISE EXCEPTION 'password-reset password update test failure'; RETURN NEW; END;",
+    )
+    .await
+}
+
+async fn install_session_revocation_failure_trigger(pool: &PgPool, user_id: Uuid) -> TestTrigger {
+    install_test_trigger(
+        pool,
+        "sessions",
+        "revoked_at",
+        format!(
+            "OLD.user_id = '{user_id}'::uuid AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at"
+        ),
+        "BEGIN RAISE EXCEPTION 'password-reset session revocation test failure'; RETURN NEW; END;",
+    )
+    .await
+}
+
+async fn install_refresh_revocation_failure_trigger(
+    pool: &PgPool,
+    refresh_token_id: Uuid,
+) -> TestTrigger {
+    install_test_trigger(
+        pool,
+        "refresh_tokens",
+        "revoked_at",
+        format!(
+            "OLD.id = '{refresh_token_id}'::uuid AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at"
+        ),
+        "BEGIN RAISE EXCEPTION 'password-reset refresh revocation test failure'; RETURN NEW; END;",
+    )
+    .await
+}
+
+async fn wait_for_concurrent_reset_lock_waiters(pool: &PgPool) -> bool {
+    for _ in 0..200 {
+        let waiting_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' \
+               AND (query ILIKE 'UPDATE password_reset_tokens SET used_at%' \
+                    OR query ILIKE 'SELECT id, email, email_verified_at, password_hash%')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("inspect password-reset lock waiters");
+        if waiting_count >= 2 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 async fn seed_cycle(pool: &PgPool, user_id: Uuid, confirmed_delivery_count: i32) {
@@ -840,6 +1069,57 @@ async fn insert_reservation(pool: &PgPool, user_id: Uuid) {
     .expect("insert reservation fixture");
 }
 
+async fn seed_confirm_state(pool: &PgPool, user_id: Uuid, code: &str) -> (Uuid, String) {
+    let token_id = insert_token_returning_id(
+        pool,
+        user_id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO password_reset_cycles \
+         (user_id, confirmed_delivery_count, locked_until) \
+         VALUES ($1, 2, NOW() + INTERVAL '20 minutes')",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("seed confirm cycle fixture");
+    insert_reservation(pool, user_id).await;
+    let original_hash = password_hash(pool, user_id).await;
+    (token_id, original_hash)
+}
+
+fn assert_invalid_confirm(result: &(StatusCode, Value)) {
+    assert_eq!(
+        result.0,
+        StatusCode::BAD_REQUEST,
+        "unexpected response: {}",
+        result.1
+    );
+    assert_eq!(result.1["error"]["code"], "validation");
+    assert!(
+        result.1["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("invalid or expired reset code")),
+        "unexpected invalid-reset message: {}",
+        result.1
+    );
+}
+
+fn assert_internal_confirm(result: &(StatusCode, Value)) {
+    assert_eq!(
+        result.0,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "unexpected database-error response: {}",
+        result.1
+    );
+    assert_eq!(result.1["error"]["code"], "internal");
+}
+
 #[tokio::test]
 async fn confirm_resets_delivery_cycle_success() {
     // Given: a local-password user with an active token, a cycle at count=2
@@ -967,4 +1247,502 @@ async fn confirm_resets_delivery_cycle_failure() {
     assert!(locked_until.is_some());
     assert_eq!(reservations, 1);
     assert_eq!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn confirm_success_consumes_token_and_replay_fails_generically() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "13572468";
+    let token_id = insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    let original_hash = password_hash(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let app = test_app(&pool, config, sender);
+
+    let first = post_confirm(
+        app.clone(),
+        &user.email,
+        code,
+        "ReplaySafePass1!",
+        next_addr(),
+    )
+    .await;
+    let replay = post_confirm(app, &user.email, code, "ReplayAttemptPass2!", next_addr()).await;
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_eq!(first.0, StatusCode::OK);
+    assert_invalid_confirm(&replay);
+    assert!(used_at.is_some());
+    assert_ne!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn confirm_malformed_code_is_generic_and_does_not_consume() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let token_id = insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code: "24681357",
+            age: "1 minute",
+        },
+    )
+    .await;
+    let original_hash = password_hash(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        "not-a-code",
+        "MalformedCodePass1!",
+        next_addr(),
+    )
+    .await;
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_invalid_confirm(&result);
+    assert!(used_at.is_none());
+    assert_eq!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn weak_new_password_fails_before_token_consumption() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "11223344";
+    let token_id = insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    let original_hash = password_hash(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "abcdefg1",
+        next_addr(),
+    )
+    .await;
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_eq!(result.0, StatusCode::BAD_REQUEST);
+    assert_eq!(result.1["error"]["code"], "validation");
+    assert!(
+        result.1["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("password"))
+    );
+    assert!(used_at.is_none());
+    assert_eq!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn expired_token_fails_generically_without_consumption() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "31415926";
+    let token_id = insert_expired_token(&pool, user.id, code).await;
+    let original_hash = password_hash(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "ExpiredTokenPass1!",
+        next_addr(),
+    )
+    .await;
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_invalid_confirm(&result);
+    assert!(used_at.is_none());
+    assert_eq!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn already_used_token_fails_generically_without_password_change() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "27182818";
+    let token_id = insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    sqlx::query("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1")
+        .bind(token_id)
+        .execute(&pool)
+        .await
+        .expect("mark used password-reset token fixture");
+    let original_hash = password_hash(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "AlreadyUsedPass1!",
+        next_addr(),
+    )
+    .await;
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_invalid_confirm(&result);
+    assert!(used_at.is_some());
+    assert_eq!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn wrong_user_token_relationship_fails_generically_and_leaves_both_users_unchanged() {
+    let pool = require_pool!();
+    let token_owner = create_local_user(&pool).await;
+    let wrong_user = create_local_user(&pool).await;
+    let code = "80808080";
+    let token_id = insert_token_returning_id(
+        &pool,
+        token_owner.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    let owner_hash = password_hash(&pool, token_owner.id).await;
+    let wrong_user_hash = password_hash(&pool, wrong_user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &wrong_user.email,
+        code,
+        "WrongRelationshipPass1!",
+        next_addr(),
+    )
+    .await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let owner_current_hash = password_hash(&pool, token_owner.id).await;
+    let wrong_user_current_hash = password_hash(&pool, wrong_user.id).await;
+    cleanup_user(&pool, token_owner.id).await;
+    cleanup_user(&pool, wrong_user.id).await;
+
+    assert_invalid_confirm(&result);
+    assert!(token_used.is_none());
+    assert_eq!(owner_current_hash, owner_hash);
+    assert_eq!(wrong_user_current_hash, wrong_user_hash);
+}
+
+#[tokio::test]
+async fn concurrent_confirms_using_one_code_have_exactly_one_success() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "90909090";
+    let token_id = insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    let original_hash = password_hash(&pool, user.id).await;
+    let mut holder = pool
+        .begin()
+        .await
+        .expect("begin concurrent password-reset lock holder");
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("lock password-reset test user row");
+    sqlx::query("SELECT id FROM password_reset_tokens WHERE id = $1 FOR UPDATE")
+        .bind(token_id)
+        .fetch_one(&mut *holder)
+        .await
+        .expect("lock password-reset test token row");
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let app = test_app(&pool, config, sender);
+
+    let first_request = post_confirm(
+        app.clone(),
+        &user.email,
+        code,
+        "ConcurrentResetPass1!",
+        next_addr(),
+    );
+    let second_request = post_confirm(app, &user.email, code, "ConcurrentResetPass2!", next_addr());
+    let release_holder = async {
+        assert!(
+            wait_for_concurrent_reset_lock_waiters(&pool).await,
+            "both concurrent confirmations did not reach a database lock wait"
+        );
+        holder
+            .rollback()
+            .await
+            .expect("release concurrent password-reset lock holder");
+    };
+    let (first, second, ()) = tokio::join!(first_request, second_request, release_holder);
+    let used_at = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_eq!(
+        (first.0 == StatusCode::OK) as u8 + (second.0 == StatusCode::OK) as u8,
+        1,
+        "responses were {:?} and {:?}: {:?}, {:?}",
+        first.0,
+        second.0,
+        first.1,
+        second.1
+    );
+    if first.0 == StatusCode::OK {
+        assert_invalid_confirm(&second);
+    } else {
+        assert_invalid_confirm(&first);
+    }
+    assert!(used_at.is_some());
+    assert_ne!(current_hash, original_hash);
+}
+
+#[tokio::test]
+async fn successful_confirm_revokes_sessions_and_refresh_tokens() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "12121212";
+    let (token_id, _) = seed_confirm_state(&pool, user.id, code).await;
+    let (session_id, refresh_token_id) = insert_session_with_refresh(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "RevokeSessionsPass1!",
+        next_addr(),
+    )
+    .await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let session_revoked = session_revoked_at(&pool, session_id).await;
+    let refresh_revoked = refresh_token_revoked_at(&pool, refresh_token_id).await;
+    let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
+    let reservations = reservation_count(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_eq!(result.0, StatusCode::OK);
+    assert!(token_used.is_some());
+    assert!(session_revoked.is_some());
+    assert!(refresh_revoked.is_some());
+    assert_eq!(cycle_count, 0);
+    assert!(locked_until.is_none());
+    assert_eq!(reservations, 0);
+}
+
+#[tokio::test]
+async fn successful_confirm_does_not_revoke_an_unrelated_users_session_or_refresh_token() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let unrelated_user = create_local_user(&pool).await;
+    let code = "34343434";
+    insert_token_returning_id(
+        &pool,
+        user.id,
+        TokenSeed {
+            code,
+            age: "1 minute",
+        },
+    )
+    .await;
+    let (unrelated_session_id, unrelated_refresh_token_id) =
+        insert_session_with_refresh(&pool, unrelated_user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "UnrelatedUserPass1!",
+        next_addr(),
+    )
+    .await;
+    let unrelated_session_revoked = session_revoked_at(&pool, unrelated_session_id).await;
+    let unrelated_refresh_revoked =
+        refresh_token_revoked_at(&pool, unrelated_refresh_token_id).await;
+    cleanup_user(&pool, user.id).await;
+    cleanup_user(&pool, unrelated_user.id).await;
+
+    assert_eq!(result.0, StatusCode::OK);
+    assert!(unrelated_session_revoked.is_none());
+    assert!(unrelated_refresh_revoked.is_none());
+}
+
+#[tokio::test]
+async fn token_consume_database_error_rolls_back_before_password_update() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "56565656";
+    let (token_id, original_hash) = seed_confirm_state(&pool, user.id, code).await;
+    let trigger = install_token_failure_trigger(&pool, token_id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "TokenFailurePass1!",
+        next_addr(),
+    )
+    .await;
+    remove_test_trigger(&pool, trigger).await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
+    let reservations = reservation_count(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_internal_confirm(&result);
+    assert!(token_used.is_none());
+    assert_eq!(current_hash, original_hash);
+    assert_eq!(cycle_count, 2);
+    assert!(locked_until.is_some());
+    assert_eq!(reservations, 1);
+}
+
+#[tokio::test]
+async fn password_update_database_error_rolls_back_token_consumption_and_state() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "78787878";
+    let (token_id, original_hash) = seed_confirm_state(&pool, user.id, code).await;
+    let trigger = install_password_update_failure_trigger(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "PasswordUpdateFail1!",
+        next_addr(),
+    )
+    .await;
+    remove_test_trigger(&pool, trigger).await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
+    let reservations = reservation_count(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_internal_confirm(&result);
+    assert!(token_used.is_none());
+    assert_eq!(current_hash, original_hash);
+    assert_eq!(cycle_count, 2);
+    assert!(locked_until.is_some());
+    assert_eq!(reservations, 1);
+}
+
+#[tokio::test]
+async fn session_revocation_database_error_rolls_back_the_entire_reset() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "89898989";
+    let (token_id, original_hash) = seed_confirm_state(&pool, user.id, code).await;
+    let (session_id, refresh_token_id) = insert_session_with_refresh(&pool, user.id).await;
+    let trigger = install_session_revocation_failure_trigger(&pool, user.id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "SessionFailurePass1!",
+        next_addr(),
+    )
+    .await;
+    remove_test_trigger(&pool, trigger).await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    let session_revoked = session_revoked_at(&pool, session_id).await;
+    let refresh_revoked = refresh_token_revoked_at(&pool, refresh_token_id).await;
+    let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
+    let reservations = reservation_count(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_internal_confirm(&result);
+    assert!(token_used.is_none());
+    assert_eq!(current_hash, original_hash);
+    assert!(session_revoked.is_none());
+    assert!(refresh_revoked.is_none());
+    assert_eq!(cycle_count, 2);
+    assert!(locked_until.is_some());
+    assert_eq!(reservations, 1);
+}
+
+#[tokio::test]
+async fn refresh_token_revocation_database_error_rolls_back_session_and_reset_state() {
+    let pool = require_pool!();
+    let user = create_local_user(&pool).await;
+    let code = "67676767";
+    let (token_id, original_hash) = seed_confirm_state(&pool, user.id, code).await;
+    let (session_id, refresh_token_id) = insert_session_with_refresh(&pool, user.id).await;
+    let trigger = install_refresh_revocation_failure_trigger(&pool, refresh_token_id).await;
+    let config = log_config();
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    let result = post_confirm(
+        test_app(&pool, config, sender),
+        &user.email,
+        code,
+        "RefreshFailurePass1!",
+        next_addr(),
+    )
+    .await;
+    remove_test_trigger(&pool, trigger).await;
+    let token_used = token_used_at(&pool, token_id).await;
+    let current_hash = password_hash(&pool, user.id).await;
+    let session_revoked = session_revoked_at(&pool, session_id).await;
+    let refresh_revoked = refresh_token_revoked_at(&pool, refresh_token_id).await;
+    let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
+    let reservations = reservation_count(&pool, user.id).await;
+    cleanup_user(&pool, user.id).await;
+
+    assert_internal_confirm(&result);
+    assert!(token_used.is_none());
+    assert_eq!(current_hash, original_hash);
+    assert!(session_revoked.is_none());
+    assert!(refresh_revoked.is_none());
+    assert_eq!(cycle_count, 2);
+    assert!(locked_until.is_some());
+    assert_eq!(reservations, 1);
 }

@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct VerifyEmailRequest {
-    /// The 8-character code emailed to the user.
+    /// The 8-character code emailed to the user. Newly issued codes are
+    /// lowercase hexadecimal; legacy codes remain accepted with exact case.
     pub code: String,
 }
 

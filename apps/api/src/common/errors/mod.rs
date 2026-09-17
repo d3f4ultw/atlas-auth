@@ -15,6 +15,8 @@
 //! | `Validation`    | 400    |
 //! | `Authentication`| 401    |
 //! | `Forbidden`     | 403    |
+//! | `TwoFactorVisitRequired` | 403 |
+//! | `PasswordUpdateAccessRequired` | 403 |
 //! | `NotFound`      | 404    |
 //! | `Conflict`      | 409    |
 //! | `RateLimited`   | 429    |
@@ -70,6 +72,17 @@ pub enum AppError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// Two-Factor management was requested without an active, server-side
+    /// management visit. Maps to HTTP 403 with a stable machine-readable
+    /// code so the BFF can return the user to Confirm Access.
+    #[error("an active two-factor management visit is required")]
+    TwoFactorVisitRequired,
+
+    /// Password mutation or protected-page access was requested without an
+    /// active, action-bound password-update grant.
+    #[error("an active password-update access grant is required")]
+    PasswordUpdateAccessRequired,
+
     /// Request rejected by an in-service rate limit (e.g. the resend
     /// cooldown). Maps to HTTP 429 with `error.code = "rate_limited"`,
     /// matching the body produced by the Governor middleware.
@@ -112,6 +125,8 @@ impl AppError {
             AppError::Authentication(_) => "validation",
             AppError::Conflict(_) => "validation",
             AppError::Forbidden(_) => "validation",
+            AppError::TwoFactorVisitRequired => "two_factor_visit_required",
+            AppError::PasswordUpdateAccessRequired => "password_update_access_required",
             AppError::RateLimited => "rate_limited",
             AppError::ResendCooldown => "resend_cooldown",
             AppError::ResendLimitReached => "resend_limit_reached",
@@ -129,6 +144,8 @@ impl AppError {
             AppError::Authentication(_) => StatusCode::UNAUTHORIZED,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::TwoFactorVisitRequired => StatusCode::FORBIDDEN,
+            AppError::PasswordUpdateAccessRequired => StatusCode::FORBIDDEN,
             AppError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             AppError::ResendCooldown => StatusCode::TOO_MANY_REQUESTS,
             AppError::ResendLimitReached => StatusCode::TOO_MANY_REQUESTS,

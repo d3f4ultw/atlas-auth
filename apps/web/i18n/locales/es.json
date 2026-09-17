@@ -7,6 +7,19 @@
     "retry": "Reintentar"
   },
   "settings": {
+    "fullName": {
+      "label": "Nombre completo",
+      "edit": "Editar nombre",
+      "actions": {
+        "cancel": "Cancelar",
+        "save": "Guardar"
+      },
+      "empty": "No proporcionado",
+      "invalid": "Introduce un nombre válido.",
+      "updated": "Nombre actualizado",
+      "saveError": "No se pudo guardar tu nombre. Inténtalo de nuevo.",
+      "loadError": "No se pudo cargar tu nombre. Inténtalo de nuevo."
+    },
     "displayName": {
       "label": "Nombre visible",
       "placeholder": "Tu nombre visible",
@@ -132,6 +145,8 @@
       "backToLogin": "Volver al inicio de sesión",
       "getStarted": "Comienza ahora",
       "title": "Crea tu cuenta",
+      "firstName": "Nombre",
+      "lastName": "Apellidos",
       "name": "Nombre",
       "namePlaceholder": "Tu nombre",
       "signUpWithGoogle": "Registrarse con Google",
@@ -219,8 +234,9 @@
     },
     "emailVerification": {
       "eyebrow": "Verificación de correo",
-      "title": "Revisa tu correo",
+      "title": "Verifica tu correo",
       "description": "Ingresa el código de verificación de 8 caracteres enviado a tu correo.",
+      "codeSentTo": "Enviamos un código de seguridad de un solo uso a",
       "checkingAuthentication": "Verificando autenticación…",
       "codeLabel": "Código de verificación",
       "codePlaceholder": "00000000",
@@ -228,7 +244,10 @@
       "actions": {
         "verify": "Verificar",
         "verifying": "Verificando…",
+        "confirmEmail": "Confirmar correo",
+        "confirming": "Confirmando…",
         "backToLogin": "Volver al inicio de sesión",
+        "goBack": "Volver",
         "resendCode": "Reenviar código",
         "resendingCode": "Reenviando código",
         "resendCodeIn": "Reenviar código en {time}",
@@ -314,6 +333,33 @@
           "password": "Contraseña",
           "passwordPlaceholder": "La contraseña de tu cuenta"
         },
+        "reauth": {
+          "title": "Confirma tu identidad",
+          "factorTitle": "Código de autenticación",
+          "passwordDescription": "Introduce tu contraseña para continuar.",
+          "factorDescription": "Verifica tu identidad para completar esta acción sensible.",
+          "continue": "Continuar",
+          "passwordErrorTitle": "No se pudo verificar la contraseña",
+          "startErrorTitle": "No se pudo iniciar la verificación",
+          "factorErrorTitle": "No se pudo verificar el factor",
+          "invalidPassword": "La contraseña no es correcta. Inténtalo de nuevo.",
+          "invalidFactor": "El código de autenticación o recuperación no es válido. Inténtalo de nuevo.",
+          "startFailed": "No se pudo iniciar la verificación de identidad. Inténtalo de nuevo.",
+          "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde."
+        },
+        "confirmAccess": {
+          "title": "Confirma el acceso",
+          "description": "Introduce tu contraseña para continuar.",
+          "passwordLabel": "Contraseña",
+          "passwordPlaceholder": "La contraseña de tu cuenta",
+          "cancel": "Cancelar",
+          "continue": "Continuar",
+          "errorTitle": "No se pudo confirmar el acceso",
+          "invalidPassword": "La contraseña no es correcta. Inténtalo de nuevo.",
+          "passwordRequired": "Se necesita una contraseña local para confirmar el acceso.",
+          "startFailed": "No se pudo iniciar la confirmación de acceso. Inténtalo de nuevo.",
+          "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde."
+        },
         "actions": {
           "copy": "Copiar",
           "verify": "Verificar",
@@ -348,6 +394,7 @@
           "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
           "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
           "validation": "Revisa los datos ingresados.",
+          "visitRequired": "Tu visita de administración de autenticación de dos factores terminó. Confirma el acceso de nuevo para continuar.",
           "serviceUnavailable": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
         "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
         "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",

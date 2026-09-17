@@ -22,13 +22,26 @@ export interface TwoFactorRegenerateResponse {
   recovery_codes: string[]
 }
 
-export interface TwoFactorDisablePayload {
-  code: string
-  password?: string
+export type SensitiveTwoFactorAction =
+  | 'disableTwoFactor'
+  | 'regenerateRecoveryCodes'
+  | 'accessTwoFactorManagement'
+  | 'accessPasswordUpdate'
+
+export type SensitiveReauthPurpose = 'mutation' | 'access'
+export type SensitiveReauthCancelPurpose = SensitiveReauthPurpose
+
+export interface SensitiveReauthStartResponse {
+  step: 'password' | 'factor'
 }
 
-export interface TwoFactorDisableResult {
-  ok: true
+export interface SensitiveReauthPasswordResponse {
+  step: 'factor' | 'access'
+}
+
+export interface SensitiveReauthFinalizeResponse {
+  action: 'disable_two_factor' | 'regenerate_recovery_codes' | 'access_password_update'
+  recovery_codes?: string[]
 }
 
 export { type TwoFactorStatus }
@@ -45,18 +58,83 @@ export function useTwoFactor() {
     })
   }
 
-  async function disableTwoFactor(payload: TwoFactorDisablePayload): Promise<TwoFactorDisableResult> {
-    await $fetch('/api/bff/auth/2fa/disable', {
+  async function startSensitiveReauth(action: SensitiveTwoFactorAction): Promise<SensitiveReauthStartResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/start', {
       method: 'POST',
-      body: payload,
+      body: { action },
     })
-    return { ok: true }
   }
 
-  async function regenerateRecoveryCodes(code: string): Promise<TwoFactorRegenerateResponse> {
-    return $fetch('/api/bff/auth/2fa/recovery-codes/regenerate', {
+  async function verifySensitiveReauthPassword(
+    password: string,
+    purpose: SensitiveReauthPurpose = 'mutation',
+  ): Promise<SensitiveReauthPasswordResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/password', {
+      method: 'POST',
+      body: { password, purpose },
+    })
+  }
+
+  async function finalizeSensitiveReauth(code: string): Promise<SensitiveReauthFinalizeResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/finalize', {
       method: 'POST',
       body: { code },
+    })
+  }
+
+  async function cancelSensitiveReauth(
+    purpose: SensitiveReauthCancelPurpose = 'mutation',
+  ): Promise<{ status: 'ok' }> {
+    return $fetch('/api/bff/auth/2fa/sensitive/cancel', {
+      method: 'POST',
+      body: { purpose },
+    })
+  }
+
+  async function validateSensitiveReauthAccess(): Promise<void> {
+    await $fetch('/api/bff/auth/2fa/sensitive/access', {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+  }
+
+  async function endSensitiveReauthAccess(): Promise<{ status: 'ok' }> {
+    return $fetch('/api/bff/auth/2fa/sensitive/access/end', {
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+  }
+
+  async function startPasswordUpdateAccess(): Promise<SensitiveReauthStartResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/password-update/start', {
+      method: 'POST',
+    })
+  }
+
+  async function finalizePasswordUpdateAccess(code: string): Promise<SensitiveReauthFinalizeResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/password-update/finalize', {
+      method: 'POST',
+      body: { code },
+    })
+  }
+
+  async function cancelPasswordUpdateAccess(): Promise<{ status: 'ok' }> {
+    return $fetch('/api/bff/auth/2fa/sensitive/password-update/cancel', {
+      method: 'POST',
+    })
+  }
+
+  async function validatePasswordUpdateAccess(): Promise<void> {
+    await $fetch('/api/bff/auth/2fa/sensitive/password-update/access', {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+  }
+
+  async function endPasswordUpdateAccess(): Promise<{ status: 'ok' }> {
+    return $fetch('/api/bff/auth/2fa/sensitive/password-update/access/end', {
+      method: 'POST',
+      credentials: 'same-origin',
     })
   }
 
@@ -67,8 +145,17 @@ export function useTwoFactor() {
   return {
     enrollTwoFactor,
     confirmTwoFactor,
-    disableTwoFactor,
-    regenerateRecoveryCodes,
+    startSensitiveReauth,
+    verifySensitiveReauthPassword,
+    finalizeSensitiveReauth,
+    cancelSensitiveReauth,
+    validateSensitiveReauthAccess,
+    endSensitiveReauthAccess,
+    startPasswordUpdateAccess,
+    finalizePasswordUpdateAccess,
+    cancelPasswordUpdateAccess,
+    validatePasswordUpdateAccess,
+    endPasswordUpdateAccess,
     refreshTwoFactorStatus,
   }
 }

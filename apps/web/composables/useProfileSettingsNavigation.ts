@@ -44,7 +44,7 @@ export function useProfileSettingsNavigation() {
           label: t('profile.navigation.password'),
           icon: 'i-lucide-key-round',
           to: '/profile/password',
-          active: route.path === '/profile/password',
+          active: route.path === '/profile/password' || route.path === '/profile/password/update',
         }]
       : []),
   ])

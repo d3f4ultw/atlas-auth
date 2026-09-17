@@ -4,6 +4,7 @@ import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
 import { clearChallengeCookie, getChallengeCookie } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, requireOrigin, sendBffError } from '~/server/utils/errors'
 import { isAuthServerChallengeResponse } from '~/server/utils/auth-validators'
+import { normalizeAuthUser } from '~/utils/auth-identity'
 
 interface ChallengeVerifyRequest {
   code: string
@@ -40,7 +41,7 @@ export default defineEventHandler(async (event) => {
       return sendBffError(event, BffErrorCode.SESSION_EXPIRED, 401)
     }
 
-    const user = response.user
+    const user = normalizeAuthUser(response.user)
     const tokens = {
       accessToken: response.tokens.access_token,
       refreshToken: response.tokens.refresh_token,
@@ -53,7 +54,7 @@ export default defineEventHandler(async (event) => {
     })
 
     return {
-      user: { id: user.id, email: user.email, name: user.name },
+      user,
       authenticated: true,
     }
   } catch (err) {

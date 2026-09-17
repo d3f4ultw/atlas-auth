@@ -15,14 +15,13 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use uuid::Uuid;
 
+use crate::common::authz;
 use crate::common::errors::{AppError, AppResult};
-use crate::common::{self, middleware::CanonicalClientIp, response::ApiResponse};
+use crate::common::{middleware::CanonicalClientIp, response::ApiResponse};
 use crate::modules::openapi::dto::{
     AuthUserApiResponse, EmptyOkApiResponse, ErrorResponse, LoginApiResponse,
 };
-use crate::modules::sessions;
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
@@ -84,25 +83,17 @@ fn header_to_str(headers: &HeaderMap, name: &str) -> Option<String> {
 ///
 /// 1. Extract the Bearer token.
 /// 2. Decode the JWT access token (verifying expiry via the library).
-/// 3. Look up the session row — the [`sessions::repository::find_session_by_id`]
-///    query already filters `expires_at > NOW()` and `revoked_at IS NULL`,
-///    so a `None` result means the session is invalid / expired / revoked.
+/// 3. Delegate JWT, session, subject ownership, user-existence, and active
+///    status checks to the shared AuthServer helper.
 async fn validate_bearer_session(
     state: &AppState,
     headers: &HeaderMap,
-) -> AppResult<(Uuid, sessions::SessionRow)> {
+) -> AppResult<authz::LiveSessionContext> {
     let token = extract_bearer_token(headers).ok_or_else(|| {
         AppError::Authentication("missing or invalid Authorization header".into())
     })?;
 
-    let claims = common::jwt::decode_access_token(&token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Authentication("invalid or expired access token".into()))?;
-
-    let session = sessions::repository::find_session_by_id(&state.db, claims.sid)
-        .await?
-        .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
-
-    Ok((claims.sub, session))
+    authz::require_live_session(state, &token).await
 }
 
 // ---------------------------------------------------------------------------
@@ -132,7 +123,8 @@ pub(crate) async fn send_handler(
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<()>> {
-    let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
+    let context = validate_bearer_session(&state, &headers).await?;
+    let user_id = context.user.id;
     let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::send_verification(&state, user_id, Some(&ip), ua.as_deref()).await?;
@@ -162,7 +154,8 @@ pub(crate) async fn resend_handler(
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<()>> {
-    let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
+    let context = validate_bearer_session(&state, &headers).await?;
+    let user_id = context.user.id;
     let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     service::resend_verification(&state, user_id, Some(&ip), ua.as_deref()).await?;
@@ -177,7 +170,7 @@ pub(crate) async fn resend_handler(
     tag = "email-verification",
     request_body(
         content = dto::VerifyEmailRequest,
-        description = "The 8-character verification code"
+        description = "The 8-character verification code (new codes are lowercase hexadecimal; legacy codes remain case-sensitive)"
     ),
     security(
         ("bearer_auth" = [])
@@ -196,7 +189,8 @@ pub(crate) async fn verify_handler(
     headers: HeaderMap,
     Json(body): Json<dto::VerifyEmailRequest>,
 ) -> AppResult<ApiResponse<crate::modules::auth::dto::AuthUserResponse>> {
-    let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
+    let context = validate_bearer_session(&state, &headers).await?;
+    let user_id = context.user.id;
     let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
     let resp = service::verify_email(&state, user_id, &body.code, Some(&ip), ua.as_deref()).await?;
@@ -212,7 +206,7 @@ pub(crate) async fn verify_handler(
     tag = "email-verification",
     request_body(
         content = dto::ChallengeVerifyRequest,
-        description = "Challenge token (from register/login) and the 8-character verification code"
+        description = "Challenge token (from register/login) and the 8-character verification code (new codes are lowercase hexadecimal; legacy codes remain case-sensitive)"
     ),
     responses(
         (status = 200, description = "Email verified — session + tokens issued", body = LoginApiResponse),

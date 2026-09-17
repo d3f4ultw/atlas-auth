@@ -47,6 +47,13 @@ export default defineNuxtConfig({
     optimizeDeps: {
       include: ['qrcode'],
     },
+    server: {
+      watch: {
+        // Polling keeps HMR reliable for the Windows -> Podman/WSL bind mount.
+        usePolling: process.env.NODE_ENV === 'development',
+        interval: 300,
+      },
+    },
   },
 
   // Future-proof Nuxt compatibility date.
@@ -105,6 +112,15 @@ export default defineNuxtConfig({
     // Server-only challenge-cookie namespace. The active value is supplied
     // at runtime through NUXT_AUTH_CHALLENGE_COOKIE_NAME.
     authChallengeCookieName: '',
+    // Development-only browser bridge for the local OIDC provider. The
+    // provider remains reachable to AuthServer through the Compose network;
+    // browsers use a same-origin Web route so Windows/Podman port forwarding
+    // is not part of the OAuth proof.
+    localOAuthProviderBaseUrl: process.env.NUXT_LOCAL_OAUTH_PROVIDER_BASE_URL || '',
+    // Server-only sensitive-action re-authentication challenge namespace.
+    // The active value is supplied at runtime through
+    // NUXT_SENSITIVE_REAUTH_COOKIE_NAME.
+    sensitiveReauthCookieName: '',
     // Server-only values. In production, Nuxt ONLY applies runtime overrides
     // from `NUXT_`-prefixed environment variables that match these keys
     // (camelCase -> UPPER_SNAKE): NUXT_AUTH_SERVER_BASE_URL, NUXT_SECRET,

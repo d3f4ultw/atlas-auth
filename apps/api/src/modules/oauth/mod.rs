@@ -1,18 +1,32 @@
 pub mod dto;
+pub(crate) mod oidc;
 pub mod repository;
 pub mod service;
 
+#[doc(hidden)]
+pub use oidc::GoogleOidcProvider;
+
+use axum::Router;
 use axum::extract::{Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Redirect};
-use axum::Router;
 
+use crate::AppState;
 use crate::common::errors::{AppError, AppResult};
 use crate::common::middleware::CanonicalClientIp;
 use crate::modules::openapi::dto::{ErrorResponse, OAuthCapabilitiesApiResponse};
-use crate::AppState;
 
 use self::dto::{OAuthCallbackQuery, OAuthCallbackResponse};
+
+const OAUTH_BROWSER_PROOF_HEADER: &str = "x-auth-oauth-browser-proof";
+
+fn required_browser_proof(headers: &HeaderMap) -> AppResult<&str> {
+    headers
+        .get(OAUTH_BROWSER_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::Validation("OAuth browser proof required".into()))
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -42,8 +56,12 @@ pub fn router() -> Router<AppState> {
          body = ErrorResponse)
     )
 )]
-async fn initiate_handler(State(state): State<AppState>) -> AppResult<Redirect> {
-    service::initiate_google_oauth(&state).await
+async fn initiate_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Redirect> {
+    let browser_proof = required_browser_proof(&headers)?;
+    service::initiate_google_oauth(&state, browser_proof).await
 }
 
 /// Handle the Google OAuth callback.
@@ -77,8 +95,25 @@ async fn callback_handler(
     Query(query): Query<OAuthCallbackQuery>,
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
+    let browser_proof = required_browser_proof(&headers)?;
+    let ip_address = client_ip.to_string();
+    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
+    let correlation_id = headers
+        .get("x-correlation-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
     // Handle Google cancellation (user clicked "Cancel" on consent screen)
     if let Some(ref error) = query.error {
+        service::consume_google_oauth_state(
+            &state,
+            &query.state,
+            browser_proof,
+            Some(&ip_address),
+            user_agent,
+        )
+        .await?;
+
         if error == "access_denied" {
             return Err(AppError::Validation("oauth authorization denied".into()));
         }
@@ -90,19 +125,11 @@ async fn callback_handler(
         .code
         .ok_or_else(|| AppError::Validation("missing oauth authorization code".into()))?;
 
-    let ip_address = client_ip.to_string();
-
-    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
-
-    let correlation_id = headers
-        .get("x-correlation-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
     let response = service::handle_google_callback(
         &state,
         code,
         query.state,
+        browser_proof,
         correlation_id,
         Some(&ip_address),
         user_agent,

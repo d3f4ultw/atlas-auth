@@ -1,19 +1,22 @@
 import { getRequestHeader } from 'h3'
+import { normalizeRequiredNamePart } from '~/utils/name-validation'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { clearChallengeCookie, setChallengeCookie } from '~/server/utils/authserver'
+import { clearChallengeCookie } from '~/server/utils/authserver'
 import { isRegisterResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
 
 interface RegisterRequest {
   email: string
   password: string
-  name?: string
+  firstName?: unknown
+  lastName?: unknown
   turnstile_token?: string
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const PASSWORD_MIN_LENGTH = 8
-const NAME_MAX_LENGTH = 100
+
+
 
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
@@ -34,27 +37,25 @@ export default defineEventHandler(async (event) => {
   if (!body.password || typeof body.password !== 'string' || body.password.length < PASSWORD_MIN_LENGTH) {
     return sendBffError(event, BffErrorCode.VALIDATION_ERROR, 400)
   }
-  if (body.name !== undefined && (typeof body.name !== 'string' || body.name.length > NAME_MAX_LENGTH)) {
+  const firstName = normalizeRequiredNamePart(body.firstName)
+  const lastName = normalizeRequiredNamePart(body.lastName)
+  if (!firstName || !lastName) {
     return sendBffError(event, BffErrorCode.VALIDATION_ERROR, 400)
   }
 
   try {
-    const response = await callAuthServer(event, '/auth/register', {
+    await callAuthServer(event, '/auth/register', {
       validate: isRegisterResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,
       body: {
+        first_name: firstName,
+        last_name: lastName,
         email: body.email,
         password: body.password,
-        name: body.name,
         turnstile_token: body.turnstile_token,
       },
     })
-
-    if (response.challenge_token) {
-      setChallengeCookie(event, response.challenge_token)
-      return { requiresEmailVerification: true }
-    }
 
     clearChallengeCookie(event)
     return { status: 'ok' }

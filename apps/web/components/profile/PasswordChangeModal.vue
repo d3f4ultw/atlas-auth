@@ -27,7 +27,6 @@ const {
   isNewPasswordSameAsCurrent,
   isAuthenticatorMode,
   isChangingPassword,
-  isPasswordFormValid,
   newPassword,
   passwordChangeError,
   passwordFieldsTouched,
@@ -244,7 +243,7 @@ watch(open, (isOpen) => {
       <UButton
         class="btn-cream"
         :loading="isChangingPassword"
-        :disabled="isChangingPassword || !isPasswordFormValid"
+        :disabled="isChangingPassword"
         @click="submitPasswordChange"
       >
         {{ $t('profile.password.actions.update') }}
@@ -266,4 +265,5 @@ watch(open, (isOpen) => {
   outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
+
 </style>

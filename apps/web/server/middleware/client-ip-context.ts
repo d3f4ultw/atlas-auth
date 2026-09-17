@@ -1,4 +1,3 @@
-import { parseCanonicalIp } from '~/server/utils/client-ip'
 import { getCanonicalClientIp } from '~/server/utils/client-ip-request'
 
 /**
@@ -18,21 +17,9 @@ export default defineEventHandler((event) => {
     event.context.canonicalClientIp = getCanonicalClientIp(event).value
   }
   catch {
-    // Nuxt's SSR renderer may expose a synthetic request with an empty peer,
-    // while preserving the ingress header. The public web port is reachable
-    // only through the trusted ingress, so accept this renderer-only shape
-    // after strict single-value IP parsing. Direct BFF requests still use the
-    // fail-closed peer/header boundary in getCanonicalClientIp.
-    if (event.node.req.socket.remoteAddress !== '') return
-
-    const forwardedClientIp = event.node.req.headers['cf-connecting-ip']
-    if (typeof forwardedClientIp !== 'string') return
-
-    try {
-      event.context.canonicalClientIp = parseCanonicalIp(forwardedClientIp).value
-    }
-    catch {
-      // Preserve the route-level fail-closed behavior for invalid headers.
-    }
+    // Keep the context unset when the outer request cannot establish the
+    // canonical IP. Route handlers will re-run the same fail-closed boundary;
+    // an empty peer and a caller-supplied forwarding header are never enough
+    // to establish renderer provenance.
   }
 })

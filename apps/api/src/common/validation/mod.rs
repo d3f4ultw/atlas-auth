@@ -7,6 +7,8 @@
 
 use crate::common::errors::AppError;
 
+pub const NAME_PART_MAX_CODE_POINTS: usize = 100;
+
 /// Validates and normalizes an email address.
 ///
 /// Returns the trimmed, lowercased email on success. Validation rules:
@@ -101,6 +103,27 @@ pub fn validate_name(name: Option<&str>) -> Result<Option<String>, AppError> {
         None => Ok(None),
     }
 }
+
+/// Validates and normalizes one required registration name part.
+///
+/// The limit counts Unicode scalar values so the Rust and BFF boundaries can
+/// agree for accented, non-Latin, and other Unicode input. Internal whitespace
+/// is intentionally preserved.
+pub fn validate_required_name_part(value: &str, field_name: &str) -> Result<String, AppError> {
+    let value = value.trim();
+
+    if value.is_empty() {
+        return Err(AppError::Validation(format!("{field_name} is required")));
+    }
+    if value.chars().count() > NAME_PART_MAX_CODE_POINTS {
+        return Err(AppError::Validation(format!(
+            "{field_name} must be at most {NAME_PART_MAX_CODE_POINTS} characters"
+        )));
+    }
+
+    Ok(value.to_string())
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -234,5 +257,36 @@ mod tests {
     fn name_exactly_100_chars_accepted() {
         let name = "a".repeat(100);
         assert!(validate_name(Some(&name)).is_ok());
+    }
+
+    // -- required registration name-part tests --
+
+    #[test]
+    fn required_name_part_trims_but_preserves_internal_whitespace() {
+        assert_eq!(
+            validate_required_name_part("  María  José  ", "first name").unwrap(),
+            "María  José"
+        );
+    }
+
+    #[test]
+    fn required_name_part_rejects_missing_and_blank_values() {
+        assert!(validate_required_name_part("", "first name").is_err());
+        assert!(validate_required_name_part("   ", "last name").is_err());
+    }
+
+    #[test]
+    fn required_name_part_accepts_unicode_and_hyphens() {
+        assert!(validate_required_name_part("Анна-Мария", "first name").is_ok());
+        assert!(validate_required_name_part("山田 太郎", "last name").is_ok());
+    }
+
+    #[test]
+    fn required_name_part_uses_unicode_code_point_boundary() {
+        let accepted = "é".repeat(NAME_PART_MAX_CODE_POINTS);
+        let rejected = format!("{}é", accepted);
+
+        assert!(validate_required_name_part(&accepted, "first name").is_ok());
+        assert!(validate_required_name_part(&rejected, "first name").is_err());
     }
 }

@@ -1,11 +1,9 @@
 import { appendResponseHeader } from 'h3'
+import type { AuthIdentity } from '~/utils/auth-identity'
 
 export const AUTH_ME_KEY = 'auth-me'
 
-export interface AuthMeUser {
-  readonly id?: string
-  readonly email?: string
-  readonly name?: string
+export interface AuthMeUser extends Partial<AuthIdentity> {
   readonly has_password?: boolean
   readonly email_verified_at?: string | null
 }

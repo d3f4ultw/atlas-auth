@@ -271,7 +271,6 @@ async function onSubmit() {
             v-model="email"
             type="email"
             name="email"
-            :placeholder="$t('auth.fields.emailPlaceholder')"
             autocomplete="email"
             required
             :disabled="isLoading || isGoogleOAuthRedirecting"
@@ -293,7 +292,6 @@ async function onSubmit() {
             v-model="password"
             :type="showPassword ? 'text' : 'password'"
             name="password"
-            placeholder="••••••••"
             autocomplete="current-password"
             required
             :disabled="isLoading || isGoogleOAuthRedirecting"
@@ -326,10 +324,11 @@ async function onSubmit() {
 
         <UButton
           type="submit"
+          color="primary"
           :loading="isLoading"
           :disabled="isLoading || isGoogleOAuthRedirecting || !canLogin"
           block
-          class="btn-cream mt-1"
+          class="btn-auth-blue mt-1"
         >
           {{ $t('auth.login.submit') }}
         </UButton>

@@ -12,6 +12,7 @@
 
 use std::env;
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use crate::common::email::config::{EmailProvider, Sensitive, MAX_EMAIL_FROM_NAME_LEN};
@@ -30,6 +31,8 @@ pub const DEFAULT_APP_HOST: &str = "127.0.0.1";
 pub const DEFAULT_APP_PORT: u16 = 3000;
 /// Default runtime environment used when `APP_ENV` is not set.
 pub const DEFAULT_APP_ENV: &str = "development";
+/// Environment names documented by the deployment and development guides.
+const DOCUMENTED_APP_ENVS: &[&str] = &["development", "staging", "production"];
 /// Neutral API identity used in OpenAPI metadata when `API_NAME` is not set.
 pub const DEFAULT_API_NAME: &str = "Application";
 /// Development fallback used when the API is launched outside its image.
@@ -62,6 +65,10 @@ pub const ENV_REDIS_ENABLED: &str = "REDIS_ENABLED";
 pub const ENV_REDIS_URL: &str = "REDIS_URL";
 pub const ENV_REDIS_CONNECT_TIMEOUT_MS: &str = "REDIS_CONNECT_TIMEOUT_MS";
 pub const ENV_PASSWORD_RESET_TOKEN_TTL_MINUTES: &str = "PASSWORD_RESET_TOKEN_TTL_MINUTES";
+/// UTC instant after which newly issued email-verification codes use the
+/// lowercase-hex representation. The value is server-only and is never
+/// forwarded to the web application.
+pub const ENV_EMAIL_VERIFICATION_HEX_CUTOVER_AT: &str = "EMAIL_VERIFICATION_HEX_CUTOVER_AT";
 
 pub const ENV_TURNSTILE_ENABLED: &str = "TURNSTILE_ENABLED";
 pub const ENV_TURNSTILE_SECRET_KEY: &str = "TURNSTILE_SECRET_KEY";
@@ -70,6 +77,12 @@ pub const ENV_GOOGLE_OAUTH_ENABLED: &str = "GOOGLE_OAUTH_ENABLED";
 pub const ENV_GOOGLE_CLIENT_ID: &str = "GOOGLE_CLIENT_ID";
 pub const ENV_GOOGLE_CLIENT_SECRET: &str = "GOOGLE_CLIENT_SECRET";
 pub const ENV_GOOGLE_OAUTH_REDIRECT_URL: &str = "GOOGLE_OAUTH_REDIRECT_URL";
+/// Development-only OIDC discovery override used by the local provider
+/// fixture. Production must retain the pinned Google discovery document.
+pub const ENV_GOOGLE_OIDC_DISCOVERY_URL: &str = "GOOGLE_OIDC_DISCOVERY_URL";
+/// Development-only UserInfo endpoint override used by the local provider
+/// fixture. Production must retain the pinned Google UserInfo endpoint.
+pub const ENV_GOOGLE_OAUTH_USERINFO_URL: &str = "GOOGLE_OAUTH_USERINFO_URL";
 pub const ENV_TOTP_ENCRYPTION_KEY: &str = "TOTP_ENCRYPTION_KEY";
 pub const ENV_TOTP_CHALLENGE_TTL_SECONDS: &str = "TOTP_CHALLENGE_TTL_SECONDS";
 pub const ENV_TOTP_ISSUER: &str = "TOTP_ISSUER";
@@ -125,6 +138,10 @@ pub const DEFAULT_GOOGLE_CLIENT_SECRET: &str = "";
 /// redirects the user to after consent.
 pub const DEFAULT_GOOGLE_OAUTH_REDIRECT_URL: &str =
     "http://localhost:3000/auth/oauth/google/callback";
+pub const DEFAULT_GOOGLE_OIDC_DISCOVERY_URL: &str =
+    "https://accounts.google.com/.well-known/openid-configuration";
+pub const DEFAULT_GOOGLE_OAUTH_USERINFO_URL: &str =
+    "https://www.googleapis.com/oauth2/v2/userinfo";
 
 /// Default TOTP encryption key — empty, so encryption is a no-op
 /// until explicitly configured in production.
@@ -217,6 +234,11 @@ pub struct AppConfig {
     pub turnstile_verify_url: String,
     /// TTL for password reset tokens in minutes (default: 15).
     pub password_reset_token_ttl_minutes: i64,
+    /// Shared UTC instant used by both email-verification proof paths to
+    /// decide when case-insensitive hex compatibility is allowed. `None` is
+    /// accepted for local development and tests; production startup requires
+    /// this value to be configured explicitly.
+    pub email_verification_hex_cutover_at: Option<DateTime<Utc>>,
     /// Whether Google OAuth is enabled. When `false` (default), the
     /// OAuth endpoints return a controlled error and the API boots
     /// normally even without Google credentials.
@@ -231,6 +253,13 @@ pub struct AppConfig {
     /// Redirect URL registered with Google. Defaults to the local
     /// callback endpoint. Must be set when `google_oauth_enabled` is `true`.
     pub google_oauth_redirect_url: String,
+    /// OIDC discovery endpoint. The default is the pinned Google endpoint;
+    /// a local HTTP endpoint is accepted only in development so the real
+    /// Web/BFF flow can use the deterministic provider fixture.
+    pub google_oidc_discovery_url: String,
+    /// UserInfo endpoint paired with the configured OIDC discovery document.
+    /// Local overrides are development-only and are rejected in production.
+    pub google_oauth_userinfo_url: String,
     /// Key used to encrypt/decrypt TOTP secrets at rest.
     /// Defaults to an empty string (no encryption) in development;
     /// must be set to a strong random value in production.
@@ -280,7 +309,7 @@ impl AppConfig {
     /// Call [`dotenvy::dotenv()`] (or its `.ok()` variant) **before**
     /// invoking this function so `.env` values are visible to `std::env`.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let app_env = read_string(ENV_APP_ENV, DEFAULT_APP_ENV.to_string())?;
+        let app_env = read_app_env()?;
         let client_ip = read_client_ip_config(&app_env)?;
 
         Ok(Self {
@@ -325,6 +354,9 @@ impl AppConfig {
                 ENV_PASSWORD_RESET_TOKEN_TTL_MINUTES,
                 DEFAULT_PASSWORD_RESET_TOKEN_TTL_MINUTES,
             )?,
+            email_verification_hex_cutover_at: read_optional_utc_datetime(
+                ENV_EMAIL_VERIFICATION_HEX_CUTOVER_AT,
+            )?,
             google_oauth_enabled: read_bool(
                 ENV_GOOGLE_OAUTH_ENABLED,
                 DEFAULT_GOOGLE_OAUTH_ENABLED,
@@ -340,6 +372,14 @@ impl AppConfig {
             google_oauth_redirect_url: read_string(
                 ENV_GOOGLE_OAUTH_REDIRECT_URL,
                 DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+            )?,
+            google_oidc_discovery_url: read_string(
+                ENV_GOOGLE_OIDC_DISCOVERY_URL,
+                DEFAULT_GOOGLE_OIDC_DISCOVERY_URL.to_string(),
+            )?,
+            google_oauth_userinfo_url: read_string(
+                ENV_GOOGLE_OAUTH_USERINFO_URL,
+                DEFAULT_GOOGLE_OAUTH_USERINFO_URL.to_string(),
             )?,
             totp_encryption_key: read_string(
                 ENV_TOTP_ENCRYPTION_KEY,
@@ -374,6 +414,10 @@ impl AppConfig {
     }
 
     pub fn validate_production(&self) -> Result<(), ConfigError> {
+        validate_app_env(&self.app_env)?;
+
+        validate_oidc_endpoint_overrides(self)?;
+
         self.client_ip
             .validate_for_environment(&self.app_env)
             .map_err(client_ip_config_error)?;
@@ -381,6 +425,30 @@ impl AppConfig {
         if self.app_env != "production" {
             return Ok(());
         }
+
+        if self.email_verification_hex_cutover_at.is_none() {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_EMAIL_VERIFICATION_HEX_CUTOVER_AT,
+                reason: "must be set to an RFC3339 UTC timestamp in production".to_string(),
+            });
+        }
+
+        if self.openapi_enabled {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_OPENAPI_ENABLED,
+                reason: "must be false in production; expose documentation only through a separately protected route"
+                    .to_string(),
+            });
+        }
+        if self.openapi_swagger_ui_enabled {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_OPENAPI_SWAGGER_UI_ENABLED,
+                reason: "must be false in production; expose documentation only through a separately protected route"
+                    .to_string(),
+            });
+        }
+
+        validate_production_google_oauth(self)?;
 
         if self.api_source_fingerprint == DEFAULT_API_SOURCE_FINGERPRINT {
             return Err(ConfigError::InvalidValue {
@@ -442,6 +510,15 @@ impl AppConfig {
             });
         }
 
+        if self.turnstile_enabled && self.turnstile_verify_url != DEFAULT_TURNSTILE_VERIFY_URL {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_TURNSTILE_VERIFY_URL,
+                reason: format!(
+                    "must exactly equal the approved HTTPS Cloudflare Siteverify endpoint ({DEFAULT_TURNSTILE_VERIFY_URL}) in production"
+                ),
+            });
+        }
+
         Ok(())
     }
 
@@ -484,10 +561,13 @@ impl Default for AppConfig {
             turnstile_secret_key: DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
             turnstile_verify_url: DEFAULT_TURNSTILE_VERIFY_URL.to_string(),
             password_reset_token_ttl_minutes: DEFAULT_PASSWORD_RESET_TOKEN_TTL_MINUTES,
+            email_verification_hex_cutover_at: None,
             google_oauth_enabled: DEFAULT_GOOGLE_OAUTH_ENABLED,
             google_client_id: DEFAULT_GOOGLE_CLIENT_ID.to_string(),
             google_client_secret: DEFAULT_GOOGLE_CLIENT_SECRET.to_string(),
             google_oauth_redirect_url: DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+            google_oidc_discovery_url: DEFAULT_GOOGLE_OIDC_DISCOVERY_URL.to_string(),
+            google_oauth_userinfo_url: DEFAULT_GOOGLE_OAUTH_USERINFO_URL.to_string(),
             totp_encryption_key: DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
             totp_challenge_ttl_seconds: DEFAULT_TOTP_CHALLENGE_TTL_SECONDS,
             totp_issuer: DEFAULT_TOTP_ISSUER.to_string(),
@@ -634,6 +714,253 @@ fn read_u64(var: &'static str, default: u64) -> Result<u64, ConfigError> {
     }
 }
 
+/// Reads an optional RFC3339 timestamp and normalizes it to UTC. The
+/// migration deliberately requires an explicit UTC instant when configured;
+/// accepting local-offset values would make operational cutover comparisons
+/// harder to audit across instances.
+fn read_optional_utc_datetime(var: &'static str) -> Result<Option<DateTime<Utc>>, ConfigError> {
+    match env::var(var) {
+        Ok(value) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    var,
+                    reason: "must be a non-empty RFC3339 UTC timestamp".to_string(),
+                });
+            }
+
+            let parsed =
+                DateTime::parse_from_rfc3339(value).map_err(|error| ConfigError::InvalidValue {
+                    var,
+                    reason: format!("must be an RFC3339 UTC timestamp: {error}"),
+                })?;
+
+            if parsed.offset().local_minus_utc() != 0 {
+                return Err(ConfigError::InvalidValue {
+                    var,
+                    reason: "must use UTC (the Z suffix or a zero offset)".to_string(),
+                });
+            }
+
+            Ok(Some(parsed.with_timezone(&Utc)))
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+fn read_app_env() -> Result<String, ConfigError> {
+    let value = read_string(ENV_APP_ENV, DEFAULT_APP_ENV.to_string())?;
+    validate_app_env(&value)?;
+    Ok(value)
+}
+
+fn validate_app_env(value: &str) -> Result<(), ConfigError> {
+    if DOCUMENTED_APP_ENVS.contains(&value) {
+        return Ok(());
+    }
+
+    Err(ConfigError::InvalidValue {
+        var: ENV_APP_ENV,
+        reason: format!(
+            "must be exactly one of: {} (surrounding whitespace is not accepted)",
+            DOCUMENTED_APP_ENVS.join(", ")
+        ),
+    })
+}
+
+/// Validates the optional local OIDC provider wiring before any network
+/// bootstrap happens. The runtime provider is still called
+/// `GoogleOidcProvider` because it implements the existing Google OAuth
+/// contract, but a development-only local issuer is useful for exercising
+/// the real Web -> BFF -> AuthServer callback without Google credentials.
+///
+/// Production is deliberately stricter than merely rejecting an HTTP URL:
+/// both endpoint values must remain the pinned Google defaults, even when
+/// Google OAuth is disabled. That prevents a stale local override from being
+/// carried into a later production enablement.
+fn validate_oidc_endpoint_overrides(config: &AppConfig) -> Result<(), ConfigError> {
+    let discovery_is_default =
+        config.google_oidc_discovery_url.trim() == DEFAULT_GOOGLE_OIDC_DISCOVERY_URL;
+    let userinfo_is_default =
+        config.google_oauth_userinfo_url.trim() == DEFAULT_GOOGLE_OAUTH_USERINFO_URL;
+
+    if config.app_env == "production" {
+        if !discovery_is_default {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_GOOGLE_OIDC_DISCOVERY_URL,
+                reason: "must equal the pinned Google discovery endpoint in production".to_string(),
+            });
+        }
+        if !userinfo_is_default {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_GOOGLE_OAUTH_USERINFO_URL,
+                reason: "must equal the pinned Google UserInfo endpoint in production".to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    if discovery_is_default && userinfo_is_default {
+        return Ok(());
+    }
+
+    if config.app_env != "development" {
+        return Err(ConfigError::InvalidValue {
+            var: if !discovery_is_default {
+                ENV_GOOGLE_OIDC_DISCOVERY_URL
+            } else {
+                ENV_GOOGLE_OAUTH_USERINFO_URL
+            },
+            reason: "local OIDC endpoint overrides are allowed only when APP_ENV=development"
+                .to_string(),
+        });
+    }
+
+    validate_local_oidc_endpoint(
+        ENV_GOOGLE_OIDC_DISCOVERY_URL,
+        &config.google_oidc_discovery_url,
+    )?;
+    validate_local_oidc_endpoint(
+        ENV_GOOGLE_OAUTH_USERINFO_URL,
+        &config.google_oauth_userinfo_url,
+    )?;
+    Ok(())
+}
+
+fn validate_local_oidc_endpoint(var: &'static str, value: &str) -> Result<(), ConfigError> {
+    let parsed = reqwest::Url::parse(value.trim()).map_err(|error| ConfigError::InvalidValue {
+        var,
+        reason: format!("must be a valid local HTTP URL: {error}"),
+    })?;
+
+    if parsed.scheme() != "http" {
+        return Err(ConfigError::InvalidValue {
+            var,
+            reason: "development OIDC overrides must use HTTP on a local provider host".to_string(),
+        });
+    }
+
+    let host = parsed.host_str().unwrap_or_default();
+    if !is_local_oidc_host(host) {
+        return Err(ConfigError::InvalidValue {
+            var,
+            reason: "development OIDC overrides must use localhost, a loopback address, or the Podman host gateway"
+                .to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn is_local_oidc_host(host: &str) -> bool {
+    use std::net::IpAddr;
+
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return address.is_loopback();
+    }
+
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized == "host.containers.internal"
+        || normalized == "host.docker.internal"
+        || normalized == "local-oauth-provider"
+}
+
+fn validate_production_google_oauth(config: &AppConfig) -> Result<(), ConfigError> {
+    if !config.google_oauth_enabled {
+        return Ok(());
+    }
+
+    if config.google_client_id.trim().is_empty() {
+        return Err(ConfigError::InvalidValue {
+            var: ENV_GOOGLE_CLIENT_ID,
+            reason: "must be non-empty after trimming when GOOGLE_OAUTH_ENABLED=true".to_string(),
+        });
+    }
+    if config.google_client_secret.trim().is_empty() {
+        return Err(ConfigError::InvalidValue {
+            var: ENV_GOOGLE_CLIENT_SECRET,
+            reason: "must be non-empty after trimming when GOOGLE_OAUTH_ENABLED=true".to_string(),
+        });
+    }
+
+    let redirect_url = config.google_oauth_redirect_url.trim();
+    if redirect_url.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            reason: "must be non-empty when GOOGLE_OAUTH_ENABLED=true".to_string(),
+        });
+    }
+
+    let parsed_url =
+        reqwest::Url::parse(redirect_url).map_err(|error| ConfigError::InvalidValue {
+            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            reason: format!("must be a valid HTTPS URL: {error}"),
+        })?;
+
+    if parsed_url.scheme() != "https" {
+        return Err(ConfigError::InvalidValue {
+            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            reason: "must use HTTPS in production".to_string(),
+        });
+    }
+
+    let host = parsed_url
+        .host_str()
+        .ok_or_else(|| ConfigError::InvalidValue {
+            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            reason: "must include a public hostname in production".to_string(),
+        })?;
+
+    if is_development_hostname(host) {
+        return Err(ConfigError::InvalidValue {
+            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            reason:
+                "must not use a localhost, loopback, private, or development hostname in production"
+                    .to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+fn is_development_hostname(host: &str) -> bool {
+    use std::net::IpAddr;
+
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return match address {
+            IpAddr::V4(address) => {
+                address.is_loopback()
+                    || address.is_private()
+                    || address.is_link_local()
+                    || address.is_unspecified()
+            }
+            IpAddr::V6(address) => {
+                address.is_loopback()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+                    || address.is_unspecified()
+            }
+        };
+    }
+
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "local"
+        || host.ends_with(".local")
+        || host == "dev"
+        || host.starts_with("dev.")
+        || host.ends_with(".dev")
+        || host == "development"
+        || host.starts_with("development.")
+        || host.ends_with(".development")
+        || host == "test"
+        || host.ends_with(".test")
+}
+
 /// Reads `EMAIL_PROVIDER`, normalizing case and surrounding whitespace
 /// and rejecting unknown values so a typo fails fast at boot instead of
 /// silently disabling (or enabling) delivery.
@@ -768,6 +1095,34 @@ mod tests {
         let result = read_u64("__TEST_REDIS_BAD_NUM", 2000);
         std::env::remove_var("__TEST_REDIS_BAD_NUM");
         assert!(result.is_err());
+    }
+
+    // ── Email-verification cutover config parsing ─────────────────
+
+    #[test]
+    fn email_verification_cutover_parses_as_utc() {
+        std::env::set_var("__TEST_EMAIL_VERIFICATION_CUTOVER", "2030-01-01T00:00:00Z");
+        let result = read_optional_utc_datetime("__TEST_EMAIL_VERIFICATION_CUTOVER");
+        std::env::remove_var("__TEST_EMAIL_VERIFICATION_CUTOVER");
+
+        assert_eq!(
+            result.unwrap().unwrap(),
+            DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn email_verification_cutover_rejects_non_utc_offsets() {
+        std::env::set_var(
+            "__TEST_EMAIL_VERIFICATION_CUTOVER_OFFSET",
+            "2030-01-01T01:00:00+01:00",
+        );
+        let result = read_optional_utc_datetime("__TEST_EMAIL_VERIFICATION_CUTOVER_OFFSET");
+        std::env::remove_var("__TEST_EMAIL_VERIFICATION_CUTOVER_OFFSET");
+
+        assert!(matches!(result, Err(ConfigError::InvalidValue { .. })));
     }
 
     // ── Turnstile config parsing ──────────────────────────────────
@@ -990,7 +1345,14 @@ mod tests {
             api_source_fingerprint: "b".repeat(64),
             totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string(),
+            email_verification_hex_cutover_at: Some(
+                DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
             client_ip: ClientIpConfig::trusted_header(vec![IpCidr::parse("10.0.0.0/8").unwrap()]),
+            openapi_enabled: false,
+            openapi_swagger_ui_enabled: false,
             ..AppConfig::default()
         }
     }
@@ -1008,6 +1370,106 @@ mod tests {
         let config = valid_production_config();
 
         assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn development_accepts_loopback_oidc_provider_overrides() {
+        let mut config = AppConfig::default();
+        config.google_oidc_discovery_url =
+            "http://host.containers.internal:3900/.well-known/openid-configuration".into();
+        config.google_oauth_userinfo_url = "http://host.containers.internal:3900/userinfo".into();
+
+        assert!(validate_oidc_endpoint_overrides(&config).is_ok());
+    }
+
+    #[test]
+    fn staging_rejects_local_oidc_provider_overrides() {
+        let mut config = AppConfig::default();
+        config.app_env = "staging".into();
+        config.google_oidc_discovery_url =
+            "http://localhost:3900/.well-known/openid-configuration".into();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_OIDC_DISCOVERY_URL);
+    }
+
+    #[test]
+    fn production_rejects_oidc_provider_override_even_when_google_is_disabled() {
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = false;
+        config.google_oauth_userinfo_url = "http://localhost:3900/userinfo".into();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_OAUTH_USERINFO_URL);
+    }
+
+    #[test]
+    fn app_env_loader_accepts_only_documented_names() {
+        let _guard = AuthClientIpEnvironmentGuard::acquire();
+
+        for value in ["development", "staging", "production"] {
+            std::env::set_var(ENV_APP_ENV, value);
+            assert_eq!(read_app_env().unwrap(), value);
+        }
+
+        for value in ["qa", " production ", ""] {
+            std::env::set_var(ENV_APP_ENV, value);
+            assert_invalid_value_for_app_env(read_app_env());
+        }
+    }
+
+    fn assert_invalid_value_for_app_env(result: Result<String, ConfigError>) {
+        assert!(matches!(
+            result,
+            Err(ConfigError::InvalidValue { var, .. }) if var == ENV_APP_ENV
+        ));
+    }
+
+    #[test]
+    fn production_rejects_unknown_app_environment() {
+        let mut config = valid_production_config();
+        config.app_env = "qa".to_string();
+
+        assert_invalid_value_for(config, ENV_APP_ENV);
+    }
+
+    #[test]
+    fn production_rejects_whitespace_app_environment() {
+        let mut config = valid_production_config();
+        config.app_env = " production ".to_string();
+
+        assert_invalid_value_for(config, ENV_APP_ENV);
+    }
+
+    #[test]
+    fn production_rejects_openapi_when_enabled() {
+        let mut config = valid_production_config();
+        config.openapi_enabled = true;
+
+        assert_invalid_value_for(config, ENV_OPENAPI_ENABLED);
+    }
+
+    #[test]
+    fn production_rejects_swagger_ui_when_enabled() {
+        let mut config = valid_production_config();
+        config.openapi_swagger_ui_enabled = true;
+
+        assert_invalid_value_for(config, ENV_OPENAPI_SWAGGER_UI_ENABLED);
+    }
+
+    #[test]
+    fn production_accepts_disabled_openapi_and_swagger_ui() {
+        let config = valid_production_config();
+
+        assert!(!config.openapi_enabled);
+        assert!(!config.openapi_swagger_ui_enabled);
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_requires_email_verification_cutover() {
+        let mut config = valid_production_config();
+        config.email_verification_hex_cutover_at = None;
+
+        assert_invalid_value_for(config, ENV_EMAIL_VERIFICATION_HEX_CUTOVER_AT);
     }
 
     #[test]
@@ -1117,10 +1579,112 @@ mod tests {
     }
 
     #[test]
-    fn production_turnstile_accepts_arbitrary_nonempty_value() {
+    fn production_turnstile_rejects_unapproved_nonempty_value() {
         let mut config = valid_production_config();
         config.turnstile_enabled = true;
         config.turnstile_secret_key = "arbitrary-test-value".to_string();
+        config.turnstile_verify_url = "https://example.com/siteverify".to_string();
+
+        assert_invalid_value_for(config, ENV_TURNSTILE_VERIFY_URL);
+    }
+
+    #[test]
+    fn production_turnstile_rejects_insecure_endpoint() {
+        let mut config = valid_production_config();
+        config.turnstile_enabled = true;
+        config.turnstile_secret_key = "arbitrary-test-value".to_string();
+        config.turnstile_verify_url =
+            "http://challenges.cloudflare.com/turnstile/v0/siteverify".to_string();
+
+        assert_invalid_value_for(config, ENV_TURNSTILE_VERIFY_URL);
+    }
+
+    #[test]
+    fn production_turnstile_accepts_approved_endpoint() {
+        let mut config = valid_production_config();
+        config.turnstile_enabled = true;
+        config.turnstile_secret_key = "arbitrary-test-value".to_string();
+
+        assert_eq!(config.turnstile_verify_url, DEFAULT_TURNSTILE_VERIFY_URL);
+        assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_google_oauth_rejects_empty_credentials() {
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_oauth_redirect_url =
+            "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_CLIENT_ID);
+
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_client_id = "google-client-id".to_string();
+        config.google_oauth_redirect_url =
+            "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_CLIENT_SECRET);
+    }
+
+    #[test]
+    fn production_google_oauth_rejects_whitespace_credentials() {
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_client_id = "  \t".to_string();
+        config.google_client_secret = "google-client-secret".to_string();
+        config.google_oauth_redirect_url =
+            "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_CLIENT_ID);
+
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_client_id = "google-client-id".to_string();
+        config.google_client_secret = "  \t".to_string();
+        config.google_oauth_redirect_url =
+            "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_CLIENT_SECRET);
+    }
+
+    #[test]
+    fn production_google_oauth_rejects_empty_redirect() {
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_client_id = "google-client-id".to_string();
+        config.google_client_secret = "google-client-secret".to_string();
+        config.google_oauth_redirect_url = "  \t".to_string();
+
+        assert_invalid_value_for(config, ENV_GOOGLE_OAUTH_REDIRECT_URL);
+    }
+
+    #[test]
+    fn production_google_oauth_rejects_localhost_and_non_https_redirects() {
+        for redirect_url in [
+            "http://app.example.com/api/bff/auth/oauth/google/callback",
+            "https://localhost/api/bff/auth/oauth/google/callback",
+            "https://127.0.0.1/api/bff/auth/oauth/google/callback",
+            "https://dev.example.com/api/bff/auth/oauth/google/callback",
+        ] {
+            let mut config = valid_production_config();
+            config.google_oauth_enabled = true;
+            config.google_client_id = "google-client-id".to_string();
+            config.google_client_secret = "google-client-secret".to_string();
+            config.google_oauth_redirect_url = redirect_url.to_string();
+
+            assert_invalid_value_for(config, ENV_GOOGLE_OAUTH_REDIRECT_URL);
+        }
+    }
+
+    #[test]
+    fn production_google_oauth_accepts_valid_https_redirect() {
+        let mut config = valid_production_config();
+        config.google_oauth_enabled = true;
+        config.google_client_id = "google-client-id".to_string();
+        config.google_client_secret = "google-client-secret".to_string();
+        config.google_oauth_redirect_url =
+            "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
 
         assert!(config.validate_production().is_ok());
     }

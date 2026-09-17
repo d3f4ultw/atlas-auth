@@ -71,6 +71,8 @@ export interface AuthSession {
   id: string
   email: string
   name?: string | null
+  firstName?: string | null
+  lastName?: string | null
   accessToken: string
   refreshToken: string
 }
@@ -79,6 +81,8 @@ export interface AuthJwtUser {
   id: string
   email: string
   name?: string | null
+  firstName?: string | null
+  lastName?: string | null
 }
 
 export interface AuthJwtTokens {
@@ -110,6 +114,8 @@ export async function requireSession(event: H3Event): Promise<AuthSession> {
     id: user.id,
     email: user.email,
     name: user.name,
+    firstName: user.firstName,
+    lastName: user.lastName,
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
   }

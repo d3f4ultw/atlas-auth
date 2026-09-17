@@ -24,6 +24,13 @@ interface ChallengeBootstrapResponse {
 }
 
 const code = ref('')
+const AUTHENTICATOR_CODE_LENGTH = 6
+const authenticatorDigits = ref<string[]>(Array.from({ length: AUTHENTICATOR_CODE_LENGTH }, () => ''))
+const authenticatorInputs = ref<Array<HTMLInputElement | null>>([])
+const activeAuthenticatorCodeIndex = ref(0)
+const isAuthenticatorCodeInputFocused = ref(false)
+let authenticatorCodeEditRevision = 0
+let lastAutoAttemptedAuthenticatorCodeRevision = -1
 const bootstrapState = ref<ChallengeBootstrapState>('checking')
 const codeInput = ref<{ inputRef: HTMLInputElement | null } | null>(null)
 const isLoading = ref(false)
@@ -62,6 +69,148 @@ function setCode(value: string | number | null | undefined) {
   isActiveCodeInvalid.value = false
 }
 
+function assignAuthenticatorInputRef(element: unknown, index: number): void {
+  authenticatorInputs.value[index] = element instanceof HTMLInputElement ? element : null
+}
+
+function updateAuthenticatorDigits(nextDigits: readonly string[]): void {
+  const normalizedDigits = Array.from(
+    { length: AUTHENTICATOR_CODE_LENGTH },
+    (_, index) => String(nextDigits[index] ?? '').replace(/\D/g, '').slice(0, 1),
+  )
+  const changed = normalizedDigits.some((digit, index) => digit !== authenticatorDigits.value[index])
+
+  if (changed) {
+    authenticatorDigits.value = normalizedDigits
+    code.value = normalizedDigits.join('')
+    authenticatorCodeEditRevision += 1
+  }
+
+  isActiveCodeInvalid.value = false
+}
+
+function setAuthenticatorDigitsAt(index: number, value: string): number {
+  const digits = value.replace(/\D/g, '')
+    .slice(0, AUTHENTICATOR_CODE_LENGTH - index)
+    .split('')
+  const nextDigits = [...authenticatorDigits.value]
+
+  if (digits.length === 0) {
+    nextDigits[index] = ''
+  }
+  else {
+    digits.forEach((digit, offset) => {
+      nextDigits[index + offset] = digit
+    })
+  }
+
+  updateAuthenticatorDigits(nextDigits)
+  return digits.length
+}
+
+function focusAuthenticatorInput(index = activeAuthenticatorCodeIndex.value): void {
+  const nextIndex = Math.min(Math.max(index, 0), AUTHENTICATOR_CODE_LENGTH - 1)
+  activeAuthenticatorCodeIndex.value = nextIndex
+
+  nextTick(() => {
+    const input = authenticatorInputs.value[nextIndex]
+    if (!input) return
+    input.focus()
+    input.select()
+  })
+}
+
+function handleAuthenticatorInput(event: Event, index: number): void {
+  const input = event.currentTarget as HTMLInputElement
+  const insertedLength = setAuthenticatorDigitsAt(index, input.value)
+  input.value = authenticatorDigits.value[index] ?? ''
+
+  if (insertedLength > 0) {
+    focusAuthenticatorInput(Math.min(index + insertedLength, AUTHENTICATOR_CODE_LENGTH - 1))
+  }
+}
+
+function handleAuthenticatorInputFocus(index: number): void {
+  isAuthenticatorCodeInputFocused.value = true
+  activeAuthenticatorCodeIndex.value = index
+
+  nextTick(() => {
+    authenticatorInputs.value[index]?.select()
+  })
+}
+
+function handleAuthenticatorInputBlur(): void {
+  isAuthenticatorCodeInputFocused.value = false
+}
+
+function handleAuthenticatorInputClick(index: number): void {
+  activeAuthenticatorCodeIndex.value = index
+  authenticatorInputs.value[index]?.select()
+}
+
+function preventAuthenticatorKey(event: KeyboardEvent, index: number): void {
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End') {
+    event.preventDefault()
+    const nextIndex = event.key === 'ArrowLeft'
+      ? index - 1
+      : event.key === 'ArrowRight'
+        ? index + 1
+        : event.key === 'Home'
+          ? 0
+          : AUTHENTICATOR_CODE_LENGTH - 1
+    focusAuthenticatorInput(nextIndex)
+    return
+  }
+
+  if (event.key === 'Backspace') {
+    event.preventDefault()
+    if (authenticatorDigits.value[index]) {
+      updateAuthenticatorDigitsAt(index, '')
+    }
+    else if (index > 0) {
+      updateAuthenticatorDigitsAt(index - 1, '')
+      focusAuthenticatorInput(index - 1)
+    }
+    return
+  }
+
+  if (event.key === 'Delete') {
+    event.preventDefault()
+    updateAuthenticatorDigitsAt(index, '')
+    return
+  }
+
+  if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
+  if (!/\d/.test(event.key)) {
+    event.preventDefault()
+    return
+  }
+
+  event.preventDefault()
+  updateAuthenticatorDigitsAt(index, event.key)
+  focusAuthenticatorInput(Math.min(index + 1, AUTHENTICATOR_CODE_LENGTH - 1))
+}
+
+function updateAuthenticatorDigitsAt(index: number, value: string): void {
+  const nextDigits = [...authenticatorDigits.value]
+  nextDigits[index] = value
+  updateAuthenticatorDigits(nextDigits)
+}
+
+function handleAuthenticatorPaste(event: ClipboardEvent, index: number): void {
+  const pastedCode = event.clipboardData?.getData('text') ?? ''
+  if (!pastedCode) {
+    event.preventDefault()
+    return
+  }
+
+  event.preventDefault()
+  const insertedLength = setAuthenticatorDigitsAt(index, pastedCode)
+  if (insertedLength > 0) {
+    focusAuthenticatorInput(Math.min(index + insertedLength, AUTHENTICATOR_CODE_LENGTH - 1))
+  }
+}
+
 function preventInvalidKey(event: KeyboardEvent) {
   if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
   const allowedPattern = isAuthenticatorMode.value ? /\d/ : /[a-zA-Z0-9]/
@@ -73,11 +222,19 @@ function switchChallengeMode(mode: ChallengeMode): void {
 
   challengeMode.value = mode
   code.value = ''
+  updateAuthenticatorDigits(Array.from({ length: AUTHENTICATOR_CODE_LENGTH }, () => ''))
+  authenticatorCodeEditRevision += 1
+  lastAutoAttemptedAuthenticatorCodeRevision = -1
   errorMessage.value = null
   isActiveCodeInvalid.value = false
 
   nextTick(() => {
-    codeInput.value?.inputRef?.focus()
+    if (isAuthenticatorMode.value) {
+      focusAuthenticatorInput()
+    }
+    else {
+      codeInput.value?.inputRef?.focus()
+    }
   })
 }
 
@@ -85,6 +242,15 @@ function hasValidCode(): boolean {
   return isAuthenticatorMode.value
     ? /^\d{6}$/.test(code.value)
     : /^[a-zA-Z0-9]{10}$/.test(code.value)
+}
+
+function focusActiveCodeInput(): void {
+  if (isAuthenticatorMode.value) {
+    focusAuthenticatorInput()
+  }
+  else {
+    codeInput.value?.inputRef?.focus()
+  }
 }
 
 function getErrorMessage(response: Verify2faResponse): string {
@@ -234,9 +400,7 @@ async function onSubmit() {
     errorMessage.value = getErrorMessage(response)
 
     // Keep the input focused so the user can retry on INVALID_CODE.
-    nextTick(() => {
-      codeInput.value?.inputRef?.focus()
-    })
+    nextTick(focusActiveCodeInput)
   }
   catch (error) {
     isCompleting.value = false
@@ -253,6 +417,24 @@ async function onSubmit() {
     isLoading.value = false
   }
 }
+
+watch(
+  authenticatorDigits,
+  () => {
+    if (
+      !isAuthenticatorMode.value
+      || bootstrapState.value !== 'valid'
+      || !hasValidCode()
+      || isLoading.value
+      || isCompleting.value
+      || lastAutoAttemptedAuthenticatorCodeRevision === authenticatorCodeEditRevision
+    ) return
+
+    lastAutoAttemptedAuthenticatorCodeRevision = authenticatorCodeEditRevision
+    void onSubmit()
+  },
+  { deep: true },
+)
 </script>
 
 <template>
@@ -352,28 +534,68 @@ async function onSubmit() {
 
       <form class="mt-6 flex flex-col gap-5" @submit.prevent="onSubmit">
         <div class="flex flex-col gap-2">
-          <label :for="isAuthenticatorMode ? 'totp-code' : 'recovery-code'" class="text-sm font-medium text-foreground">
+          <label id="totp-code-label" :for="isAuthenticatorMode ? 'totp-code-1' : 'recovery-code'" class="text-sm font-medium text-foreground">
             {{ isAuthenticatorMode
               ? $t('auth.twoFactorChallenge.authenticator.label')
               : $t('auth.twoFactorChallenge.recovery.label') }}
           </label>
+          <div
+            v-if="isAuthenticatorMode"
+            class="code-entry flex min-h-14 w-full min-w-0 items-center justify-center rounded-[var(--radius-control)] px-2"
+            role="group"
+            aria-labelledby="totp-code-label"
+          >
+            <div class="flex min-w-0 justify-center gap-1 sm:gap-1.5">
+              <input
+                v-for="index in AUTHENTICATOR_CODE_LENGTH"
+                :key="`totp-code-box-${index}`"
+                :id="`totp-code-${index}`"
+                :ref="element => assignAuthenticatorInputRef(element, index - 1)"
+                :value="authenticatorDigits[index - 1]"
+                :aria-label="`${$t('auth.twoFactorChallenge.authenticator.label')} ${index} of ${AUTHENTICATOR_CODE_LENGTH}`"
+                :aria-invalid="isActiveCodeInvalid || undefined"
+                :aria-describedby="activeErrorId ?? undefined"
+                class="code-box flex h-12 w-10 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-border bg-surface text-base font-semibold text-foreground sm:w-11 sm:text-lg"
+                :class="{
+                  'me-1 sm:me-2': index === 3,
+                  'code-box-active': isAuthenticatorCodeInputFocused && activeAuthenticatorCodeIndex === index - 1,
+                  'code-box-invalid': isActiveCodeInvalid && isAuthenticatorCodeInputFocused && activeAuthenticatorCodeIndex === index - 1,
+                }"
+                type="text"
+                inputmode="numeric"
+                pattern="[0-9]"
+                maxlength="1"
+                :name="index === 1 ? 'code' : `code-digit-${index}`"
+                :autocomplete="index === 1 ? 'one-time-code' : 'off'"
+                autocapitalize="none"
+                spellcheck="false"
+                required
+                :disabled="isLoading || isCompleting"
+                @input="handleAuthenticatorInput($event, index - 1)"
+                @focus="handleAuthenticatorInputFocus(index - 1)"
+                @blur="handleAuthenticatorInputBlur"
+                @click="handleAuthenticatorInputClick(index - 1)"
+                @paste="handleAuthenticatorPaste($event, index - 1)"
+                @keydown="preventAuthenticatorKey($event, index - 1)"
+              >
+            </div>
+          </div>
           <UInput
-            :id="isAuthenticatorMode ? 'totp-code' : 'recovery-code'"
+            v-else
+            id="recovery-code"
             ref="codeInput"
             :model-value="code"
             type="text"
-            :inputmode="isAuthenticatorMode ? 'numeric' : 'text'"
-            :pattern="isAuthenticatorMode ? '[0-9]*' : '[A-Za-z0-9]*'"
-            :maxlength="isAuthenticatorMode ? 6 : 10"
+            inputmode="text"
+            pattern="[A-Za-z0-9]*"
+            maxlength="10"
             name="code"
-            :placeholder="isAuthenticatorMode
-              ? $t('auth.twoFactorChallenge.authenticator.placeholder')
-              : $t('auth.twoFactorChallenge.recovery.placeholder')"
+            :placeholder="$t('auth.twoFactorChallenge.recovery.placeholder')"
             autocomplete="one-time-code"
             spellcheck="false"
             required
             size="xl"
-            :class="isAuthenticatorMode ? 'challenge-code' : 'recovery-code'"
+            class="recovery-code"
             :disabled="isLoading || isCompleting"
             :aria-invalid="isActiveCodeInvalid || undefined"
             :aria-describedby="activeErrorId ?? undefined"
@@ -419,13 +641,39 @@ async function onSubmit() {
 </template>
 
 <style scoped>
-.challenge-code :deep(input) {
+.code-entry {
+  background: var(--color-background);
+}
+
+.code-box {
+  cursor: text;
+  outline: none;
   text-align: center;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
   font-size: 1.125rem;
   font-weight: 600;
-  letter-spacing: 0.35em;
-  text-indent: 0.35em;
+}
+
+.code-box:disabled {
+  cursor: not-allowed;
+}
+
+.code-box:focus-visible,
+.code-box-active {
+  border-color: var(--color-link-focus) !important;
+  background-color: var(--color-surface-hover) !important;
+  box-shadow: none !important;
+  outline: 2px solid var(--color-link-focus) !important;
+  outline-offset: 0;
+}
+
+.code-box-invalid {
+  border-color: var(--color-error) !important;
+}
+
+.code-box-active.code-box-invalid {
+  outline: 2px solid var(--color-error) !important;
+  outline-offset: 0;
 }
 
 .recovery-code :deep(input) {

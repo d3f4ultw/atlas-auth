@@ -15,6 +15,7 @@
 //! migrations live under `apps/api/migrations/` and are applied with
 //! `sqlx migrate run` once a running Postgres instance is available.
 
+pub mod migrate;
 pub mod pool;
 pub mod tx;
 

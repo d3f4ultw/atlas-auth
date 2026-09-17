@@ -56,10 +56,10 @@
   --color-border-input: oklch(0.35 0.006 286);
   --color-card-ring: var(--color-border);
   --color-card: var(--color-card-ring);
-  --color-border-focus: var(--color-accent);
+  --color-border-focus: var(--color-link-focus);
   --color-input-bg: var(--color-sunken);
   --color-input-border: var(--color-border-input);
-  --color-input-focus: var(--color-border-focus);
+  --color-input-focus: var(--color-link-focus);
   --color-input-hover: oklch(0.45 0.006 286);
 
   /* ─── Status and interaction roles ─────────────────── */
@@ -73,7 +73,7 @@
   --color-error-foreground: var(--color-error);
   --color-error-soft: oklch(0.25 0.10 25);
   --color-error-border: #c93a42;
-  --color-focus: var(--color-accent);
+  --color-focus: var(--color-link-focus);
   --color-backdrop: rgb(0 0 0 / 0.75);
   --color-navigation-surface: var(--color-background);
   --color-navigation-border: #303038;
@@ -134,9 +134,9 @@
   --color-foreground-disabled: #8B96A2;
   --color-on-accent: #FFFFFF;
   --color-on-secondary: #111827;
-  --color-link: #BE123C;
-  --color-link-hover: #9F1239;
-  --color-link-focus: #BE123C;
+  --color-link: var(--color-link-focus);
+  --color-link-hover: color-mix(in oklch, var(--color-link-focus) 82%, var(--color-foreground) 18%);
+  --color-link-focus: #60a5fa;
 
   --color-accent: #BE123C;
   --color-accent-hover: #9F1239;
@@ -150,21 +150,21 @@
   --color-secondary-foreground: #111827;
   --color-secondary-border: #DEE3E8;
   --color-secondary-border-hover: #DCE1E7;
-  --color-auth-primary: #BE123C;
-  --color-auth-primary-hover: #9F1239;
-  --color-auth-primary-active: #881337;
+  --color-auth-primary: var(--color-link-focus);
+  --color-auth-primary-hover: color-mix(in oklch, var(--color-link-focus) 88%, var(--color-foreground) 12%);
+  --color-auth-primary-active: color-mix(in oklch, var(--color-link-focus) 76%, var(--color-foreground) 24%);
   --color-auth-primary-foreground: #FFFFFF;
-  --color-auth-primary-focus-offset: #EEF1F4;
-  --color-auth-primary-focus: #BE123C;
+  --color-auth-primary-focus-offset: var(--color-background);
+  --color-auth-primary-focus: var(--color-link-focus);
 
   --color-border: #DEE3E8;
   --color-border-subtle: #DEE3E8;
   --color-border-input: #C5CDD6;
   --color-card-ring: #CBD3DC;
-  --color-border-focus: #BE123C;
+  --color-border-focus: var(--color-link-focus);
   --color-input-bg: #ECEFF2;
   --color-input-border: #C5CDD6;
-  --color-input-focus: #BE123C;
+  --color-input-focus: var(--color-link-focus);
   --color-input-hover: color-mix(in oklch, #C5CDD6 72%, #BE123C 28%);
 
   --color-success: #15803D;
@@ -177,7 +177,7 @@
   --color-error-foreground: #B42318;
   --color-error-soft: #FEE4E2;
   --color-error-border: #B42318;
-  --color-focus: #BE123C;
+  --color-focus: var(--color-link-focus);
   --color-backdrop: rgb(15 23 42 / 0.46);
   --color-navigation-surface: var(--color-surface);
   --color-navigation-border: var(--color-border-subtle);
@@ -197,14 +197,14 @@
   --color-dashboard-email-text: #1F2937;
   --color-qr-frame: var(--color-sunken);
   --color-modal-surface: var(--color-overlay);
-  --color-profile-active: var(--color-accent);
+  --color-profile-active: var(--color-foreground);
 
   --shadow-card: 0 1px 2px rgb(15 23 42 / 0.06);
   --shadow-card-hover: 0 4px 12px rgb(15 23 42 / 0.04),
                        0 1px 2px rgb(15 23 42 / 0.06);
   --shadow-elevated: var(--shadow-card-hover);
   --shadow-cta: 0 1px 2px rgb(15 23 42 / 0.10),
-                0 4px 12px rgb(190 18 60 / 0.18);
+                0 4px 12px color-mix(in srgb, var(--color-link-focus) 18%, transparent);
 }
 
 /* The application token family is also the Nuxt UI semantic contract.
@@ -225,7 +225,7 @@
   --ui-border-muted: var(--color-border-subtle);
   --ui-border-accented: var(--color-border-input);
   --ui-border-inverted: var(--color-foreground);
-  --ui-primary: var(--color-accent) !important;
+  --ui-primary: var(--color-link-focus) !important;
   --ui-success: var(--color-success-foreground) !important;
   --ui-warning: var(--color-warning-foreground) !important;
   --ui-error: var(--color-error-foreground) !important;

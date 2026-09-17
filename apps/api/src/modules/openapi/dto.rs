@@ -109,6 +109,24 @@ pub struct TwoFactorConfirmApiResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthStartApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthStartResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthPasswordApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthPasswordResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthFinalizeApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthFinalizeResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TwoFactorChallengeVerifyApiResponse {
     pub data: crate::modules::auth::dto::LoginResponse,
     pub status: String,

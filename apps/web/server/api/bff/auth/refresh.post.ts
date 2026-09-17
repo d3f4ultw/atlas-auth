@@ -1,8 +1,7 @@
 import { AuthErrorCode } from '~/server/utils/auth-client'
 import { clearBffSession, requireSession, type AuthSession } from '~/server/utils/authserver'
-import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
-import { coordinateRefresh } from '~/server/utils/refresh-coordinator'
+import { refreshSessionAndFinalize } from '~/server/utils/withTokenRefresh'
 
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
@@ -15,12 +14,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const tokens = await coordinateRefresh(event, session)
-
-    await finalizeBffSession(event, { id: session.id, email: session.email, name: session.name }, tokens, {
-      operation: 'refresh',
-      compensation: 'none',
-    })
+    await refreshSessionAndFinalize(event, session)
     return { status: 'ok' }
   } catch (err) {
     const statusMessage = getH3ErrorMessage(err)

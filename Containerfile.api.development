@@ -8,10 +8,12 @@ RUN apt-get update \
         curl \
         libssl-dev \
         pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add rustfmt --toolchain 1.97.1-x86_64-unknown-linux-gnu \
+    && cargo install cargo-watch --locked
 
 WORKDIR /workspace/apps/api
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "cargo run --bin api-db-migrate && cargo run --bin api"]
+CMD ["sh", "-c", "cargo run --bin api-db-migrate && cargo watch --poll -x 'run --bin api'"]

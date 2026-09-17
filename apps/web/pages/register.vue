@@ -10,7 +10,8 @@ const { register } = useWebAuth()
 const runtimeConfig = useRuntimeConfig()
 const { t } = useI18n()
 
-const name = ref('')
+const firstName = ref('')
+const lastName = ref('')
 const email = ref('')
 const password = ref('')
 const showPassword = ref(false)
@@ -21,6 +22,12 @@ const turnstileToken = ref('')
 const turnstileRef = ref<{ reset: () => void } | null>(null)
 const hasMinimumPasswordLength = computed(() => password.value.length >= 8)
 const hasUppercasePasswordLetter = computed(() => /[A-Z]/.test(password.value))
+const hasValidNamePart = (value: string) => {
+  const trimmed = value.trim()
+  return trimmed.length > 0 && Array.from(trimmed).length <= 100
+}
+const hasValidFirstName = computed(() => hasValidNamePart(firstName.value))
+const hasValidLastName = computed(() => hasValidNamePart(lastName.value))
 const isTurnstileEnabled = computed(() => Boolean(runtimeConfig.public.turnstileSiteKey))
 const isAppMounted = ref(false)
 
@@ -31,7 +38,9 @@ onMounted(() => {
 })
 
 const canRegister = computed(() =>
-  /^\S+@\S+$/.test(email.value)
+  hasValidFirstName.value
+  && hasValidLastName.value
+  && /^\S+@\S+$/.test(email.value)
   && hasMinimumPasswordLength.value
   && hasUppercasePasswordLetter.value
   && (!isTurnstileEnabled.value || turnstileToken.value.length > 0),
@@ -113,12 +122,13 @@ async function onSubmit() {
   isLoading.value = true
 
   try {
-    const response = await register(email.value, password.value, name.value || undefined, turnstileToken.value || undefined)
-
-    if (response.requiresEmailVerification === true) {
-      await navigateTo('/email-verification/challenge?codeSent=1')
-      return
-    }
+    const response = await register(
+      firstName.value,
+      lastName.value,
+      email.value,
+      password.value,
+      turnstileToken.value || undefined,
+    )
 
     if (response.status === 'ok') {
       await navigateTo('/login?registered=1')
@@ -202,20 +212,38 @@ async function onSubmit() {
       </div>
 
       <form :class="isAppMounted && showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
-        <div class="flex flex-col gap-2">
-          <label for="register-name" class="text-sm font-medium text-foreground">
-            {{ $t('auth.register.name') }}
-          </label>
-          <UInput
-            id="register-name"
-            v-model="name"
-            type="text"
-            name="name"
-            :placeholder="$t('auth.register.namePlaceholder')"
-            autocomplete="name"
-            :disabled="isLoading || isGoogleOAuthRedirecting"
-            size="xl"
-          />
+        <div class="grid grid-cols-1 gap-5 sm:grid-cols-2">
+          <div class="flex flex-col gap-2">
+            <label for="register-first-name" class="text-sm font-medium text-foreground">
+              {{ $t('auth.register.firstName') }}
+            </label>
+            <UInput
+              id="register-first-name"
+              v-model="firstName"
+              type="text"
+              name="firstName"
+              autocomplete="given-name"
+              required
+              :disabled="isLoading || isGoogleOAuthRedirecting"
+              size="xl"
+            />
+          </div>
+
+          <div class="flex flex-col gap-2">
+            <label for="register-last-name" class="text-sm font-medium text-foreground">
+              {{ $t('auth.register.lastName') }}
+            </label>
+            <UInput
+              id="register-last-name"
+              v-model="lastName"
+              type="text"
+              name="lastName"
+              autocomplete="family-name"
+              required
+              :disabled="isLoading || isGoogleOAuthRedirecting"
+              size="xl"
+            />
+          </div>
         </div>
 
         <div class="flex flex-col gap-2">
@@ -227,7 +255,6 @@ async function onSubmit() {
             v-model="email"
             type="email"
             name="email"
-            :placeholder="$t('auth.fields.emailPlaceholder')"
             autocomplete="email"
             required
             :disabled="isLoading || isGoogleOAuthRedirecting"
@@ -244,7 +271,6 @@ async function onSubmit() {
             v-model="password"
             :type="showPassword ? 'text' : 'password'"
             name="password"
-            placeholder="••••••••"
             autocomplete="new-password"
             required
             minlength="8"
@@ -285,10 +311,11 @@ async function onSubmit() {
 
       <UButton
         type="submit"
+        color="primary"
         :loading="isLoading"
         :disabled="isLoading || isGoogleOAuthRedirecting || !canRegister"
         block
-        class="btn-cream mt-1"
+        class="btn-auth-blue mt-1"
       >
         {{ $t('auth.register.submit') }}
       </UButton>
