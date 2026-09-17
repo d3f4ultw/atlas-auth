@@ -287,7 +287,7 @@ const skeletonSessionCount = computed(() => Math.max(activeSessions.value.length
 
 <template>
   <div class="mx-auto max-w-none space-y-4">
-    <div class="flex w-full min-w-0 flex-wrap items-center justify-end gap-4 sm:!w-[55rem] !max-w-full !mx-auto">
+    <div class="flex w-full min-w-0 flex-wrap items-center justify-end gap-4 sm:!w-[48rem] !max-w-full !mx-auto">
       <UButton
         color="neutral"
         variant="outline"

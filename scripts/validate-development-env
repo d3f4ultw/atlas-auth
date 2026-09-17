@@ -95,6 +95,15 @@ if (challengeCookie && !/^[A-Za-z0-9._-]+$/.test(challengeCookie)) {
   errors.push('NUXT_AUTH_CHALLENGE_COOKIE_NAME contains unsupported characters')
 }
 
+const sensitiveReauthCookie = requiredValue(
+  web,
+  'NUXT_SENSITIVE_REAUTH_COOKIE_NAME',
+  'sensitive re-auth cookie name',
+)
+if (sensitiveReauthCookie && !/^[A-Za-z0-9._-]+$/.test(sensitiveReauthCookie)) {
+  errors.push('NUXT_SENSITIVE_REAUTH_COOKIE_NAME contains unsupported characters')
+}
+
 requiredValue(api, 'JWT_ACCESS_SECRET', 'JWT access secret')
 requiredValue(web, 'NUXT_SECRET', 'Nuxt/Auth.js secret')
 if (api.EMAIL_PROVIDER === 'smtp') {

@@ -6,11 +6,9 @@
  * this composable exposes only the safe user profile and status shapes.
  */
 
-export interface User {
-  id: string
-  email: string
-  name?: string
-}
+import type { AuthIdentity } from '~/utils/auth-identity'
+
+export type User = AuthIdentity
 
 export interface LoginResponse {
   user?: User
@@ -22,7 +20,6 @@ export interface LoginResponse {
 
 export interface RegisterResponse {
   status?: 'ok'
-  requiresEmailVerification?: boolean
   error?: string
 }
 
@@ -56,13 +53,20 @@ export function useWebAuth() {
     })
   }
 
-  async function register(email: string, password: string, name?: string, turnstileToken?: string): Promise<RegisterResponse> {
+  async function register(
+    firstName: string,
+    lastName: string,
+    email: string,
+    password: string,
+    turnstileToken?: string,
+  ): Promise<RegisterResponse> {
     return $fetch('/api/bff/auth/register', {
       method: 'POST',
       body: {
+        firstName,
+        lastName,
         email,
         password,
-        name,
         ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
       },
     })
@@ -97,11 +101,10 @@ export function useWebAuth() {
   async function changePassword(
     currentPassword: string,
     newPassword: string,
-    totpCode?: string,
   ): Promise<{ status: 'ok' }> {
     return $fetch('/api/bff/auth/change-password', {
       method: 'POST',
-      body: { currentPassword, newPassword, ...(totpCode ? { totpCode } : {}) },
+      body: { currentPassword, newPassword },
     })
   }
 

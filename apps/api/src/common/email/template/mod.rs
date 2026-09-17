@@ -48,8 +48,8 @@
 //! | Variable | Type | Source | Optional | Example |
 //! |----------|------|--------|----------|---------|
 //! | `{user_email}` | `&str` | `UserRow.email` | No | `"user@example.com"` |
-//! | `{user_name_or_fallback}` | `&str` | `UserRow.name` or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
-//! | `{verification_code}` | `&str` | 8-char alphanumeric from `generate_verification_code()` | No | `"AB12cd34"` |
+//! | `{user_name_or_fallback}` | `&str` | Canonical display identity or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
+//! | `{verification_code}` | `&str` | 8-char lowercase hexadecimal from `generate_verification_code()` | No | `"9b4e4bc2"` |
 //! | `{expires_in_minutes}` | `i64` | Hardcoded 15 (from `repository.rs` — the token INSERT uses `NOW() + INTERVAL '15 minutes'`) | No | `15` |
 //! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"Application"` |
 //!
@@ -58,7 +58,7 @@
 //! | Variable | Type | Source | Optional | Example |
 //! |----------|------|--------|----------|---------|
 //! | `{user_email}` | `&str` | `UserRow.email` | No | `"user@example.com"` |
-//! | `{user_name_or_fallback}` | `&str` | `UserRow.name` or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
+//! | `{user_name_or_fallback}` | `&str` | Canonical display identity or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
 //! | `{reset_code}` | `&str` | 8-digit numeric from `generate_reset_code()` | No | `"38472915"` |
 //! | `{expires_in_minutes}` | `i64` | `AppConfig.password_reset_token_ttl_minutes` (default 15) | No | `15` |
 //! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"Application"` |

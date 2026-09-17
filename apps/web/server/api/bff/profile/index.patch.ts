@@ -1,6 +1,7 @@
 import { requireLiveSession } from '~/server/utils/require-live-session'
 import { ensureProfile, query, type AppProfile } from '~/server/utils/web-db'
 import { BffErrorCode, requireOrigin, sendBffError } from '~/server/utils/errors'
+import { displayAuthIdentity } from '~/utils/auth-identity'
 
 const DISPLAY_NAME_MAX = 100
 const BIO_MAX = 500
@@ -94,7 +95,7 @@ export default defineEventHandler(async (event) => {
     )
 
     if (updated.rows.length === 0) {
-      await ensureProfile(session.id, session.name)
+      await ensureProfile(session.id, displayAuthIdentity(session))
       const retried = await query<AppProfile>(
         `UPDATE app_user_profiles
          SET ${sets.join(', ')}

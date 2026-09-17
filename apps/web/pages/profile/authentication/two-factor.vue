@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import QRCode from 'qrcode'
+import type { SensitiveReauthFinalizeResponse } from '~/composables/useTwoFactor'
 
 definePageMeta({
   layout: 'authenticated',
-  middleware: 'auth',
+  middleware: ['auth', 'two-factor-access'],
 })
 
 const {
@@ -16,21 +17,10 @@ const {
 const {
   enrollTwoFactor,
   confirmTwoFactor,
-  disableTwoFactor,
-  regenerateRecoveryCodes,
 } = useTwoFactor()
 
 const { toast, toastClass } = useScopedToast('two-factor')
 const { t, locale } = useI18n()
-
-const { data: meData, pending: mePending } = useAuthMe()
-
-const hasPassword = computed<boolean | null>(() => {
-  if (mePending.value) return null
-
-  const value = meData.value?.user?.has_password
-  return typeof value === 'boolean' ? value : null
-})
 
 // ─── Page state ────────────────────────────────────────────
 
@@ -79,11 +69,6 @@ const setupSteps = computed(() => [
     title: t('profile.authentication.twoFactor.setup.steps.scan.title'),
     description: t('profile.authentication.twoFactor.setup.steps.scan.description'),
     icon: 'i-lucide-scan-qr-code',
-  },
-  {
-    title: t('profile.authentication.twoFactor.setup.steps.verify.title'),
-    description: t('profile.authentication.twoFactor.setup.steps.verify.description'),
-    icon: 'i-lucide-key-round',
   },
 ])
 
@@ -250,87 +235,38 @@ async function copyRecoveryCodes() {
   }
 }
 
-// ─── Disable flow ──────────────────────────────────────────
+// ─── Sensitive action re-authentication ────────────────────
 
-const showDisableModal = ref(false)
-const disableCode = ref('')
-const disablePassword = ref('')
-const disableError = ref<string | null>(null)
-const isDisabling = ref(false)
-type DisableCodeMode = 'authenticator' | 'backup'
-const disableCodeMode = ref<DisableCodeMode>('authenticator')
-const isAuthenticatorDisableMode = computed(() => disableCodeMode.value === 'authenticator')
+type SensitiveAction = 'disableTwoFactor' | 'regenerateRecoveryCodes'
+const showSensitiveReauthModal = ref(false)
+const sensitiveAction = ref<SensitiveAction>('disableTwoFactor')
 
-function normalizeAuthenticatorCode(value: string) {
-  return value.replace(/\D/g, '').slice(0, 6)
+function openSensitiveReauth(action: SensitiveAction): void {
+  sensitiveAction.value = action
+  showSensitiveReauthModal.value = true
 }
 
-function setDisableCode(value: string | number | null | undefined) {
-  const rawValue = String(value ?? '')
-  disableCode.value = isAuthenticatorDisableMode.value
-    ? normalizeAuthenticatorCode(rawValue)
-    : rawValue.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10)
+async function handleSensitiveVisitRequired(): Promise<void> {
+  await navigateTo('/profile/authentication', { replace: true })
 }
 
-function setRegenerateCode(value: string | number | null | undefined) {
-  regenerateCode.value = normalizeAuthenticatorCode(String(value ?? ''))
-}
+async function handleSensitiveReauthCompleted(result: SensitiveReauthFinalizeResponse): Promise<void> {
+  // This page only starts the two management actions. Keep the handler
+  // compatible with the reusable modal's complete response union without
+  // creating a password-update side effect if the component is ever reused.
+  if (result.action === 'access_password_update') return
 
-function preventNonNumericKey(event: KeyboardEvent) {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
-  if (!/\d/.test(event.key)) event.preventDefault()
-}
-
-function preventInvalidDisableCodeKey(event: KeyboardEvent) {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return
-  const allowedPattern = isAuthenticatorDisableMode.value ? /\d/ : /[a-zA-Z0-9]/
-  if (!allowedPattern.test(event.key)) event.preventDefault()
-}
-
-function switchDisableCodeMode(mode: DisableCodeMode): void {
-  if (mode === disableCodeMode.value || isDisabling.value) return
-
-  disableCodeMode.value = mode
-  disableCode.value = ''
-  disableError.value = null
-}
-
-const hasValidDisableCode = computed(() => isAuthenticatorDisableMode.value
-  ? /^\d{6}$/.test(disableCode.value)
-  : /^[a-zA-Z0-9]{10}$/.test(disableCode.value))
-
-const canDisable = computed(() => {
-  if (isDisabling.value || hasPassword.value === null || !hasValidDisableCode.value) {
-    return false
+  if (result.action === 'regenerate_recovery_codes') {
+    clearTwoFactorStatus()
+    recoveryCodes.value = result.recovery_codes ?? []
+    recoveryCodesContext.value = 'regenerate'
+    step.value = 'show_recovery_codes'
+    return
   }
 
-  return hasPassword.value === false || disablePassword.value.length > 0
-})
-
-function openDisableModal() {
-  disableCode.value = ''
-  disablePassword.value = ''
-  disableError.value = null
-  disableCodeMode.value = 'authenticator'
-  showDisableModal.value = true
-}
-
-async function handleDisable() {
-  if (!canDisable.value) return
-
-  const code = disableCode.value.trim()
-  isDisabling.value = true
-  disableError.value = null
+  clearTwoFactorStatus()
+  step.value = 'completing_disable'
   try {
-    await disableTwoFactor({
-      code,
-      password: hasPassword.value ? disablePassword.value : undefined,
-    })
-    showDisableModal.value = false
-    disableCode.value = ''
-    disablePassword.value = ''
-    clearTwoFactorStatus()
-    step.value = 'completing_disable'
     await fetch2faStatus()
     toast.add({
       title: t('profile.authentication.twoFactor.toasts.disabled'),
@@ -339,47 +275,8 @@ async function handleDisable() {
       class: toastClass,
     })
     await navigateTo('/profile/authentication')
-  } catch (err) {
-    if (step.value === 'completing_disable') {
-      step.value = 'not_enrolled'
-      return
-    }
-    disableError.value = getBffErrorMessage(err, 'profile.authentication.twoFactor.errors.disableFailed')
-  } finally {
-    isDisabling.value = false
-  }
-}
-
-// ─── Regenerate recovery codes ─────────────────────────────
-
-const showRegenerateModal = ref(false)
-const regenerateCode = ref('')
-const regenerateError = ref<string | null>(null)
-const isRegenerating = ref(false)
-
-function openRegenerateModal() {
-  regenerateCode.value = ''
-  regenerateError.value = null
-  showRegenerateModal.value = true
-}
-
-async function handleRegenerate() {
-  const code = regenerateCode.value.trim()
-  if (!code) return
-  isRegenerating.value = true
-  regenerateError.value = null
-  try {
-    const data = await regenerateRecoveryCodes(code)
-    clearTwoFactorStatus()
-    recoveryCodes.value = data.recovery_codes
-    recoveryCodesContext.value = 'regenerate'
-    step.value = 'show_recovery_codes'
-    showRegenerateModal.value = false
-    regenerateCode.value = ''
-  } catch (err) {
-    regenerateError.value = getBffErrorMessage(err, 'profile.authentication.twoFactor.errors.invalidCode')
-  } finally {
-    isRegenerating.value = false
+  } catch {
+    step.value = 'not_enrolled'
   }
 }
 
@@ -412,6 +309,7 @@ const BFF_ERROR_MESSAGE_KEYS: Record<string, string> = {
   SESSION_EXPIRED: 'profile.authentication.twoFactor.errors.sessionExpired',
   SESSION_REVOKED: 'profile.authentication.twoFactor.errors.sessionRevoked',
   VALIDATION_ERROR: 'profile.authentication.twoFactor.errors.validation',
+  TWO_FACTOR_VISIT_REQUIRED: 'profile.authentication.twoFactor.errors.visitRequired',
   INVALID_2FA_CODE: 'profile.authentication.twoFactor.errors.invalidCode',
   UPSTREAM_AUTH_ERROR: 'profile.authentication.twoFactor.errors.serviceUnavailable',
   NETWORK_ERROR: 'profile.authentication.twoFactor.errors.network',
@@ -452,7 +350,7 @@ const compactSettingsCardUi = {
 
 const darkHeaderCardUi = {
   header: 'p-0',
-  body: 'px-6 py-4 sm:px-7 sm:py-4',
+  body: 'px-5 py-4 sm:px-6 sm:py-4',
 }
 
 const enrollDate = computed(() => {
@@ -495,46 +393,63 @@ const enrollDate = computed(() => {
 
       <!-- ═══ Loading ═════════════════════════════════════════ -->
       <template v-if="step === 'loading'">
-        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
-          <div class="space-y-6 py-1">
-            <div class="grid gap-6 xl:grid-cols-[minmax(0,1.05fr)_20rem]">
-              <div class="space-y-4">
-                <USkeleton class="h-5 w-48 rounded-md" />
-                <div class="space-y-3">
-                  <USkeleton class="h-16 w-full rounded-xl" />
-                  <USkeleton class="h-16 w-full rounded-xl" />
-                  <USkeleton class="h-16 w-full rounded-xl" />
+        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto">
+          <template #header>
+            <div class="-mx-5 rounded-t-[inherit] bg-[var(--color-session-header)] px-5 py-3 sm:-mx-6 sm:px-6 sm:py-3">
+              <div class="space-y-1">
+                <USkeleton class="h-4 w-52 rounded-md" />
+                <USkeleton class="h-3.5 w-80 max-w-full rounded-md" />
+              </div>
+            </div>
+          </template>
+
+          <div class="space-y-3.5 py-0.5">
+            <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_13rem] lg:items-center">
+              <div class="space-y-2.5">
+                <div class="flex items-start gap-3">
+                  <USkeleton class="size-7 shrink-0 rounded-full" />
+                  <div class="min-w-0 flex-1 space-y-1.5">
+                    <USkeleton class="h-4 w-56 max-w-full rounded-md" />
+                    <USkeleton class="h-3.5 w-80 max-w-full rounded-md" />
+                  </div>
+                </div>
+                <div class="flex items-start gap-3">
+                  <USkeleton class="size-7 shrink-0 rounded-full" />
+                  <div class="min-w-0 flex-1 space-y-1.5">
+                    <USkeleton class="h-4 w-48 max-w-full rounded-md" />
+                    <USkeleton class="h-3.5 w-72 max-w-full rounded-md" />
+                  </div>
                 </div>
               </div>
-              <USkeleton class="aspect-square min-h-[18rem] w-full rounded-2xl" />
+              <USkeleton class="mx-auto size-[13rem] max-w-full rounded-xl lg:ml-auto lg:mr-0" />
             </div>
 
-            <div class="space-y-3 rounded-2xl border border-border-subtle bg-elevated/30 p-4">
-              <USkeleton class="h-4 w-40 rounded-md" />
-              <div class="flex gap-3">
-                <USkeleton class="h-11 flex-1 rounded-xl" />
-                <USkeleton class="h-11 w-28 rounded-xl" />
+            <div class="border-t border-border-subtle pt-3">
+              <div class="space-y-2.5">
+                <USkeleton class="h-4 w-32 rounded-md" />
+                <div class="flex flex-col gap-2 sm:flex-row">
+                  <USkeleton class="h-11 min-w-0 flex-1 rounded-xl" />
+                  <USkeleton class="h-11 w-24 shrink-0 rounded-xl" />
+                </div>
               </div>
             </div>
-          </div>
-        </UCard>
 
-        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
-          <div class="space-y-4 py-1">
-            <div class="space-y-2">
-              <USkeleton class="h-5 w-44 rounded-md" />
-              <USkeleton class="h-4 w-80 rounded-md" />
-            </div>
-            <div class="flex flex-wrap gap-3">
-              <USkeleton
-                v-for="slot in 6"
-                :key="slot"
-                class="h-14 w-12 rounded-xl"
-              />
-            </div>
-            <div class="flex flex-col gap-3 sm:flex-row">
-              <USkeleton class="h-11 w-32 rounded-xl" />
-              <USkeleton class="h-11 w-40 rounded-xl" />
+            <div class="border-t border-border-subtle pt-3">
+              <div class="space-y-2.5">
+                <div class="space-y-1.5">
+                  <USkeleton class="h-4 w-44 rounded-md" />
+                  <USkeleton class="h-3.5 w-96 max-w-full rounded-md" />
+                </div>
+                <div class="flex flex-col gap-2.5 lg:flex-row lg:flex-wrap lg:items-end lg:justify-between">
+                  <div class="flex gap-1.5">
+                    <USkeleton v-for="slot in 6" :key="slot" class="h-12 w-11 shrink-0 rounded-xl" />
+                  </div>
+                  <div class="flex flex-wrap gap-2.5">
+                    <USkeleton class="h-11 w-32 rounded-xl" />
+                    <USkeleton class="h-11 w-40 rounded-xl" />
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </UCard>
@@ -552,7 +467,7 @@ const enrollDate = computed(() => {
 
       <!-- ═══ Not enrolled — Enable ═══════════════════════════ -->
       <template v-else-if="step === 'not_enrolled'">
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <template #header>
             <div class="flex items-center gap-2">
               <UIcon name="i-lucide-shield-check" class="size-4 text-muted" />
@@ -582,27 +497,30 @@ const enrollDate = computed(() => {
         </UCard>
       </template>
 
-      <!-- ═══ Enrolling — QR + secret + code input ════════════ -->
+      <!-- ═══ Enrolling — compact QR + secret + code input ════ -->
       <template v-else-if="step === 'enrolling'">
-        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <template #header>
-            <div class="-mx-6 rounded-t-[inherit] bg-[var(--color-session-header)] px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
+            <div class="-mx-5 rounded-t-[inherit] bg-[var(--color-session-header)] px-5 py-3 sm:-mx-6 sm:px-6 sm:py-3">
               <div class="space-y-1">
-                <div class="flex items-center gap-2 max-desktop:px-3">
+                <div class="flex items-center gap-2">
                   <UIcon name="i-lucide-shield-check" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default max-desktop:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
+                  <h2 id="two-factor-setup-title" class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.setup.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted max-desktop:mt-[6px] max-desktop:px-3 max-desktop:whitespace-normal max-desktop:break-words">
+                <p class="text-sm text-muted">
                   {{ $t('profile.authentication.twoFactor.setup.description') }}
                 </p>
               </div>
             </div>
           </template>
 
-          <div class="space-y-5">
-            <div class="grid gap-5 xl:grid-cols-[minmax(0,1fr)_17rem] xl:items-center">
-              <div class="relative flex flex-col gap-5 pl-1">
-                <div
+          <div class="space-y-3.5 py-0.5">
+            <section
+              aria-labelledby="two-factor-setup-title"
+              class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_13rem] lg:items-center"
+            >
+              <ol class="space-y-2.5 pl-0" aria-labelledby="two-factor-setup-title">
+                <li
                   v-for="(item, index) in setupSteps"
                   :key="item.title"
                   class="relative flex items-start gap-3"
@@ -613,33 +531,33 @@ const enrollDate = computed(() => {
                     </div>
                     <div
                       v-if="index < setupSteps.length - 1"
-                      class="mt-2 h-8 w-px bg-border-subtle/80"
+                      class="mt-1.5 h-5 w-px bg-border-subtle/80"
                     />
                   </div>
 
                   <div class="min-w-0 pt-0.5">
-                    <h3 class="text-[0.9rem] font-semibold text-default">
+                    <h3 class="text-sm font-semibold text-default">
                       {{ item.title }}
                     </h3>
-                    <p class="mt-0.75 max-w-[24rem] text-[0.83rem] leading-5 text-muted">
+                    <p class="mt-0.5 max-w-[28rem] text-sm leading-5 text-muted">
                       {{ item.description }}
                     </p>
                   </div>
-                </div>
-              </div>
+                </li>
+              </ol>
 
-              <div class="flex justify-center xl:justify-end">
-                <div class="grid size-[16rem] place-items-center rounded-xl bg-[var(--color-qr-frame)] p-3">
+              <div class="flex justify-center lg:justify-end">
+                <div class="grid size-[13rem] place-items-center rounded-xl bg-[var(--color-qr-frame)] p-2">
                   <USkeleton
                     v-if="isGeneratingQrCode"
-                    class="h-[14.5rem] w-[14.5rem] rounded-lg"
+                    class="size-[11.5rem] rounded-lg"
                   />
 
                   <img
                     v-else-if="qrCodeDataUrl"
                     :src="qrCodeDataUrl"
                     :alt="$t('profile.authentication.twoFactor.setup.qrAlt')"
-                    class="block h-[14.5rem] w-[14.5rem] rounded-lg bg-white"
+                    class="block size-[11.5rem] rounded-lg bg-white"
                   >
 
                   <UIcon
@@ -650,12 +568,12 @@ const enrollDate = computed(() => {
                   />
                 </div>
               </div>
-            </div>
+            </section>
 
-            <div class="rounded-2xl border border-border-subtle bg-elevated/20 p-4">
-              <div class="space-y-3">
+            <section class="border-t border-border-subtle pt-3" aria-labelledby="two-factor-manual-setup-title">
+              <div class="space-y-2.5">
                 <div class="space-y-0.5">
-                  <h3 class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.setup.manual.title') }}</h3>
+                  <h3 id="two-factor-manual-setup-title" class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.setup.manual.title') }}</h3>
                   <p class="text-sm text-muted">
                     {{ $t('profile.authentication.twoFactor.setup.manual.description') }}
                   </p>
@@ -678,84 +596,78 @@ const enrollDate = computed(() => {
                 <div v-if="qrCodeError" class="rounded-xl border border-border-subtle bg-elevated/30 px-3 py-2 text-xs text-muted">
                   {{ qrCodeError }}
                 </div>
-
               </div>
-            </div>
-          </div>
-        </UCard>
+            </section>
 
-        <!-- Step 2: Verification code -->
-        <UCard :ui="darkHeaderCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
-          <template #header>
-            <div class="-mx-6 rounded-t-[inherit] bg-[var(--color-session-header)] px-6 py-4 sm:-mx-7 sm:px-7 sm:py-4">
+            <section class="border-t border-border-subtle pt-3" aria-labelledby="two-factor-verify-title">
               <div class="space-y-1">
-                <div class="flex items-center gap-2 max-desktop:px-3">
+                <div class="flex items-center gap-2">
                   <UIcon name="i-lucide-key-round" class="size-4 text-muted" />
-                  <h2 class="text-sm font-semibold text-default max-desktop:whitespace-nowrap">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
+                  <h2 id="two-factor-verify-title" class="text-sm font-semibold text-default">{{ $t('profile.authentication.twoFactor.verify.title') }}</h2>
                 </div>
-                <p class="text-sm text-muted max-desktop:mt-[6px] max-desktop:px-3 max-desktop:whitespace-normal max-desktop:break-words">
+                <p class="text-sm text-muted">
                   {{ $t('profile.authentication.twoFactor.verify.description') }}
                 </p>
               </div>
-            </div>
-          </template>
 
-          <div class="space-y-3.5">
-            <UAlert
-              v-if="enrollmentError"
-              color="error"
-              variant="soft"
-              role="alert"
-              :title="$t('profile.authentication.twoFactor.errors.verificationFailed')"
-              :description="enrollmentError || ''"
-            />
-
-            <div class="space-y-3.5">
-              <UFormField :label="$t('profile.authentication.twoFactor.verify.codeLabel')" class="w-full">
-                <UPinInput
-                  v-model="verificationDigits"
-                  :length="6"
-                  type="number"
-                  otp
-                  autofocus
-                  fixed
-                  :disabled="isConfirming"
-                  placeholder="○"
-                  class="w-full"
-                  :ui="{
-                    root: 'relative flex w-full items-center gap-2.5 max-desktop:flex-nowrap max-desktop:gap-[6px] max-desktop:overflow-visible',
-                    base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors focus:border-accented max-desktop:flex-[0_0_44px] max-desktop:w-[44px] max-desktop:min-w-[44px] max-desktop:max-w-[44px] max-desktop:h-[48px]',
-                  }"
-                  @complete="handleConfirm"
+              <div class="mt-2.5 space-y-2.5">
+                <UAlert
+                  v-if="enrollmentError"
+                  color="error"
+                  variant="soft"
+                  role="alert"
+                  :title="$t('profile.authentication.twoFactor.errors.verificationFailed')"
+                  :description="enrollmentError || ''"
                 />
-              </UFormField>
 
-              <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-                <UButton
-                  class="btn-cream"
-                  :loading="isConfirming"
-                  :disabled="isConfirming || verificationCode.trim().length < 6"
-                  @click="handleConfirm"
-                >
-                  {{ $t('profile.authentication.twoFactor.actions.verify') }}
-                </UButton>
+                <div class="flex flex-col gap-2.5 lg:flex-row lg:flex-wrap lg:items-end lg:justify-between">
+                  <UFormField :label="$t('profile.authentication.twoFactor.verify.codeLabel')" class="w-fit shrink-0">
+                    <UPinInput
+                      v-model="verificationDigits"
+                      :length="6"
+                      type="number"
+                      otp
+                      autofocus
+                      fixed
+                      :disabled="isConfirming"
+                      placeholder="○"
+                      class="w-fit"
+                      :ui="{
+                        root: 'relative flex w-fit items-center gap-2.5 max-desktop:flex-nowrap max-desktop:gap-[6px] max-desktop:overflow-visible',
+                        base: 'h-12 w-11 rounded-xl border border-border-subtle bg-elevated/30 text-center text-base font-semibold text-default shadow-none transition-colors max-desktop:flex-[0_0_44px] max-desktop:w-[44px] max-desktop:min-w-[44px] max-desktop:max-w-[44px] max-desktop:h-[48px]',
+                      }"
+                      @complete="handleConfirm"
+                    />
+                  </UFormField>
 
-                <UButton
-                  class="btn-dark-secondary"
-                  :disabled="isConfirming"
-                  @click="cancelEnrollment"
-                >
-                  {{ $t('profile.authentication.twoFactor.actions.cancelEnrollment') }}
-                </UButton>
+                  <div class="flex flex-wrap gap-2.5">
+                    <UButton
+                      class="btn-cream"
+                      :loading="isConfirming"
+                      :disabled="isConfirming || verificationCode.trim().length < 6"
+                      @click="handleConfirm"
+                    >
+                      {{ $t('profile.authentication.twoFactor.actions.verify') }}
+                    </UButton>
+
+                    <UButton
+                      class="btn-dark-secondary"
+                      :disabled="isConfirming"
+                      @click="cancelEnrollment"
+                    >
+                      {{ $t('profile.authentication.twoFactor.actions.cancelEnrollment') }}
+                    </UButton>
+                  </div>
+                </div>
               </div>
-            </div>
+            </section>
           </div>
         </UCard>
       </template>
 
       <!-- ═══ Recovery codes ══════════════════════════════════ -->
       <template v-else-if="step === 'show_recovery_codes'">
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <template #header>
             <div class="flex items-center gap-2">
               <UIcon name="i-lucide-file-lock" class="size-4 text-muted" />
@@ -807,7 +719,7 @@ const enrollDate = computed(() => {
       <!-- ═══ Enrolled — management ═══════════════════════════ -->
       <template v-else-if="step === 'enrolled'">
         <!-- Status card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <template #header>
             <div class="flex items-center gap-2">
               <UIcon name="i-lucide-shield-check" class="size-4 text-success" />
@@ -842,14 +754,14 @@ const enrollDate = computed(() => {
             <div class="flex flex-col gap-2.5 pt-2 sm:flex-row">
               <UButton
                 class="btn-dark-secondary"
-                @click="openRegenerateModal"
+                @click="openSensitiveReauth('regenerateRecoveryCodes')"
               >
                 {{ $t('profile.authentication.twoFactor.regenerate.action') }}
               </UButton>
               <UButton
                 color="error"
                 variant="outline"
-                @click="openDisableModal"
+                @click="openSensitiveReauth('disableTwoFactor')"
               >
                 <UIcon name="i-lucide-trash-2" class="size-4" />
                 {{ $t('profile.authentication.twoFactor.disable.action') }}
@@ -858,167 +770,13 @@ const enrollDate = computed(() => {
           </div>
         </UCard>
 
-        <!-- ═══ Disable modal ═════════════════════════════════ -->
-        <UModal
-          v-model:open="showDisableModal"
-          :title="$t('profile.authentication.twoFactor.disable.title')"
-          :ui="{
-            overlay: 'bg-[var(--color-backdrop)]',
-            content: 'bg-[var(--color-modal-surface)]',
-            footer: 'justify-end',
-          }"
-        >
-          <template #body>
-            <div class="space-y-4">
-              <UAlert
-                color="warning"
-                variant="soft"
-                role="status"
-                :title="$t('profile.authentication.twoFactor.disable.warningTitle')"
-                :description="$t('profile.authentication.twoFactor.disable.warningDescription')"
-              />
-
-              <UAlert
-                v-if="disableError"
-                color="error"
-                variant="soft"
-                role="alert"
-                :title="$t('profile.authentication.twoFactor.errors.disableTitle')"
-                :description="disableError || ''"
-              />
-
-              <UFormField :label="$t(isAuthenticatorDisableMode ? 'profile.authentication.twoFactor.fields.authenticatorCode' : 'profile.authentication.twoFactor.fields.backupCode')" required>
-                <UInput
-                  :model-value="disableCode"
-                  :placeholder="isAuthenticatorDisableMode ? '000000' : 'ABCDEFGHIJ'"
-                  :maxlength="isAuthenticatorDisableMode ? 6 : 10"
-                  :inputmode="isAuthenticatorDisableMode ? 'numeric' : 'text'"
-                  :pattern="isAuthenticatorDisableMode ? '[0-9]*' : '[A-Za-z0-9]*'"
-                  autocomplete="one-time-code"
-                  :disabled="isDisabling"
-                  :class="isAuthenticatorDisableMode
-                    ? 'w-full font-mono text-lg tracking-[0.3em] text-center'
-                    : 'w-full font-mono text-lg tracking-[0.2em] text-center'"
-                  @update:model-value="setDisableCode"
-                  @keydown="preventInvalidDisableCodeKey"
-                  @keydown.enter="handleDisable"
-                />
-                <UButton
-                  type="button"
-                  color="neutral"
-                  variant="link"
-                  class="secondary-link -ml-2 mt-1 w-fit px-2 text-sm font-medium"
-                  :disabled="isDisabling"
-                  @click="switchDisableCodeMode(isAuthenticatorDisableMode ? 'backup' : 'authenticator')"
-                >
-                  {{ $t(isAuthenticatorDisableMode ? 'profile.authentication.twoFactor.actions.useBackupCode' : 'profile.authentication.twoFactor.actions.useAuthenticatorCode') }}
-                </UButton>
-              </UFormField>
-
-              <UFormField v-if="hasPassword === true" :label="$t('profile.authentication.twoFactor.fields.password')" required>
-                <UInput
-                  v-model="disablePassword"
-                  type="password"
-                  :placeholder="$t('profile.authentication.twoFactor.fields.passwordPlaceholder')"
-                  autocomplete="current-password"
-                  required
-                  :disabled="isDisabling"
-                  class="w-full"
-                />
-              </UFormField>
-
-              <div v-else-if="hasPassword === null" class="space-y-2" aria-live="polite">
-                <USkeleton class="h-4 w-20" />
-                <USkeleton class="h-10 w-full" />
-              </div>
-            </div>
-          </template>
-
-          <template #footer>
-            <UButton
-              class="btn-dark-secondary !h-11"
-              :disabled="isDisabling"
-              @click="() => { showDisableModal = false }"
-            >
-              {{ $t('profile.authentication.twoFactor.actions.cancel') }}
-            </UButton>
-            <UButton
-              color="error"
-              class="!h-11 !border !border-[var(--color-error-border)]"
-              :loading="isDisabling"
-              :disabled="!canDisable"
-              @click="handleDisable"
-            >
-              {{ $t('profile.authentication.twoFactor.disable.action') }}
-            </UButton>
-          </template>
-        </UModal>
-
-        <!-- ═══ Regenerate recovery codes modal ═══════════════ -->
-        <UModal
-          v-model:open="showRegenerateModal"
-          :title="$t('profile.authentication.twoFactor.regenerate.title')"
-          :ui="{
-            overlay: 'bg-[var(--color-backdrop)]',
-            content: 'bg-[var(--color-modal-surface)]',
-            footer: 'justify-end',
-          }"
-        >
-          <template #body>
-            <div class="space-y-4">
-              <UAlert
-                color="warning"
-                variant="soft"
-                role="status"
-                :title="$t('profile.authentication.twoFactor.regenerate.warningTitle')"
-                :description="$t('profile.authentication.twoFactor.regenerate.warningDescription')"
-              />
-
-              <UAlert
-                v-if="regenerateError"
-                color="error"
-                variant="soft"
-                role="alert"
-                :title="$t('profile.authentication.twoFactor.errors.verificationFailed')"
-                :description="regenerateError || ''"
-              />
-
-              <UFormField :label="$t('profile.authentication.twoFactor.fields.authenticatorCode')" required>
-                <UInput
-                  :model-value="regenerateCode"
-                  placeholder="000000"
-                  maxlength="6"
-                  inputmode="numeric"
-                  pattern="[0-9]*"
-                  autocomplete="one-time-code"
-                  :disabled="isRegenerating"
-                  class="w-full font-mono text-lg tracking-[0.3em] text-center"
-                  @update:model-value="setRegenerateCode"
-                  @keydown="preventNonNumericKey"
-                  @keydown.enter="handleRegenerate"
-                />
-              </UFormField>
-            </div>
-          </template>
-
-          <template #footer>
-            <UButton
-              class="btn-dark-secondary"
-              :disabled="isRegenerating"
-              @click="() => { showRegenerateModal = false }"
-            >
-              {{ $t('profile.authentication.twoFactor.actions.cancel') }}
-            </UButton>
-            <UButton
-              class="btn-cream"
-              :loading="isRegenerating"
-              :disabled="isRegenerating || regenerateCode.trim().length < 6"
-              @click="handleRegenerate"
-            >
-              {{ $t('profile.authentication.twoFactor.regenerate.action') }}
-            </UButton>
-          </template>
-        </UModal>
+        <!-- One server-backed re-auth modal is shared by both sensitive actions. -->
+        <ProfileSensitiveTwoFactorReauthModal
+          v-model:open="showSensitiveReauthModal"
+          :action="sensitiveAction"
+          @completed="handleSensitiveReauthCompleted"
+          @visit-required="handleSensitiveVisitRequired"
+        />
       </template>
     </div>
   </UToaster>

@@ -315,6 +315,79 @@ async fn verify_with_valid_code_marks_email_verified() {
 }
 
 // ---------------------------------------------------------------------------
+// 3a. Post-cutover hex codes accept case variants on the authenticated path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_post_cutover_hex_code_accepts_uppercase_submission() {
+    let pool = require_pool!();
+    let cutover_at = Utc::now() - ChronoDuration::minutes(1);
+    let mut config = AppConfig::default();
+    config.email_verification_hex_cutover_at = Some(cutover_at);
+    let user = create_user(&pool, &config).await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+    insert_known_token(&pool, user.user_id, "ab12cd34").await;
+
+    let (status, body) = post(
+        app,
+        VERIFY_URI,
+        &user.jwt,
+        next_addr(),
+        Some(json!({ "code": "AB12CD34" })),
+    )
+    .await;
+
+    let email_verified: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user.user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("verified flag");
+
+    cleanup_user(&pool, user.user_id).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(email_verified, "post-cutover uppercase hex must verify");
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Pre-cutover hex-looking legacy codes remain case-sensitive
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn verify_pre_cutover_hex_code_rejects_case_variant() {
+    let pool = require_pool!();
+    let cutover_at = Utc::now() + ChronoDuration::minutes(1);
+    let mut config = AppConfig::default();
+    config.email_verification_hex_cutover_at = Some(cutover_at);
+    let user = create_user(&pool, &config).await;
+    insert_known_token(&pool, user.user_id, "ab12cd34").await;
+    let app = test_app(&pool, config, DynEmailSender::Disabled);
+
+    let (status, body) = post(
+        app,
+        VERIFY_URI,
+        &user.jwt,
+        next_addr(),
+        Some(json!({ "code": "AB12CD34" })),
+    )
+    .await;
+
+    let failed_attempts: i32 = sqlx::query_scalar(
+        "SELECT failed_attempts FROM email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("failed attempts");
+
+    cleanup_user(&pool, user.user_id).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(failed_attempts, 1, "case variant must be one failed proof");
+}
+
+// ---------------------------------------------------------------------------
 // 4. Invalid code → 400 validation, failed_attempts incremented
 // ---------------------------------------------------------------------------
 

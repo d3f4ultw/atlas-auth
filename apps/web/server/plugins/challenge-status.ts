@@ -5,11 +5,14 @@ import { getChallengeCookie } from '../utils/authserver'
 interface ChallengeStatusResponse {
   valid: boolean
   type?: string
+  email?: string
 }
 
 function isChallengeStatusResponse(value: unknown): value is ChallengeStatusResponse {
   if (!isRecord(value) || typeof value.valid !== 'boolean') return false
-  return value.type === undefined || typeof value.type === 'string'
+  if (value.type !== undefined && typeof value.type !== 'string') return false
+  if (value.email !== undefined && typeof value.email !== 'string') return false
+  return value.valid || value.email === undefined
 }
 
 async function getChallengeStatus(event: H3Event): Promise<ChallengeStatusResponse> {
@@ -28,6 +31,9 @@ async function getChallengeStatus(event: H3Event): Promise<ChallengeStatusRespon
   const result: ChallengeStatusResponse = { valid: response.valid }
   if (response.type !== undefined) {
     result.type = response.type
+  }
+  if (response.email !== undefined && response.type === 'email_verification_login') {
+    result.email = response.email
   }
   return result
 }

@@ -298,13 +298,18 @@ test('all fresh-session completion routes adopt the shared finalizer and refresh
 
   for (const [file, operation] of expectations) {
     const source = readWebSource(file)
-    assert.match(source, /finalizeBffSession\(/, file)
-    assert.match(source, new RegExp(operation.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), file)
+    const finalizationSource = file === 'server/api/bff/auth/refresh.post.ts'
+      ? `${source}\n${readWebSource('server/utils/withTokenRefresh.ts')}`
+      : source
+    assert.ok(
+      /finalizeBffSession\(/.test(source) || /refreshSessionAndFinalize\(/.test(source),
+      file,
+    )
+    assert.match(finalizationSource, new RegExp(operation.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), file)
   }
 
   assert.match(readWebSource('server/api/bff/auth/login.post.ts'), /compensation: 'fresh-session'/)
   assert.match(readWebSource('server/api/bff/auth/email-verification/challenge-verify.post.ts'), /clearChallengeOnSuccess: true/)
   assert.match(readWebSource('server/api/bff/auth/2fa/challenge.post.ts'), /clearChallengeOnSuccess: true/)
-  assert.match(readWebSource('server/api/bff/auth/refresh.post.ts'), /compensation: 'none'/)
   assert.match(readWebSource('server/utils/withTokenRefresh.ts'), /compensation: 'none'/)
 })

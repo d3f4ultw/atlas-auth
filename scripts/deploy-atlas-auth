@@ -29,6 +29,9 @@ source "$DEPLOYMENT_ENV_FILE"
 set +a
 
 COMPOSE_FILE="${DEPLOYMENT_COMPOSE_FILE:-compose.yaml}"
+DEPLOYMENT_API_ENV_FILE="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
+DEPLOYMENT_WEB_ENV_FILE="${DEPLOYMENT_WEB_ENV_FILE:-.env.web.production}"
+PREFLIGHT_TMP_DIR=""
 
 cd "$APP_DIR"
 
@@ -47,6 +50,18 @@ require_value DEPLOYMENT_API_IMAGE
 require_value DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX
 require_value DEPLOYMENT_NETWORK
 require_value DEPLOYMENT_WEB_HOST_PORT
+
+resolve_deployment_path() {
+  local value="$1"
+  if [[ "$value" = /* ]]; then
+    printf '%s\n' "$value"
+  else
+    printf '%s/%s\n' "$APP_DIR" "$value"
+  fi
+}
+
+API_ENV_FILE="$(resolve_deployment_path "$DEPLOYMENT_API_ENV_FILE")"
+WEB_ENV_FILE="$(resolve_deployment_path "$DEPLOYMENT_WEB_ENV_FILE")"
 
 for deployment_name in DEPLOYMENT_SLUG DEPLOYMENT_PROJECT_NAME DEPLOYMENT_NETWORK; do
   if [[ ! "${!deployment_name}" =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then
@@ -73,9 +88,55 @@ compose() {
   podman-compose "${COMPOSE_ARGS[@]}" "$@"
 }
 
+cleanup_preflight() {
+  if [[ -n "$PREFLIGHT_TMP_DIR" && -d "$PREFLIGHT_TMP_DIR" ]]; then
+    rm -rf -- "$PREFLIGHT_TMP_DIR"
+  fi
+}
+
+trap cleanup_preflight EXIT
+
+run_production_preflight() {
+  if [[ ! -f "$COMPOSE_FILE" ]]; then
+    echo "Production Compose file not found: $COMPOSE_FILE" >&2
+    return 1
+  fi
+
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Node.js is required to run the production deployment preflight" >&2
+    return 1
+  fi
+
+  PREFLIGHT_TMP_DIR="$(mktemp -d)"
+  local rendered_config="$PREFLIGHT_TMP_DIR/compose.rendered"
+  local compose_error="$PREFLIGHT_TMP_DIR/compose.error"
+
+  # Prefer the structured Compose representation. Providers without the JSON
+  # flag are accepted only through their canonical YAML config, which the
+  # dependency-free validator parses for the same security-critical fields.
+  if ! compose config --format json > "$rendered_config" 2> "$compose_error"; then
+    if ! compose config > "$rendered_config" 2> "$compose_error"; then
+      echo "Unable to render the effective production Compose configuration" >&2
+      return 1
+    fi
+  fi
+
+  if [[ ! -s "$rendered_config" ]]; then
+    echo "The effective production Compose configuration is empty" >&2
+    return 1
+  fi
+
+  node "$APP_DIR/scripts/deployment-preflight.mjs" \
+    --compose-config "$rendered_config" \
+    --api-env "$API_ENV_FILE" \
+    --web-env "$WEB_ENV_FILE" \
+    --expected-web-port "$DEPLOYMENT_WEB_HOST_PORT" \
+    --api-replicas "${DEPLOYMENT_API_REPLICAS:-1}"
+}
+
 git pull --ff-only
 
-compose config >/dev/null
+run_production_preflight
 
 API_SOURCE_FINGERPRINT=""
 API_RUNTIME_FINGERPRINT=""
@@ -184,6 +245,29 @@ build_api() {
     .
 
   verify_api_image_fingerprint
+}
+
+run_production_api_migrations() {
+  local api_env_file="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
+  if [[ "$api_env_file" != /* ]]; then
+    api_env_file="$APP_DIR/$api_env_file"
+  fi
+
+  if [[ ! -f "$api_env_file" ]]; then
+    echo "Production API environment file not found: $api_env_file" >&2
+    return 1
+  fi
+
+  echo "Running the explicitly authorized production API migration step"
+
+  podman run --rm \
+    --network "$DEPLOYMENT_NETWORK" \
+    --env-file "$api_env_file" \
+    -e APP_ENV=production \
+    -e API_MIGRATION_MODE=production \
+    -e API_MIGRATION_AUTHORIZED=true \
+    --entrypoint /app/api-db-migrate-production \
+    "$DEPLOYMENT_API_IMAGE"
 }
 
 verify_api_image_fingerprint() {
@@ -308,6 +392,7 @@ deploy_web() {
 deploy_api() {
   preserve_api_rollback
   build_api
+  run_production_api_migrations
 
   if ! compose \
     up -d --no-build --no-deps --force-recreate api; then
@@ -332,6 +417,7 @@ deploy_all() {
   preserve_api_rollback
   build_web
   build_api
+  run_production_api_migrations
 
   # Preserve the existing service order: API first, then web. Compose owns
   # recreation; do not remove containers directly before the cutover.

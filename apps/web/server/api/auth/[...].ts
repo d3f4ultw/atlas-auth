@@ -25,7 +25,9 @@ const CredentialsProvider = (
 export interface AuthJwtUser {
   id: string
   email: string
-  name?: string
+  name?: string | null
+  firstName?: string | null
+  lastName?: string | null
 }
 
 export interface AuthJwtTokens {
@@ -97,6 +99,8 @@ export default NuxtAuthHandler({
           id: payload.id,
           email: payload.email,
           name: payload.name,
+          firstName: payload.firstName,
+          lastName: payload.lastName,
         }
         token.tokens = payload.tokens
       }
@@ -108,10 +112,18 @@ export default NuxtAuthHandler({
       // accessToken / refreshToken are deliberately omitted here.
       const user = token.user as AuthJwtUser | undefined
       if (user) {
-        const sessionUser: { id: string; email: string; name?: string | null } = {
+        const sessionUser: {
+          id: string
+          email: string
+          name?: string | null
+          firstName?: string | null
+          lastName?: string | null
+        } = {
           id: user.id,
           email: user.email,
           name: user.name,
+          firstName: user.firstName,
+          lastName: user.lastName,
         }
         session.user = sessionUser
       }

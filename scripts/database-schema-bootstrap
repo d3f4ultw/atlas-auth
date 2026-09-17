@@ -39,8 +39,8 @@ Usage: scripts/database-schema-bootstrap <command>
 Commands:
   generate        Generate schemas/api/schema.sql and schemas/web/schema.sql.
   validate-static Validate generated markers, object allowlists, and no-data rules.
-  validate-fresh  Bootstrap disposable PostgreSQL 16 targets from snapshots,
-                  run canonical migration commands, and validate rows/objects.
+  validate-fresh  Validate independent disposable snapshot-only and canonical
+                  migration bootstraps, then validate rows/objects.
   check-drift     Compare canonical-migrations-only and snapshot-bootstrap catalogs.
 
 The commands use only disposable containers and never accept a database URL.
@@ -87,7 +87,9 @@ source_files() {
     local directory="$1"
     (
         cd "$REPO_ROOT"
-        rg --files "$directory" -g '*.up.sql' | LC_ALL=C sort
+        rg --files "$directory" -g '*.up.sql' \
+            | sed 's#\\#/#g' \
+            | LC_ALL=C sort
     )
 }
 
@@ -107,6 +109,23 @@ source_fingerprint() {
 migration_versions() {
     local directory="$1"
     source_files "$directory" | sed 's#.*/##' | sed 's#\.up\.sql$##' | paste -sd, -
+}
+
+migration_count() {
+    local directory="$1"
+    local count
+
+    count="$(source_files "$directory" | awk 'NF { count++ } END { print count + 0 }')"
+    [[ "$count" -gt 0 ]] || die "no migrations found under $directory"
+    printf '%s\n' "$count"
+}
+
+migration_version_numbers() {
+    local directory="$1"
+    source_files "$directory" \
+        | sed 's#.*/##' \
+        | sed -E 's#^([0-9]+)_.+\.up\.sql$#\1#' \
+        | paste -sd, -
 }
 
 validate_migration_versions() {
@@ -145,6 +164,7 @@ expected_api_tables() {
         recovery_codes \
         refresh_tokens \
         security_events \
+        sensitive_reauth_challenges \
         sessions \
         two_factor_pending \
         users
@@ -175,6 +195,11 @@ expected_api_indexes() {
         security_events_created_at_idx \
         security_events_session_id_idx \
         security_events_user_id_idx \
+        sensitive_reauth_challenges_access_visit_idx \
+        sensitive_reauth_challenges_active_idx \
+        sensitive_reauth_challenges_password_update_idx \
+        sensitive_reauth_challenges_proof_source_idx \
+        sensitive_reauth_challenges_session_idx \
         sessions_user_id_idx
 }
 
@@ -195,7 +220,7 @@ ensure_tool_images() {
 }
 
 init_validation_workspace() {
-    VALIDATION_ROOT="$(mktemp -d /tmp/atlas-schema-bootstrap.XXXXXX)"
+    VALIDATION_ROOT="$(mktemp -d "${SCHEMA_VALIDATION_TMPDIR:-/tmp}/atlas-schema-bootstrap.XXXXXX")"
     NETWORK_NAME="atlas-schema-validation-network-$$"
     API_DB_CONTAINER="atlas-schema-validation-api-$$"
     WEB_DB_CONTAINER="atlas-schema-validation-web-$$"
@@ -338,7 +363,19 @@ dump_database() {
     podman exec --env "PGPASSWORD=$password" "$container" \
         pg_dump --dbname="$database" --username="$user" \
         --schema-only --no-owner --no-privileges --no-comments \
-        | sed -E '/^\\(un)?restrict /d; /; Owner: -$/d' > "$output"
+        | sed -E '/^\\(un)?restrict /d; /; Owner: -$/d' \
+        | awk '
+            { lines[NR] = $0 }
+            END {
+                last = NR
+                while (last > 0 && lines[last] == "") {
+                    last--
+                }
+                for (line_number = 1; line_number <= last; line_number++) {
+                    print lines[line_number]
+                }
+            }
+        ' > "$output"
 }
 
 write_snapshot() {
@@ -424,7 +461,7 @@ actual_indexes() {
 validate_snapshot_static() {
     local kind="$1"
     local file expected stripped expected_indexes actual_indexes_file
-    local source_dir fingerprint
+    local source_dir fingerprint versions
 
     if [[ "$kind" == api ]]; then
         file="$REPO_ROOT/schemas/api/schema.sql"
@@ -438,12 +475,13 @@ validate_snapshot_static() {
 
     [[ -f "$file" ]] || die "missing generated snapshot: ${file#$REPO_ROOT/}"
     fingerprint="$(source_fingerprint "$source_dir")"
+    versions="$(migration_versions "$source_dir")"
     rg -q -F -- '-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.' "$file" \
         || die "missing generated-file marker: ${file#$REPO_ROOT/}"
     rg -q -F -- "-- Source migration fingerprint: $fingerprint" "$file" \
         || die "source migration fingerprint mismatch: ${file#$REPO_ROOT/}"
-    rg -q -F -- '-- Migration versions: ' "$file" \
-        || die "missing migration version metadata: ${file#$REPO_ROOT/}"
+    rg -q -F -- "-- Migration versions: $versions" "$file" \
+        || die "migration version metadata mismatch: ${file#$REPO_ROOT/}"
 
     if [[ "$kind" == api ]]; then
         expected_api_tables > "$expected"
@@ -545,12 +583,45 @@ assert_zero_application_rows() {
     fi
 }
 
+assert_api_catalog() {
+    assert_equal 'API pgcrypto extension count' 1 \
+        "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
+    assert_equal 'API foreign-key constraint count' 17 \
+        "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
+    assert_equal 'API required name/OAuth column count' 5 \
+        "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'users' AND column_name IN ('name','first_name','last_name')) OR (table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted')))")"
+}
+
+assert_web_catalog() {
+    assert_equal 'Web timezone default' t \
+        "$(psql_query web "SELECT (pg_get_expr(d.adbin, d.adrelid) LIKE '%auto%') FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum JOIN pg_catalog.pg_class c ON c.oid = d.adrelid WHERE c.relname = 'user_preferences' AND a.attname = 'timezone'")"
+}
+
+assert_migration_history() {
+    local kind="$1"
+    local directory="$2"
+    local history_table expected_history expected_versions actual_versions
+
+    if [[ "$kind" == api ]]; then
+        history_table=_sqlx_migrations
+    else
+        history_table=web_schema_migrations
+    fi
+
+    expected_history="$(migration_count "$directory")"
+    expected_versions="$(migration_version_numbers "$directory")"
+    assert_equal "$kind migration row count after runner" "$expected_history" \
+        "$(psql_query "$kind" "SELECT count(*) FROM public.$history_table")"
+    actual_versions="$(psql_query "$kind" "SELECT string_agg(version::text, ',' ORDER BY version) FROM public.$history_table")"
+    assert_equal "$kind migration versions after runner" "$expected_versions" "$actual_versions"
+}
+
 assert_fresh_catalog() {
     local kind="$1"
     local expected_tables history_table history_count
 
     if [[ "$kind" == api ]]; then
-        expected_tables=15
+        expected_tables=16
         history_table=_sqlx_migrations
     else
         expected_tables=3
@@ -562,30 +633,27 @@ assert_fresh_catalog() {
     history_count="$(psql_query "$kind" "SELECT count(*) FROM public.$history_table")"
     assert_equal "$kind migration rows before runner" 0 "$history_count"
     assert_zero_application_rows "$kind"
+
+    if [[ "$kind" == api ]]; then
+        assert_api_catalog
+    else
+        assert_web_catalog
+    fi
 }
 
 assert_migrated_catalog() {
     local kind="$1"
-    local expected_history history_table
+    local directory="$2"
 
     if [[ "$kind" == api ]]; then
-        expected_history=11
-        history_table=_sqlx_migrations
-        assert_equal 'API pgcrypto extension count' 1 \
-            "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
-        assert_equal 'API foreign-key constraint count' 13 \
-            "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
+        assert_api_catalog
     else
-        expected_history=4
-        history_table=web_schema_migrations
         assert_equal 'Web API/Auth table count' 0 \
             "$(psql_query web "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename IN ('users','sessions','refresh_tokens','oauth_accounts','security_events','password_reset_tokens','oauth_states','recovery_codes','auth_challenges','two_factor_pending','email_change_tokens','email_verification_tokens','password_reset_cycles','password_reset_delivery_reservations','_sqlx_migrations')")"
-        assert_equal 'Web timezone default' t \
-            "$(psql_query web "SELECT (pg_get_expr(d.adbin, d.adrelid) LIKE '%auto%') FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum JOIN pg_catalog.pg_class c ON c.oid = d.adrelid WHERE c.relname = 'user_preferences' AND a.attname = 'timezone'")"
+        assert_web_catalog
     fi
 
-    assert_equal "$kind migration row count after runner" "$expected_history" \
-        "$(psql_query "$kind" "SELECT count(*) FROM public.$history_table")"
+    assert_migration_history "$kind" "$directory"
     assert_zero_application_rows "$kind"
 }
 
@@ -634,19 +702,30 @@ validate_fresh() {
     validate_migration_versions apps/api/migrations
     validate_migration_versions apps/web/server/db/migrations
     ensure_tool_images
+
+    # Snapshot-only path: the final snapshot is the complete schema and must
+    # not be followed by a replay of the canonical migrations.
     start_database api schemas/api/schema.sql
     start_database web schemas/web/schema.sql
     validate_snapshot_static api
     validate_snapshot_static web
     assert_fresh_catalog api
     assert_fresh_catalog web
+
+    # Canonical path: use a different empty database state and apply every
+    # migration from the source tree.
+    reset_database_container api
+    start_database api
     run_api_migrations
-    run_web_migrations
-    assert_migrated_catalog api
-    assert_migrated_catalog web
+    assert_migrated_catalog api apps/api/migrations
     run_api_health_check
 
-    printf '%s\n' 'Fresh snapshot bootstrap validation passed.'
+    reset_database_container web
+    start_database web
+    run_web_migrations
+    assert_migrated_catalog web apps/web/server/db/migrations
+
+    printf '%s\n' 'Fresh snapshot-only and canonical migration validation passed.'
 }
 
 canonical_dump() {
@@ -669,11 +748,9 @@ snapshot_bootstrap_dump() {
     if [[ "$kind" == api ]]; then
         start_database api schemas/api/schema.sql
         assert_fresh_catalog api
-        run_api_migrations
     else
         start_database web schemas/web/schema.sql
         assert_fresh_catalog web
-        run_web_migrations
     fi
     dump_database "$kind" "$output"
 }

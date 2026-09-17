@@ -52,6 +52,10 @@ pub struct AppState {
     pub redis: Option<RedisClient>,
     /// Shared HTTP client for outbound requests (OAuth, Turnstile).
     pub oauth_client: reqwest::Client,
+    /// Optional trusted Google OIDC provider state.  It is initialized only
+    /// when Google OAuth is enabled; the cache and provider endpoints are
+    /// never exposed to the browser.
+    pub(crate) google_oidc: Option<Arc<modules::oauth::GoogleOidcProvider>>,
     /// Provider-dispatched email sender built from `EMAIL_PROVIDER`.
     pub email_sender: DynEmailSender,
     /// Phase 2 bounded volatile rate limiter for identity + IP buckets.
@@ -70,6 +74,21 @@ impl AppState {
         oauth_client: reqwest::Client,
         email_sender: DynEmailSender,
     ) -> Self {
+        Self::new_with_google_oidc(config, db, redis, oauth_client, email_sender, None)
+    }
+
+    /// Builds application state with an explicitly initialized trusted Google
+    /// OIDC provider.  Application startup uses this only after successful
+    /// discovery/JWKS bootstrap; tests may inject the deterministic provider
+    /// seam without changing runtime configuration.
+    pub fn new_with_google_oidc(
+        config: AppConfig,
+        db: PgPool,
+        redis: Option<RedisClient>,
+        oauth_client: reqwest::Client,
+        email_sender: DynEmailSender,
+        google_oidc: Option<Arc<modules::oauth::GoogleOidcProvider>>,
+    ) -> Self {
         let jwt_access_secret = config.jwt_access_secret.clone();
         let digest_provider = Box::new(HmacSha256Digest::new(&jwt_access_secret));
         let rate_limiter = Arc::new(VolatileRateLimiter::new(digest_provider));
@@ -79,6 +98,7 @@ impl AppState {
             jwt_access_secret,
             redis,
             oauth_client,
+            google_oidc,
             email_sender,
             rate_limiter,
         }
@@ -125,6 +145,23 @@ pub fn build_app(state: AppState) -> Router {
         .with_state(state.clone())
         .layer(governor_5_60);
 
+    // Sensitive 2FA lifecycle routes are authenticated/session-bound but do
+    // not consume a password or factor credential-attempt budget.
+    let sensitive_reauth_lifecycle =
+        modules::two_factor::sensitive_reauth_lifecycle_router().with_state(state.clone());
+
+    // Keep independent canonical-IP Governors for password and factor proof.
+    // Each preserves the existing burst 5 / replenish one token per 12s
+    // policy, while preventing one proof type from consuming the other.
+    let sensitive_reauth_password_rl =
+        modules::two_factor::sensitive_reauth_password_rate_limited_router()
+            .with_state(state.clone())
+            .layer(middleware::make_governor_layer(5, 12));
+    let sensitive_reauth_factor_rl =
+        modules::two_factor::sensitive_reauth_factor_rate_limited_router()
+            .with_state(state.clone())
+            .layer(middleware::make_governor_layer(5, 12));
+
     // Rate-limited OAuth routes: 10 req / 60s
     let oauth_rl = modules::oauth::router()
         .with_state(state.clone())
@@ -166,6 +203,9 @@ pub fn build_app(state: AppState) -> Router {
         .merge(auth_rl)
         .merge(password_reset_rl)
         .merge(two_factor_rl)
+        .merge(sensitive_reauth_lifecycle)
+        .merge(sensitive_reauth_password_rl)
+        .merge(sensitive_reauth_factor_rl)
         .merge(oauth_rl)
         .merge(email_verification_send_rl)
         .merge(email_verification_verify_rl)

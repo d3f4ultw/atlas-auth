@@ -5,12 +5,14 @@ import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/er
 interface ChallengeStatusResponse {
   valid: boolean
   type?: string
+  email?: string
 }
 
 function isChallengeStatusResponse(v: unknown): v is ChallengeStatusResponse {
   if (!isRecord(v) || typeof v.valid !== 'boolean') return false
   if (v.valid === true && 'type' in v && typeof v.type !== 'string') return false
-  return true
+  if ('email' in v && typeof v.email !== 'string') return false
+  return v.valid || v.email === undefined
 }
 
 export default defineEventHandler(async (event) => {
@@ -29,9 +31,12 @@ export default defineEventHandler(async (event) => {
     })
 
     // Return only valid + type to the browser — never expose the token.
-    const result: { valid: boolean; type?: string } = { valid: response.valid }
+    const result: { valid: boolean; type?: string; email?: string } = { valid: response.valid }
     if (response.type !== undefined) {
       result.type = response.type
+    }
+    if (response.email !== undefined && response.type === 'email_verification_login') {
+      result.email = response.email
     }
     return result
   } catch (err) {

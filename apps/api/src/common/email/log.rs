@@ -76,7 +76,7 @@ mod tests {
             plain_body: "plain".to_string(),
             html_body: "<p>html</p>".to_string(),
             template_kind: "email_verification".to_string(),
-            sensitive_code: "ABCD1234".to_string(),
+            sensitive_code: "9b4e4bc2".to_string(),
         };
         let result = sender.send(email).await;
         assert!(result.is_ok());

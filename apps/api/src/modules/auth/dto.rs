@@ -3,11 +3,15 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::common::email::Sensitive;
+use crate::modules::users::repository::UserRow;
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RegisterRequest {
     pub email: String,
     pub password: String,
-    pub name: Option<String>,
+    pub first_name: String,
+    pub last_name: String,
     /// Turnstile anti-bot challenge token from the frontend widget.
     /// Optional when `TURNSTILE_ENABLED=false`, required otherwise.
     #[serde(default)]
@@ -39,7 +43,8 @@ pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
     #[serde(default)]
-    pub totp_code: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub password_update_access_grant_id: Option<Sensitive<Uuid>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -50,9 +55,40 @@ pub struct AuthUserResponse {
     pub email_verified_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNameRequest {
+    pub first_name: String,
+    pub last_name: String,
+}
+
+impl AuthUserResponse {
+    /// The single AuthServer identity projection used by all auth responses.
+    /// No legacy name is derived or rewritten here; `name` remains exactly as
+    /// stored for backwards compatibility.
+    pub fn from_user(user: &UserRow) -> Self {
+        Self {
+            id: user.id,
+            email: user.email.clone(),
+            has_password: user.password_hash.is_some(),
+            email_verified_at: user.email_verified_at,
+            name: user.name.clone(),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            status: user.status.clone(),
+            created_at: user.created_at,
+            updated_at: user.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -146,6 +182,17 @@ mod tests {
                 "message": "If this email can be registered, the next steps have been initiated."
             })
         );
+    }
+
+    #[test]
+    fn register_request_requires_first_and_last_name() {
+        let missing_first_name =
+            r#"{"email":"user@example.com","password":"Password123","last_name":"User"}"#;
+        let missing_last_name =
+            r#"{"email":"user@example.com","password":"Password123","first_name":"New"}"#;
+
+        assert!(serde_json::from_str::<RegisterRequest>(missing_first_name).is_err());
+        assert!(serde_json::from_str::<RegisterRequest>(missing_last_name).is_err());
     }
 
     #[test]

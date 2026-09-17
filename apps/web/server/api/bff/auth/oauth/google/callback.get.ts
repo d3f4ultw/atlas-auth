@@ -10,39 +10,51 @@ import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 import { emitTiming, genCorrelationId } from '~/server/utils/timing'
 import { resolvePostAuthRoute } from '~/utils/post-auth-route'
+import { normalizeAuthUser } from '~/utils/auth-identity'
+import {
+  clearOAuthBrowserProofCookie,
+  getOAuthBrowserProofCookie,
+  OAUTH_BROWSER_PROOF_HEADER,
+} from '~/server/utils/oauth-browser-proof'
 
 export default defineEventHandler(async (event) => {
-  const runtimeConfig = useRuntimeConfig(event)
-  const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
-  const query = getQuery(event)
-  const code = query.code
-  const state = query.state
-  const error = query.error
-
   const correlationId = genCorrelationId()
   const _start = performance.now()
 
-  // Determine upstream path based on available params.
-  // Normal flow: code + state. Cancellation: error=access_denied + state.
-  let upstreamPath: string
-
-  if (typeof code === 'string' && typeof state === 'string') {
-    upstreamPath = `/auth/oauth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
-  } else if (typeof error === 'string' && error === 'access_denied' && typeof state === 'string') {
-    upstreamPath = `/auth/oauth/google/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
-  } else {
-    return sendRedirect(event, '/login?error=oauth', 302)
-  }
-
-  const incomingUserAgent = getRequestHeader(event, 'user-agent')
-
   try {
+    const runtimeConfig = useRuntimeConfig(event)
+    const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
+    const browserProof = getOAuthBrowserProofCookie(event)
+
+    if (!browserProof) {
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    const query = getQuery(event)
+    const code = query.code
+    const state = query.state
+    const error = query.error
+
+    // Determine upstream path based on available params.
+    // Normal flow: code + state. Provider errors: error + state.
+    let upstreamPath: string
+
+    if (typeof code === 'string' && typeof state === 'string') {
+      upstreamPath = `/auth/oauth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
+    } else if (typeof error === 'string' && typeof state === 'string') {
+      upstreamPath = `/auth/oauth/google/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
+    } else {
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    const incomingUserAgent = getRequestHeader(event, 'user-agent')
     const callbackUrl = buildAuthServerUrl(upstreamPath)
     const clientIp = getCanonicalClientIp(event)
     const headers = buildAuthServerHeaders({
       headers: {
         Accept: 'application/json',
         'X-Correlation-Id': correlationId,
+        [OAUTH_BROWSER_PROOF_HEADER]: browserProof,
         ...(incomingUserAgent
           ? { 'user-agent': incomingUserAgent }
           : {}),
@@ -110,10 +122,7 @@ export default defineEventHandler(async (event) => {
       return sendRedirect(event, '/login?error=oauth', 302)
     }
 
-    const user = {
-      ...payload.user,
-      name: payload.user.name ?? undefined,
-    }
+    const user = normalizeAuthUser(payload.user)
 
     const tokens = {
       accessToken: payload.tokens.access_token,
@@ -142,6 +151,14 @@ export default defineEventHandler(async (event) => {
 
     return sendRedirect(event, '/login?error=oauth', 302)
   } finally {
+    try {
+      clearOAuthBrowserProofCookie(event)
+    } catch {
+      // Cleanup must never replace the existing generic OAuth response. A
+      // valid deployment has a configured public origin, so this is only a
+      // last-resort diagnostic for an invalid runtime configuration.
+      console.error('[Google OAuth browser proof cleanup failed]')
+    }
     emitTiming(correlationId, 'bff.oauth.callback.total', _start)
   }
 })

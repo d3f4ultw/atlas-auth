@@ -1,7 +1,7 @@
 -- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.
 -- PostgreSQL: 16
--- Source migration fingerprint: 51f4d205430475f124ca9d992d88dd9393036cbc7369c85545f05aab395305e9
--- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations
+-- Source migration fingerprint: c3cf2854ac5922040e79bcab0463daa223e9e0b411bab52affb0a52fbc14a030
+-- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations,20260903000001_split_user_name,20260905000001_sensitive_reauth_challenges,20260906000001_sensitive_reauth_page_access,20260906000002_sensitive_reauth_proof_lineage,20260906000003_sensitive_reauth_visit_state,20260908000001_password_update_access_grant,20260914000001_oauth_browser_binding,20260914000002_oauth_pkce_verifier
 -- Snapshot contains schema definitions only; migration-history rows are omitted.
 --
 -- PostgreSQL database dump
@@ -112,7 +112,9 @@ CREATE TABLE public.oauth_states (
     nonce text NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     used_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    browser_proof_hash text NOT NULL,
+    pkce_verifier_encrypted text NOT NULL
 );
 
 
@@ -199,6 +201,32 @@ CREATE TABLE public.security_events (
 --
 --
 
+CREATE TABLE public.sensitive_reauth_challenges (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    session_id uuid NOT NULL,
+    action text NOT NULL,
+    password_required boolean NOT NULL,
+    password_verified_at timestamp with time zone,
+    expires_at timestamp with time zone NOT NULL,
+    used_at timestamp with time zone,
+    failed_attempts integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    password_proof_source_challenge_id uuid,
+    visit_expires_at timestamp with time zone,
+    access_granted_at timestamp with time zone,
+    factor_recovery_code_id uuid,
+    CONSTRAINT sensitive_reauth_challenges_access_grant_action_check CHECK (((access_granted_at IS NULL) OR (action = 'access_password_update'::text))),
+    CONSTRAINT sensitive_reauth_challenges_action_check CHECK ((action = ANY (ARRAY['disable_two_factor'::text, 'regenerate_recovery_codes'::text, 'access_two_factor_management'::text, 'access_password_update'::text]))),
+    CONSTRAINT sensitive_reauth_challenges_password_update_shape_check CHECK (((action <> 'access_password_update'::text) OR ((password_required = false) AND (password_verified_at IS NULL) AND (password_proof_source_challenge_id IS NULL) AND (visit_expires_at IS NULL)))),
+    CONSTRAINT sensitive_reauth_challenges_recovery_reference_check CHECK (((factor_recovery_code_id IS NULL) OR ((action = 'access_password_update'::text) AND (access_granted_at IS NOT NULL)))),
+    CONSTRAINT sensitive_reauth_challenges_visit_expires_action_check CHECK (((visit_expires_at IS NULL) OR (action = 'access_two_factor_management'::text)))
+);
+
+
+--
+--
+
 CREATE TABLE public.sessions (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     user_id uuid NOT NULL,
@@ -235,7 +263,9 @@ CREATE TABLE public.users (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     totp_secret_encrypted text,
-    totp_enabled_at timestamp with time zone
+    totp_enabled_at timestamp with time zone,
+    first_name text,
+    last_name text
 );
 
 
@@ -335,6 +365,13 @@ ALTER TABLE ONLY public.refresh_tokens
 
 ALTER TABLE ONLY public.security_events
     ADD CONSTRAINT security_events_pkey PRIMARY KEY (id);
+
+
+--
+--
+
+ALTER TABLE ONLY public.sensitive_reauth_challenges
+    ADD CONSTRAINT sensitive_reauth_challenges_pkey PRIMARY KEY (id);
 
 
 --
@@ -482,6 +519,36 @@ CREATE INDEX security_events_user_id_idx ON public.security_events USING btree (
 --
 --
 
+CREATE INDEX sensitive_reauth_challenges_access_visit_idx ON public.sensitive_reauth_challenges USING btree (user_id, session_id, visit_expires_at) WHERE ((action = 'access_two_factor_management'::text) AND (password_required = true) AND (password_verified_at IS NOT NULL) AND (used_at IS NULL) AND (visit_expires_at IS NOT NULL));
+
+
+--
+--
+
+CREATE INDEX sensitive_reauth_challenges_active_idx ON public.sensitive_reauth_challenges USING btree (user_id, session_id, action, used_at, expires_at);
+
+
+--
+--
+
+CREATE INDEX sensitive_reauth_challenges_password_update_idx ON public.sensitive_reauth_challenges USING btree (user_id, session_id, used_at, expires_at) WHERE ((action = 'access_password_update'::text) AND (access_granted_at IS NOT NULL));
+
+
+--
+--
+
+CREATE INDEX sensitive_reauth_challenges_proof_source_idx ON public.sensitive_reauth_challenges USING btree (password_proof_source_challenge_id) WHERE (password_proof_source_challenge_id IS NOT NULL);
+
+
+--
+--
+
+CREATE INDEX sensitive_reauth_challenges_session_idx ON public.sensitive_reauth_challenges USING btree (session_id, used_at, expires_at);
+
+
+--
+--
+
 CREATE INDEX sessions_user_id_idx ON public.sessions USING btree (user_id);
 
 
@@ -560,6 +627,34 @@ ALTER TABLE ONLY public.security_events
 
 ALTER TABLE ONLY public.security_events
     ADD CONSTRAINT security_events_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+--
+
+ALTER TABLE ONLY public.sensitive_reauth_challenges
+    ADD CONSTRAINT sensitive_reauth_challenges_factor_recovery_code_id_fkey FOREIGN KEY (factor_recovery_code_id) REFERENCES public.recovery_codes(id) ON DELETE CASCADE;
+
+
+--
+--
+
+ALTER TABLE ONLY public.sensitive_reauth_challenges
+    ADD CONSTRAINT sensitive_reauth_challenges_password_proof_source_challeng_fkey FOREIGN KEY (password_proof_source_challenge_id) REFERENCES public.sensitive_reauth_challenges(id) ON DELETE CASCADE;
+
+
+--
+--
+
+ALTER TABLE ONLY public.sensitive_reauth_challenges
+    ADD CONSTRAINT sensitive_reauth_challenges_session_id_fkey FOREIGN KEY (session_id) REFERENCES public.sessions(id) ON DELETE CASCADE;
+
+
+--
+--
+
+ALTER TABLE ONLY public.sensitive_reauth_challenges
+    ADD CONSTRAINT sensitive_reauth_challenges_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

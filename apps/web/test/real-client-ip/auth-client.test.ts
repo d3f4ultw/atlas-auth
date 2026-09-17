@@ -23,8 +23,10 @@ const SHARED_AUTH_ROUTES = [
   ['server/api/bff/auth/2fa/challenge.post.ts', '/auth/2fa/challenge/verify'],
   ['server/api/bff/auth/2fa/confirm.post.ts', '/auth/2fa/confirm'],
   ['server/api/bff/auth/2fa/enroll.post.ts', '/auth/2fa/enroll'],
-  ['server/api/bff/auth/2fa/disable.post.ts', '/auth/2fa/disable'],
-  ['server/api/bff/auth/2fa/recovery-codes/regenerate.post.ts', '/auth/2fa/recovery-codes/regenerate'],
+  ['server/api/bff/auth/2fa/sensitive/start.post.ts', '/auth/2fa/sensitive/start'],
+  ['server/api/bff/auth/2fa/sensitive/password.post.ts', '/auth/2fa/sensitive/password'],
+  ['server/api/bff/auth/2fa/sensitive/finalize.post.ts', '/auth/2fa/sensitive/finalize'],
+  ['server/api/bff/auth/2fa/sensitive/cancel.post.ts', '/auth/2fa/sensitive/cancel'],
   ['server/api/bff/auth/oauth/capabilities.get.ts', '/auth/oauth/capabilities'],
 ] as const
 

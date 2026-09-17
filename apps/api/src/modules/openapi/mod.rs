@@ -84,4 +84,18 @@ mod tests {
 
         assert_eq!(openapi.info.title, "Application API");
     }
+
+    #[test]
+    fn auth_user_schema_contains_nullable_split_name_fields() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI document");
+        let user_schema = &document["components"]["schemas"]["AuthUserResponse"];
+        assert!(user_schema["properties"]["name"].is_object());
+        for field in ["first_name", "last_name"] {
+            assert_eq!(
+                user_schema["properties"][field]["type"],
+                serde_json::json!(["string", "null"]),
+                "{field} must be nullable"
+            );
+        }
+    }
 }

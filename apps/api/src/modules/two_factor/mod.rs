@@ -15,10 +15,12 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::common::authz;
 use crate::common::errors::{AppError, AppResult};
-use crate::common::{self, middleware::CanonicalClientIp, response::ApiResponse};
+use crate::common::{middleware::CanonicalClientIp, response::ApiResponse};
 use crate::modules::openapi::dto::{
-    EmptyOkApiResponse, ErrorResponse, RecoveryCodesRegenerateApiResponse,
+    EmptyOkApiResponse, ErrorResponse, SensitiveReauthFinalizeApiResponse,
+    SensitiveReauthPasswordApiResponse, SensitiveReauthStartApiResponse,
     TwoFactorChallengeVerifyApiResponse, TwoFactorConfirmApiResponse, TwoFactorEnrollApiResponse,
     TwoFactorStatusApiResponse,
 };
@@ -37,11 +39,6 @@ pub fn router() -> Router<AppState> {
         .route("/auth/2fa/status", get(status_handler))
         .route("/auth/2fa/enroll", post(enroll_handler))
         .route("/auth/2fa/confirm", post(confirm_handler))
-        .route("/auth/2fa/disable", post(disable_handler))
-        .route(
-            "/auth/2fa/recovery-codes/regenerate",
-            post(regenerate_handler),
-        )
         .route("/auth/challenge/status", post(challenge_status_handler))
 }
 
@@ -50,6 +47,70 @@ pub fn router() -> Router<AppState> {
 /// before merging.
 pub(crate) fn rate_limited_router() -> Router<AppState> {
     Router::new().route("/auth/2fa/challenge/verify", post(challenge_verify_handler))
+}
+
+/// Sensitive-action lifecycle routes are authenticated and session-bound, but
+/// are not credential-attempt routes. Keep them outside the password/factor IP
+/// Governors so opening, cancelling, or recreating a modal cannot consume a
+/// credential verification budget.
+pub(crate) fn sensitive_reauth_lifecycle_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/auth/2fa/sensitive/start",
+            post(sensitive_reauth_start_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/cancel",
+            post(sensitive_reauth_cancel_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/access",
+            post(sensitive_reauth_access_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/access/end",
+            post(sensitive_reauth_access_end_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/password-update/start",
+            post(password_update_access_start_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/password-update/cancel",
+            post(password_update_access_cancel_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/password-update/access",
+            post(password_update_access_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/password-update/access/end",
+            post(password_update_access_end_handler),
+        )
+}
+
+/// Password verification has its own canonical-IP Governor instance. The
+/// service still applies the identity-scoped password-failure limiter.
+pub(crate) fn sensitive_reauth_password_rate_limited_router() -> Router<AppState> {
+    Router::new().route(
+        "/auth/2fa/sensitive/password",
+        post(sensitive_reauth_password_handler),
+    )
+}
+
+/// Factor verification has its own canonical-IP Governor instance, separate
+/// from the password route. The service still applies the existing
+/// action-specific identity factor limiter.
+pub(crate) fn sensitive_reauth_factor_rate_limited_router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/auth/2fa/sensitive/finalize",
+            post(sensitive_reauth_finalize_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/password-update/finalize",
+            post(password_update_access_finalize_handler),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -76,9 +137,8 @@ fn header_to_str(headers: &HeaderMap, name: &str) -> Option<String> {
 /// # Steps
 /// 1. Extract the Bearer token.
 /// 2. Decode the JWT access token (verifying expiry via the library).
-/// 3. Look up the session row — the [`sessions::repository::find_session_by_id`]
-///    query already filters `expires_at > NOW()` and `revoked_at IS NULL`,
-///    so a `None` result means the session is invalid / expired / revoked.
+/// 3. Resolve the live session and current active user through the shared
+///    AuthServer authority path.
 ///
 /// # Returns
 /// A tuple of `(user_id, session_row)` on success.
@@ -90,14 +150,8 @@ async fn validate_bearer_session(
         AppError::Authentication("missing or invalid Authorization header".into())
     })?;
 
-    let claims = common::jwt::decode_access_token(&token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Authentication("invalid or expired access token".into()))?;
-
-    let session = sessions::repository::find_session_by_id(&state.db, claims.sid)
-        .await?
-        .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
-
-    Ok((claims.sub, session))
+    let context = authz::require_live_session(state, &token).await?;
+    Ok((context.user.id, context.session))
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +172,7 @@ async fn validate_bearer_session(
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-async fn status_handler(
+pub(crate) async fn status_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<dto::StatusResponse>> {
@@ -142,7 +196,7 @@ async fn status_handler(
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-async fn enroll_handler(
+pub(crate) async fn enroll_handler(
     State(state): State<AppState>,
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
@@ -171,7 +225,7 @@ async fn enroll_handler(
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-async fn confirm_handler(
+pub(crate) async fn confirm_handler(
     State(state): State<AppState>,
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
@@ -184,70 +238,362 @@ async fn confirm_handler(
     Ok(ApiResponse::ok(resp))
 }
 
-/// `POST /auth/2fa/disable` — turn off TOTP for the authenticated user.
-/// A valid TOTP code (or recovery code) plus the account password are
-/// required.
+/// Start server-backed re-authentication for one supported sensitive action.
+/// The BFF receives the opaque challenge id and stores it in an HttpOnly
+/// cookie; browser JavaScript receives only the next step.
 #[utoipa::path(
     post,
-    path = "/auth/2fa/disable",
+    path = "/auth/2fa/sensitive/start",
     tag = "2fa",
-    request_body = crate::modules::two_factor::dto::DisableRequest,
-    security(
-        ("bearer_auth" = [])
-    ),
+    request_body = crate::modules::two_factor::dto::SensitiveReauthStartRequest,
+    security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "TOTP disabled successfully", body = EmptyOkApiResponse),
+        (status = 200, description = "Sensitive-action re-authentication challenge started", body = SensitiveReauthStartApiResponse),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 403, description = "An active Two-Factor management visit is required", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
     )
 )]
-async fn disable_handler(
+pub(crate) async fn sensitive_reauth_start_handler(
     State(state): State<AppState>,
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
-    Json(body): Json<dto::DisableRequest>,
-) -> AppResult<ApiResponse<()>> {
-    let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
+    Json(body): Json<dto::SensitiveReauthStartRequest>,
+) -> AppResult<ApiResponse<dto::SensitiveReauthStartResponse>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
     let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
-    service::disable(
+    let resp = service::start_sensitive_reauth(
         &state,
         user_id,
-        &body.code,
-        body.password.as_deref(),
+        session.id,
+        body.action,
+        body.access_grant_id.as_ref().map(|id| *id.expose()),
         Some(&ip),
         ua.as_deref(),
+    )
+    .await?;
+    Ok(ApiResponse::ok(resp))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password",
+    tag = "2fa",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password proof accepted; factor verification is next", body = SensitiveReauthPasswordApiResponse),
+        (status = 400, description = "Bad request or invalid challenge", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn sensitive_reauth_password_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthPasswordRequest>,
+) -> AppResult<ApiResponse<dto::SensitiveReauthPasswordResponse>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    let ip = client_ip.to_string();
+    let ua = header_to_str(&headers, "user-agent");
+    let resp = service::verify_sensitive_reauth_password(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+        body.password.expose(),
+        Some(&ip),
+        ua.as_deref(),
+    )
+    .await?;
+    Ok(ApiResponse::ok(resp))
+}
+
+/// Validate a password-verified page-access grant without consuming it.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/access",
+    tag = "2fa",
+    request_body = crate::modules::two_factor::dto::SensitiveReauthAccessRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Sensitive page-access grant is valid", body = EmptyOkApiResponse),
+        (status = 400, description = "Bad request or invalid grant", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn sensitive_reauth_access_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthAccessRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::validate_sensitive_reauth_access(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
     )
     .await?;
     Ok(ApiResponse::empty())
 }
 
-/// `POST /auth/2fa/recovery-codes/regenerate` — replace existing recovery
-/// codes with a fresh set.  Requires a valid TOTP code (recovery codes are
-/// NOT accepted for this operation).
+/// End the current Two-Factor management visit. The operation is
+/// intentionally idempotent: only the exact current user/session and the
+/// fixed page-access action can be marked terminal, while stale or mismatched
+/// opaque handles reveal no state.
 #[utoipa::path(
     post,
-    path = "/auth/2fa/recovery-codes/regenerate",
+    path = "/auth/2fa/sensitive/access/end",
     tag = "2fa",
-    request_body = crate::modules::two_factor::dto::RecoveryCodesRegenerateRequest,
-    security(
-        ("bearer_auth" = [])
-    ),
+    request_body = crate::modules::two_factor::dto::SensitiveReauthAccessRequest,
+    security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Recovery codes regenerated", body = RecoveryCodesRegenerateApiResponse,
-            example = json!({"data": {"recovery_codes": ["AAAA-BBBB-CCCC-DDDD", "EEEE-FFFF-GGGG-HHHH"]}, "status": "ok"})),
+        (status = 200, description = "Two-Factor management visit ended", body = EmptyOkApiResponse),
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
-async fn regenerate_handler(
+pub(crate) async fn sensitive_reauth_access_end_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<dto::RecoveryCodesRegenerateRequest>,
-) -> AppResult<ApiResponse<dto::RecoveryCodesRegenerateResponse>> {
-    let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
-    let resp = service::regenerate_recovery_codes(&state, user_id, &body.code).await?;
+    Json(body): Json<dto::SensitiveReauthAccessRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::end_sensitive_reauth_access(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+    )
+    .await?;
+    Ok(ApiResponse::empty())
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/finalize",
+    tag = "2fa",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Sensitive action completed", body = SensitiveReauthFinalizeApiResponse),
+        (status = 400, description = "Bad request or invalid challenge/factor", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn sensitive_reauth_finalize_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthFinalizeRequest>,
+) -> AppResult<ApiResponse<dto::SensitiveReauthFinalizeResponse>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    let ip = client_ip.to_string();
+    let ua = header_to_str(&headers, "user-agent");
+    let resp = service::finalize_sensitive_reauth(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+        body.code.expose(),
+        Some(&ip),
+        ua.as_deref(),
+    )
+    .await?;
     Ok(ApiResponse::ok(resp))
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/cancel",
+    tag = "2fa",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Sensitive-action challenge cancelled", body = EmptyOkApiResponse),
+        (status = 400, description = "Bad request or invalid challenge", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn sensitive_reauth_cancel_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthCancelRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::cancel_sensitive_reauth(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+    )
+    .await?;
+    Ok(ApiResponse::empty())
+}
+
+// ---------------------------------------------------------------------------
+// Password-update access handlers
+// ---------------------------------------------------------------------------
+
+/// Start the fixed `access_password_update` factor challenge. The action is
+/// selected by this route, never by a browser-supplied action field.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password-update/start",
+    tag = "2fa",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password-update factor challenge started", body = SensitiveReauthStartApiResponse),
+        (status = 400, description = "Bad request", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn password_update_access_start_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+) -> AppResult<ApiResponse<dto::SensitiveReauthStartResponse>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    let ip = client_ip.to_string();
+    let ua = header_to_str(&headers, "user-agent");
+    let resp = service::start_sensitive_reauth(
+        &state,
+        user_id,
+        session.id,
+        dto::SensitiveReauthAction::AccessPasswordUpdate,
+        None,
+        Some(&ip),
+        ua.as_deref(),
+    )
+    .await?;
+    Ok(ApiResponse::ok(resp))
+}
+
+/// Validate the password-update grant without consuming or extending it.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password-update/access",
+    tag = "2fa",
+    request_body = crate::modules::two_factor::dto::PasswordUpdateAccessRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password-update page access is valid", body = EmptyOkApiResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 403, description = "Password-update access is required", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn password_update_access_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::PasswordUpdateAccessRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::validate_password_update_access(
+        &state,
+        user_id,
+        session.id,
+        body.challenge_id.map(|id| *id.expose()),
+    )
+    .await?;
+    Ok(ApiResponse::empty())
+}
+
+/// Verify a TOTP or recovery code and promote the same row into the active
+/// password-update view grant.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password-update/finalize",
+    tag = "2fa",
+    request_body = crate::modules::two_factor::dto::SensitiveReauthFinalizeRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password-update access granted", body = SensitiveReauthFinalizeApiResponse),
+        (status = 400, description = "Invalid factor or challenge", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn password_update_access_finalize_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthFinalizeRequest>,
+) -> AppResult<ApiResponse<dto::SensitiveReauthFinalizeResponse>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    let ip = client_ip.to_string();
+    let ua = header_to_str(&headers, "user-agent");
+    let resp = service::finalize_password_update_access(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+        body.code.expose(),
+        Some(&ip),
+        ua.as_deref(),
+    )
+    .await?;
+    Ok(ApiResponse::ok(resp))
+}
+
+/// Cancel a pending or active password-update grant. The action is fixed by
+/// the handler and cannot cancel a management challenge.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password-update/cancel",
+    tag = "2fa",
+    request_body = crate::modules::two_factor::dto::SensitiveReauthCancelRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password-update access cancelled", body = EmptyOkApiResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn password_update_access_cancel_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthCancelRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::cancel_password_update_access(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+    )
+    .await?;
+    Ok(ApiResponse::empty())
+}
+
+/// Revoke a password-update view grant when the protected route is exited.
+/// Terminal/missing rows are intentionally treated as idempotent success.
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/password-update/access/end",
+    tag = "2fa",
+    request_body = crate::modules::two_factor::dto::SensitiveReauthAccessRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Password-update access ended", body = EmptyOkApiResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub(crate) async fn password_update_access_end_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveReauthAccessRequest>,
+) -> AppResult<ApiResponse<()>> {
+    let (user_id, session) = validate_bearer_session(&state, &headers).await?;
+    service::end_password_update_access(
+        &state,
+        user_id,
+        session.id,
+        *body.challenge_id.expose(),
+    )
+    .await?;
+    Ok(ApiResponse::empty())
 }
 
 /// `POST /auth/2fa/challenge/verify` — complete a step-up TOTP challenge

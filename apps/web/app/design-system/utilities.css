@@ -39,7 +39,8 @@ button:not(:disabled) {
 .btn,
 .btn-cream,
 .btn-dark-secondary,
-.btn-primary {
+.btn-primary,
+.btn-auth-blue {
   @apply inline-flex cursor-pointer items-center justify-center gap-2 rounded-[var(--radius-control)] px-4 text-sm font-semibold;
   height: 2.75rem !important;
   min-height: 2.75rem !important;
@@ -56,7 +57,8 @@ button:not(:disabled) {
 .btn:active,
 .btn-cream:active,
 .btn-dark-secondary:active,
-.btn-primary:active {
+.btn-primary:active,
+.btn-auth-blue:active {
   transform: scale(0.97);
 }
 
@@ -65,10 +67,12 @@ button:not(:disabled) {
 .btn-cream:disabled,
 .btn-dark-secondary:disabled,
 .btn-primary:disabled,
+.btn-auth-blue:disabled,
 .btn[aria-busy='true'],
 .btn-cream[aria-busy='true'],
 .btn-dark-secondary[aria-busy='true'],
-.btn-primary[aria-busy='true'] {
+.btn-primary[aria-busy='true'],
+.btn-auth-blue[aria-busy='true'] {
   cursor: not-allowed;
   opacity: 0.55;
   transform: none;
@@ -119,6 +123,23 @@ button:not(:disabled) {
               0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-auth-primary-focus);
 }
 
+/* ── Blue auth submit CTA ────────────────────────────── */
+.btn-auth-blue {
+  height: calc(2.75rem - 2px) !important;
+  min-height: calc(2.75rem - 2px) !important;
+  background-color: var(--ui-primary);
+  border: 1px solid var(--ui-primary);
+  color: var(--ui-text-inverted);
+}
+.btn-auth-blue:hover {
+  background-color: color-mix(in srgb, var(--ui-primary) 75%, transparent);
+  border-color: color-mix(in srgb, var(--ui-primary) 75%, transparent);
+}
+.btn-auth-blue:active {
+  background-color: color-mix(in srgb, var(--ui-primary) 75%, transparent);
+  border-color: color-mix(in srgb, var(--ui-primary) 75%, transparent);
+}
+
 /* ── Secondary — nav + recovery actions ─────────────── */
 .btn-dark-secondary {
   background-color: var(--color-secondary);
@@ -167,8 +188,49 @@ button:not(:disabled) {
 }
 
 /* ─────────────────────────────────────────────────────────
-   Input
+   Shared form-control focus state
    ───────────────────────────────────────────────────────── */
+.form-control-focus:not(:disabled)[aria-invalid='true'] {
+  --tw-ring-color: var(--color-error) !important;
+  border-color: var(--color-error) !important;
+}
+
+.form-control-focus-group[aria-invalid='true'] .form-control-focus:not(:disabled) {
+  --tw-ring-color: var(--color-error) !important;
+  border-color: var(--color-error) !important;
+}
+
+.form-control-focus:not(:disabled):focus,
+.form-control-focus:not(:disabled):focus-visible,
+.input:not(:disabled):focus,
+.input:not(:disabled):focus-visible {
+  --tw-ring-color: transparent !important;
+  box-shadow: none !important;
+  outline: 2px solid var(--color-link-focus) !important;
+  outline-offset: 0 !important;
+}
+
+.form-control-focus:not(:disabled)[aria-invalid='true']:focus,
+.form-control-focus:not(:disabled)[aria-invalid='true']:focus-visible,
+.input:not(:disabled)[aria-invalid='true']:focus,
+.input:not(:disabled)[aria-invalid='true']:focus-visible {
+  --tw-ring-color: transparent !important;
+  border-color: var(--color-error) !important;
+  box-shadow: none !important;
+  outline: 2px solid var(--color-error) !important;
+  outline-offset: 0 !important;
+}
+
+.form-control-focus-group[aria-invalid='true'] .form-control-focus:not(:disabled):focus,
+.form-control-focus-group[aria-invalid='true'] .form-control-focus:not(:disabled):focus-visible {
+  --tw-ring-color: transparent !important;
+  border-color: var(--color-error) !important;
+  box-shadow: none !important;
+  outline: 2px solid var(--color-error) !important;
+  outline-offset: 0 !important;
+}
+
+/* ── Legacy .input alias ────────────────────────────────── */
 .input {
   @apply w-full rounded-[var(--radius-control)] border bg-sunken px-3.5 py-2.5 text-sm text-foreground;
   border-color: var(--color-input-border);
@@ -184,9 +246,7 @@ button:not(:disabled) {
 }
 .input:focus,
 .input:focus-visible {
-  outline: none;
   border-color: var(--color-input-focus);
-  box-shadow: 0 0 0 3px var(--color-accent-soft);
 }
 .input:disabled {
   cursor: not-allowed;

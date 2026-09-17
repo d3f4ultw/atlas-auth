@@ -7,26 +7,118 @@ const REGISTER_MESSAGE = 'If this email can be registered, the next steps have b
 const CHALLENGE_TOKEN = '550e8400-e29b-41d4-a716-446655440000'
 const TEST_CHALLENGE_COOKIE_NAME = 'new-product.challenge-token'
 
-test('register returns only the verification flag and sets a secure challenge cookie', async () => {
-  // Given: AuthServer accepts a new registration and returns a challenge UUID.
-  const harness = buildRegisterRouteHarness({
-    message: REGISTER_MESSAGE,
-    challenge_token: CHALLENGE_TOKEN,
-  }, undefined, { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME })
+test('register normalizes token-present and message-only AuthServer responses to the same neutral result', async () => {
+  const outcomes = []
 
-  // When: the BFF register route handles the validated AuthServer response.
-  const result = await harness.run()
+  for (const response of [
+    { message: REGISTER_MESSAGE, challenge_token: CHALLENGE_TOKEN },
+    { message: REGISTER_MESSAGE },
+  ]) {
+    // Given: the browser has a stale challenge cookie and AuthServer accepts
+    // registration with either of its private response shapes.
+    const staleToken = 'stale-challenge-token'
+    const harness = buildRegisterRouteHarness(
+      response,
+      TEST_CHALLENGE_COOKIE_NAME + '=' + staleToken,
+      { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME },
+    )
 
-  // Then: the browser receives exactly the safe flag and never receives the UUID.
-  assert.deepEqual(result, { requiresEmailVerification: true })
-  assert.equal(JSON.stringify(result), '{"requiresEmailVerification":true}')
-  assert.doesNotMatch(JSON.stringify(result), new RegExp(CHALLENGE_TOKEN))
-  assert.deepEqual(harness.setCookieHeaders, [
-    TEST_CHALLENGE_COOKIE_NAME + '=' + CHALLENGE_TOKEN + '; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax',
-  ])
-  assert.deepEqual(harness.clearCookieHeaders, [])
-  assert.equal(harness.authCalls[0]?.path, '/auth/register')
-  assert.equal(harness.authCalls[0]?.options.validate?.({ message: REGISTER_MESSAGE }), true)
+    // When: the BFF handles the accepted AuthServer response.
+    const result = await harness.run()
+
+    // Then: the browser sees only the neutral contract and a deleted cookie.
+    assert.deepEqual(result, { status: 'ok' })
+    assert.equal(JSON.stringify(result), '{"status":"ok"}')
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(CHALLENGE_TOKEN))
+    assert.doesNotMatch(JSON.stringify(result), /requiresEmailVerification/)
+    assert.deepEqual(harness.setCookieHeaders, [])
+    assert.deepEqual(harness.clearCookieHeaders, [
+      TEST_CHALLENGE_COOKIE_NAME + '=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax',
+    ])
+    assert.equal(harness.clearCookies.length, 1)
+    assert.equal(harness.authCalls[0]?.path, '/auth/register')
+    assert.equal(harness.authCalls[0]?.options.validate?.({ message: REGISTER_MESSAGE }), true)
+    assert.deepEqual(harness.authCalls[0]?.options.body, {
+      first_name: 'New User',
+      last_name: 'Example',
+      email: 'new-user@example.com',
+      password: 'Password123',
+      turnstile_token: 'test-turnstile-token',
+    })
+    assert.equal('name' in (harness.authCalls[0]?.options.body ?? {}), false)
+
+    outcomes.push({ result, setCookieHeaders: harness.setCookieHeaders, clearCookieHeaders: harness.clearCookieHeaders })
+  }
+
+  assert.deepEqual(outcomes[0], outcomes[1])
+})
+
+test('register rejects missing and whitespace-only name parts before calling AuthServer', async () => {
+  for (const requestBody of [
+    { email: 'new-user@example.com', password: 'Password123', lastName: 'Example' },
+    { email: 'new-user@example.com', password: 'Password123', firstName: 'New User' },
+    { email: 'new-user@example.com', password: 'Password123', firstName: '   ', lastName: 'Example' },
+    { email: 'new-user@example.com', password: 'Password123', firstName: 'New User', lastName: '\t' },
+  ]) {
+    const harness = buildRegisterRouteHarness(
+      { message: REGISTER_MESSAGE },
+      undefined,
+      { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME, requestBody },
+    )
+
+    assert.deepEqual(await harness.run(), { error: 'VALIDATION_ERROR' })
+    assert.equal(harness.authCalls.length, 0)
+  }
+})
+
+test('register trims name boundaries and preserves internal whitespace and Unicode', async () => {
+  const harness = buildRegisterRouteHarness(
+    { message: REGISTER_MESSAGE },
+    undefined,
+    {
+      challengeCookieName: TEST_CHALLENGE_COOKIE_NAME,
+      requestBody: {
+        email: 'new-user@example.com',
+        password: 'Password123',
+        firstName: '  María  José  ',
+        lastName: '  Анна-Мария  ',
+      },
+    },
+  )
+
+  await harness.run()
+
+  assert.deepEqual(harness.authCalls[0]?.options.body, {
+    first_name: 'María  José',
+    last_name: 'Анна-Мария',
+    email: 'new-user@example.com',
+    password: 'Password123',
+    turnstile_token: undefined,
+  })
+})
+
+test('register enforces the 100 Unicode-code-point boundary for both parts', async () => {
+  for (const [field, value, shouldPass] of [
+    ['firstName', 'é'.repeat(100), true],
+    ['lastName', '山'.repeat(100), true],
+    ['firstName', 'é'.repeat(101), false],
+    ['lastName', '山'.repeat(101), false],
+  ] as const) {
+    const requestBody = {
+      email: 'new-user@example.com',
+      password: 'Password123',
+      firstName: field === 'firstName' ? value : 'First',
+      lastName: field === 'lastName' ? value : 'Last',
+    }
+    const harness = buildRegisterRouteHarness(
+      { message: REGISTER_MESSAGE },
+      undefined,
+      { challengeCookieName: TEST_CHALLENGE_COOKIE_NAME, requestBody },
+    )
+
+    await harness.run()
+    assert.equal(harness.authCalls.length > 0, shouldPass, `${field} boundary`)
+  }
 })
 
 for (const scenario of ['duplicate registration', 'delivery failure'] as const) {

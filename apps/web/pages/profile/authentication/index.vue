@@ -14,6 +14,7 @@ const compactSettingsCardUi = {
 const statusIsKnown = computed(() => status.value !== undefined && !error.value)
 const statusIsPending = computed(() => pending.value && !statusIsKnown.value)
 const statusHasError = computed(() => !pending.value && !statusIsKnown.value && Boolean(error.value))
+const showConfirmAccessModal = ref(false)
 
 const buttonLabel = computed<string>(() => {
   if (statusIsKnown.value && status.value) {
@@ -24,12 +25,16 @@ const buttonLabel = computed<string>(() => {
 })
 
 async function handleButton() {
-  if (status.value) {
-    await navigateTo('/profile/authentication/two-factor')
+  if (!statusIsKnown.value || !status.value) {
+    await refresh()
     return
   }
 
-  await refresh()
+  showConfirmAccessModal.value = true
+}
+
+async function handleAccessCompleted(): Promise<void> {
+  await navigateTo('/profile/authentication/two-factor')
 }
 </script>
 
@@ -38,7 +43,7 @@ async function handleButton() {
     <div class="mx-auto max-w-5xl space-y-4">
       <UCard
         :ui="compactSettingsCardUi"
-        class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+        class="!bg-surface !w-full sm:!w-[48rem] !max-w-full !mx-auto"
       >
         <UAlert
           v-if="statusHasError"
@@ -73,6 +78,10 @@ async function handleButton() {
         </div>
       </UCard>
 
+      <ProfileConfirmAccessModal
+        v-model:open="showConfirmAccessModal"
+        @completed="handleAccessCompleted"
+      />
     </div>
   </UToaster>
 </template>

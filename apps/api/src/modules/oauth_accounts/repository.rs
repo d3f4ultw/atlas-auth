@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::Executor;
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
@@ -16,11 +16,14 @@ pub struct OAuthAccountRow {
     pub updated_at: DateTime<Utc>,
 }
 
-pub async fn find_by_provider_and_account_id(
-    pool: &PgPool,
+pub async fn find_by_provider_and_account_id<'c, E>(
+    executor: E,
     provider: &str,
     provider_account_id: &str,
-) -> AppResult<Option<OAuthAccountRow>> {
+) -> AppResult<Option<OAuthAccountRow>>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
     sqlx::query_as::<_, OAuthAccountRow>(
         "SELECT id, user_id, provider, provider_account_id, \
                 provider_email, provider_email_verified, created_at, updated_at \
@@ -29,19 +32,22 @@ pub async fn find_by_provider_and_account_id(
     )
     .bind(provider)
     .bind(provider_account_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::from)
 }
 
-pub async fn create_oauth_account(
-    pool: &PgPool,
+pub async fn create_oauth_account<'c, E>(
+    executor: E,
     user_id: Uuid,
     provider: &str,
     provider_account_id: &str,
     provider_email: Option<&str>,
     provider_email_verified: Option<bool>,
-) -> AppResult<OAuthAccountRow> {
+) -> AppResult<OAuthAccountRow>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
     sqlx::query_as::<_, OAuthAccountRow>(
         "INSERT INTO oauth_accounts \
          (id, user_id, provider, provider_account_id, provider_email, provider_email_verified) \
@@ -55,7 +61,7 @@ pub async fn create_oauth_account(
     .bind(provider_account_id)
     .bind(provider_email)
     .bind(provider_email_verified)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(AppError::from)
 }

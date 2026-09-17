@@ -215,7 +215,7 @@ mod tests {
         EmailVerificationContext {
             user_email: "user@example.com",
             user_name: name,
-            verification_code: "AB12cd34",
+            verification_code: "9b4e4bc2",
             expires_in_minutes: 15,
             application_name: "Application",
         }
@@ -231,7 +231,7 @@ mod tests {
     fn verification_plain_contains_code() {
         let (_, plain, _) = render_verification_email(&verification_context(Some("Jane")));
         assert!(
-            plain.contains("AB12cd34"),
+            plain.contains("9b4e4bc2"),
             "plain body missing code: {plain}"
         );
     }

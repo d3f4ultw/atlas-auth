@@ -3,11 +3,11 @@
 //! This binary deliberately owns no schema definitions. It embeds and runs the
 //! canonical SQLx migrations from `apps/api/migrations/`, then exits. The
 //! development container invokes it before starting the API server. The
-//! production runtime image copies only the API server executable, so this is
-//! not a production startup migration path.
+//! production runtime has a separate explicitly authorized one-shot migration
+//! executable, so this remains a development-only migration path.
 
 use anyhow::{Context, Result};
-use sqlx::postgres::PgPoolOptions;
+use api::db::migrate::run_migrations;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -18,18 +18,7 @@ async fn main() -> Result<()> {
     let database_url = std::env::var("DATABASE_URL")
         .context("DATABASE_URL must be set for API database migrations")?;
 
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .context("failed to connect to the API PostgreSQL database")?;
-
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .context("API database migrations failed")?;
-
-    pool.close().await;
+    run_migrations(&database_url).await?;
     println!("API database migrations complete.");
     Ok(())
 }

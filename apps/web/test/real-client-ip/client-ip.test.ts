@@ -12,11 +12,58 @@ import {
   trustedCidrContains,
 } from '../../server/utils/client-ip'
 import {
+  getCanonicalClientIp,
   parseBffClientIpConfig,
   ClientIpBoundaryError,
   isClientIpBoundaryError,
 } from '../../server/utils/client-ip-request'
 import { readWebSource } from '../logout-session-sync/helpers'
+
+type RuntimeConfig = {
+  readonly clientIpMode?: string
+  readonly trustedIngressCidrs?: string
+  readonly appEnv?: string
+}
+
+type RuntimeGlobal = typeof globalThis & {
+  useRuntimeConfig?: () => RuntimeConfig
+}
+
+const runtimeGlobal = globalThis as RuntimeGlobal
+const originalUseRuntimeConfig = runtimeGlobal.useRuntimeConfig
+let activeRuntimeConfig: RuntimeConfig = {
+  clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+  trustedIngressCidrs: '',
+  appEnv: 'development',
+}
+
+runtimeGlobal.useRuntimeConfig = () => activeRuntimeConfig
+
+test.after(() => {
+  if (originalUseRuntimeConfig) {
+    runtimeGlobal.useRuntimeConfig = originalUseRuntimeConfig
+  } else {
+    delete runtimeGlobal.useRuntimeConfig
+  }
+})
+
+function makeRequestEvent(
+  remoteAddress: string | undefined,
+  headers: Record<string, string | readonly string[] | undefined> = {},
+): Parameters<typeof getCanonicalClientIp>[0] {
+  return {
+    node: {
+      req: {
+        headers,
+        socket: { remoteAddress },
+      },
+    },
+  }
+}
+
+function useRuntimeConfig(config: RuntimeConfig): void {
+  activeRuntimeConfig = config
+}
 
 test('canonical IP parser accepts IPv4 and canonical IPv6 while normalizing mapped IPv6', () => {
   // Given: native IPv4, expanded IPv6, and an IPv4-mapped IPv6 literal.
@@ -170,6 +217,94 @@ test('parseBffClientIpConfig accepts local-development with appEnv=development',
   // When/Then: only explicit development environment unlocks the mode.
   assert.equal(config.mode, CLIENT_IP_MODE.LOCAL_DEVELOPMENT)
   assert.equal(config.trustedCidrs.length, 0)
+})
+
+test('getCanonicalClientIp uses the local-development loopback fallback for synthetic empty and missing peers', () => {
+  // Given: the explicit development-only mode and the two synthetic SSR peer shapes.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+    trustedIngressCidrs: '',
+    appEnv: 'development',
+  })
+
+  // When/Then: both representations are classified as a missing peer and use loopback.
+  for (const remoteAddress of ['', undefined]) {
+    assert.equal(getCanonicalClientIp(makeRequestEvent(remoteAddress)).value, '127.0.0.1')
+  }
+})
+
+test('getCanonicalClientIp preserves valid real peers in local development', () => {
+  // Given: a real canonical peer in local-development mode.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+    trustedIngressCidrs: '',
+    appEnv: 'development',
+  })
+
+  // When/Then: the real peer is returned instead of the synthetic fallback.
+  assert.equal(getCanonicalClientIp(makeRequestEvent('192.0.2.7')).value, '192.0.2.7')
+})
+
+test('getCanonicalClientIp still rejects malformed, padded, and multi-value real peers', () => {
+  // Given: non-empty peer values that cannot identify one usable IP address.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+    trustedIngressCidrs: '',
+    appEnv: 'development',
+  })
+  const invalidPeers = [
+    'not-an-ip',
+    ' 192.0.2.7',
+    '192.0.2.7 ',
+    '192.0.2.7,198.51.100.8',
+  ]
+
+  // When/Then: only the empty synthetic representation is fallback-eligible; these remain parser errors.
+  for (const peer of invalidPeers) {
+    assert.throws(
+      () => getCanonicalClientIp(makeRequestEvent(peer)),
+      (error: unknown) => error instanceof ClientIpParseError,
+      peer,
+    )
+  }
+})
+
+test('getCanonicalClientIp fails closed for an empty peer outside local development', () => {
+  // Given: production trusted-header mode with a configured trusted ingress network.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER,
+    trustedIngressCidrs: '10.0.0.0/8',
+    appEnv: 'production',
+  })
+
+  // When/Then: an empty peer is still a boundary error and never receives loopback fallback.
+  assert.throws(
+    () => getCanonicalClientIp(makeRequestEvent('', { 'cf-connecting-ip': '198.51.100.77' })),
+    (error: unknown) => error instanceof ClientIpBoundaryError && error.reason === 'missing-peer',
+  )
+
+  // The local-development mode itself is also invalid outside development,
+  // so an empty peer cannot unlock the fallback through an environment mismatch.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
+    trustedIngressCidrs: '',
+    appEnv: 'production',
+  })
+  assert.throws(
+    () => getCanonicalClientIp(makeRequestEvent('')),
+    (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
+  )
+})
+
+test('renderer middleware does not promote a forwarded IP after boundary failure', () => {
+  // Given: the production middleware source and its fail-closed resolver.
+  const source = readWebSource('server/middleware/client-ip-context.ts')
+
+  // When/Then: renderer context can only come from getCanonicalClientIp; the
+  // middleware has no direct Cloudflare-header fallback of its own.
+  assert.match(source, /getCanonicalClientIp/)
+  assert.doesNotMatch(source, /cf-connecting-ip/)
+  assert.doesNotMatch(source, /parseCanonicalIp/)
 })
 
 test('parseBffClientIpConfig passes trusted-header with valid CIDRs and any appEnv', () => {

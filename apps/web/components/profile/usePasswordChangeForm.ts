@@ -45,8 +45,12 @@ function getBffErrorMessage(error: unknown, fallback: string, translate: (key: s
 }
 
 export function usePasswordChangeForm(
-  twoFactorEnabled: Readonly<Ref<boolean | null>>,
+  // The dedicated page passes undefined only after its server-side route
+  // guard has accepted the disabled-2FA path. The modal passes the live
+  // status ref and keeps its existing factor behavior.
+  twoFactorEnabled: Readonly<Ref<boolean | null>> | undefined,
   onSuccess: () => void,
+  onAccessRequired: () => void = () => {},
 ) {
   const { t } = useI18n()
   const { changePassword } = useWebAuth()
@@ -96,7 +100,7 @@ export function usePasswordChangeForm(
   })
 
   const verificationCodeError = computed<string | null>(() => {
-    if (twoFactorEnabled.value !== true) return null
+    if (twoFactorEnabled?.value !== true) return null
     if (isAuthenticatorMode.value) {
       return /^\d{6}$/.test(verificationCode.value) ? null : t('profile.password.errors.authenticationCode')
     }
@@ -108,7 +112,7 @@ export function usePasswordChangeForm(
       currentPasswordError.value !== null
       || newPasswordError.value !== null
       || confirmPasswordError.value !== null
-      || twoFactorEnabled.value === null
+      || twoFactorEnabled?.value === null
     ) {
       return false
     }
@@ -146,7 +150,7 @@ export function usePasswordChangeForm(
     passwordFieldsTouched.current = true
     passwordFieldsTouched.next = true
     passwordFieldsTouched.confirm = true
-    passwordFieldsTouched.verificationCode = twoFactorEnabled.value === true
+    passwordFieldsTouched.verificationCode = twoFactorEnabled?.value === true
   }
 
   function setVerificationCode(value: string | number | null | undefined): void {
@@ -182,7 +186,7 @@ export function usePasswordChangeForm(
       }
     }
 
-    if (twoFactorEnabled.value !== true) return
+    if (twoFactorEnabled?.value !== true) return
 
     try {
       await refreshTwoFactorStatus()
@@ -208,11 +212,18 @@ export function usePasswordChangeForm(
         await changePassword(
           currentPassword.value,
           newPassword.value,
-          twoFactorEnabled.value ? verificationCode.value : undefined,
         )
       } catch (error) {
         if (isSessionLossCode(getBffErrorCode(error))) {
           await handleSessionLoss()
+          return
+        }
+
+        if (getBffErrorCode(error) === 'PASSWORD_UPDATE_ACCESS_REQUIRED') {
+          // A protected action can race grant revocation after route entry.
+          // Return silently to the launcher so the next attempt starts a new
+          // factor verification instead of displaying a mutation error.
+          onAccessRequired()
           return
         }
 

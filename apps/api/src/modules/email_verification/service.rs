@@ -1,15 +1,17 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::common::authz;
 use crate::common::email::template::{
     render_verification_email, resolve_app_name, EmailVerificationContext,
 };
 use crate::common::email::{DynEmailSender, OutgoingEmail};
 use crate::common::errors::{AppError, AppResult};
+use crate::common::identity;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens;
 use crate::modules::auth::dto::{AuthUserResponse, LoginResponse};
@@ -42,6 +44,45 @@ fn max_resends_for_challenge_type(challenge_type: &str) -> Option<i64> {
 const MAX_ACCOUNT_DELIVERIES_PER_WINDOW: i64 = 3;
 
 const INVALID_CODE_MESSAGE: &str = "invalid or expired verification code";
+
+fn is_ascii_hex_verification_code(code: &str) -> bool {
+    code.len() == tokens::VERIFICATION_CODE_LEN
+        && code.as_bytes().iter().all(|byte| {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(byte) || (b'A'..=b'F').contains(byte)
+        })
+}
+
+/// Matches a submitted code against a stored digest while preserving the
+/// legacy case-sensitive behavior before the configured cutover. The exact
+/// submitted value is always tried first. A second digest attempt is only
+/// eligible for tokens issued at or after the cutover and for an 8-byte ASCII
+/// hexadecimal submission whose lowercase form differs from what was sent.
+fn verification_code_matches(
+    submitted: &str,
+    stored_hash: &str,
+    token_created_at: DateTime<Utc>,
+    cutover_at: Option<DateTime<Utc>>,
+) -> bool {
+    let exact_hash = tokens::sha256_hex(submitted);
+    if tokens::constant_time_eq(&exact_hash, stored_hash) {
+        return true;
+    }
+
+    let Some(cutover_at) = cutover_at else {
+        return false;
+    };
+    if token_created_at < cutover_at || !is_ascii_hex_verification_code(submitted) {
+        return false;
+    }
+
+    let lowercase = submitted.to_ascii_lowercase();
+    if lowercase == submitted {
+        return false;
+    }
+
+    let lowercase_hash = tokens::sha256_hex(&lowercase);
+    tokens::constant_time_eq(&lowercase_hash, stored_hash)
+}
 
 fn invalid_code_error() -> AppError {
     AppError::Validation(INVALID_CODE_MESSAGE.into())
@@ -84,6 +125,11 @@ pub async fn send_verification(
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
 
+    authz::require_active(
+        &user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
+
     if user.password_hash.is_none() {
         return Err(AppError::Forbidden(
             "cannot verify email: no local password set".into(),
@@ -107,9 +153,13 @@ pub async fn send_verification(
     // Serializes concurrent send/resend requests from the same user: the
     // second request blocks until the first commits, then sees the retained
     // account-window row and cooldown state.
-    users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
+    authz::require_active(
+        &locked_user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
 
     let account_deliveries = repository::count_tokens_in_window(&mut *tx, user_id).await?;
     if account_deliveries >= MAX_ACCOUNT_DELIVERIES_PER_WINDOW {
@@ -130,9 +180,14 @@ pub async fn send_verification(
     // Build the typed context, render the template, and construct
     // the provider-agnostic OutgoingEmail.  All template values are
     // owned Strings by this point — no borrows cross the send() await.
+    let display_name = identity::display_name(
+        user.first_name.as_deref(),
+        user.last_name.as_deref(),
+        user.name.as_deref(),
+    );
     let ctx = EmailVerificationContext {
         user_email: &user.email,
-        user_name: user.name.as_deref(),
+        user_name: display_name.as_deref(),
         verification_code: &raw_code,
         // expires_in_minutes: 15 must stay in sync with the
         // `NOW() + INTERVAL '15 minutes'` in repository::insert_token.
@@ -192,10 +247,11 @@ pub async fn resend_verification(
 
 /// Verifies an emailed code.
 ///
-/// Flow: hash the submitted code → lock the latest active token
-/// (`FOR UPDATE`) → reject when missing, expired, or locked → compare
-/// hashes in constant time → on match, mark the user verified, consume
-/// the token, and insert the security event in the same transaction;
+/// Flow: lock the latest active token (`FOR UPDATE`) → reject when missing,
+/// expired, or locked → compare the exact submitted digest and, when allowed
+/// by the cutover, the lowercase hexadecimal digest in constant time → on
+/// match, mark the user verified, consume the token, and insert the security
+/// event in the same transaction;
 /// on mismatch, atomically increment `failed_attempts` (locking the
 /// token for 15 minutes after the 5th failure).
 pub async fn verify_email(
@@ -230,6 +286,11 @@ pub async fn verify_email(
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
 
+    authz::require_active(
+        &user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
+
     if user.email_verified_at.is_some() {
         return Err(AppError::Validation("email already verified".into()));
     }
@@ -252,9 +313,15 @@ pub async fn verify_email(
     ]));
     let identity_policy = RateLimitPolicy::ten_per_sixty();
 
-    let code_hash = tokens::sha256_hex(code);
-
     let mut tx = state.db.begin().await?;
+
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
+    authz::require_active(
+        &locked_user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
 
     let token = repository::find_latest_active_for_update(&mut *tx, user_id).await?;
     let Some(token) = token else {
@@ -272,7 +339,12 @@ pub async fn verify_email(
         ));
     }
 
-    if !tokens::constant_time_eq(&code_hash, &token.token_hash) {
+    if !verification_code_matches(
+        code,
+        &token.token_hash,
+        token.created_at,
+        state.config.email_verification_hex_cutover_at.clone(),
+    ) {
         repository::increment_failed_attempts(&mut *tx, token.id).await?;
         tx.commit().await?;
 
@@ -325,16 +397,7 @@ pub async fn verify_email(
         .await?
         .ok_or_else(|| AppError::Internal("user missing after email verification".into()))?;
 
-    Ok(AuthUserResponse {
-        id: user.id,
-        email: user.email,
-        has_password: user.password_hash.is_some(),
-        email_verified_at: user.email_verified_at,
-        name: user.name,
-        status: user.status,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-    })
+    Ok(AuthUserResponse::from_user(&user))
 }
 
 pub async fn verify_challenge(
@@ -383,6 +446,8 @@ pub async fn verify_challenge(
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
 
+    authz::require_active(&user, invalid_code_error())?;
+
     if user.password_hash.is_none() {
         return Err(AppError::Forbidden(
             "cannot verify email: no local password set".into(),
@@ -405,9 +470,14 @@ pub async fn verify_challenge(
     ]));
     let identity_policy = RateLimitPolicy::ten_per_sixty();
 
-    let code_hash = tokens::sha256_hex(code);
-
     let mut tx = state.db.begin().await?;
+
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, challenge.user_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::Validation("challenge not found, expired, or already used".into())
+        })?;
+    authz::require_active(&locked_user, invalid_code_error())?;
 
     let _locked_challenge =
         sqlx::query_as::<_, crate::modules::two_factor::repository::ChallengeRow>(
@@ -440,7 +510,12 @@ pub async fn verify_challenge(
         ));
     }
 
-    if !tokens::constant_time_eq(&code_hash, &token.token_hash) {
+    if !verification_code_matches(
+        code,
+        &token.token_hash,
+        token.created_at,
+        state.config.email_verification_hex_cutover_at.clone(),
+    ) {
         repository::increment_failed_attempts(&mut *tx, token.id).await?;
         tx.commit().await?;
 
@@ -565,14 +640,15 @@ pub async fn resend_via_challenge(
                 AppError::Validation("challenge not found, expired, or already used".into())
             })?;
 
-    let max_resends =
-        max_resends_for_challenge_type(&challenge.challenge_type).ok_or_else(|| {
-            AppError::Validation("challenge not found, expired, or already used".into())
-        })?;
+    max_resends_for_challenge_type(&challenge.challenge_type).ok_or_else(|| {
+        AppError::Validation("challenge not found, expired, or already used".into())
+    })?;
 
     let user = users::repository::find_user_by_id(&state.db, challenge.user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+
+    authz::require_active(&user, invalid_code_error())?;
 
     if user.password_hash.is_none() {
         return Err(AppError::Forbidden(
@@ -592,43 +668,90 @@ pub async fn resend_via_challenge(
     let code_hash = tokens::sha256_hex(&raw_code);
 
     let mut tx = state.db.begin().await?;
-    users::repository::find_user_by_id_for_update(&mut *tx, challenge.user_id)
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, challenge.user_id)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
 
+    let locked_challenge = crate::modules::two_factor::repository::find_challenge_by_id_for_update(
+        &mut *tx,
+        challenge_id,
+    )
+    .await?
+    .ok_or_else(|| AppError::Validation("challenge not found, expired, or already used".into()))?;
+
+    let max_resends =
+        max_resends_for_challenge_type(&locked_challenge.challenge_type).ok_or_else(|| {
+            AppError::Validation("challenge not found, expired, or already used".into())
+        })?;
+
+    if locked_challenge.id != challenge_id
+        || locked_challenge.user_id != challenge.user_id
+        || locked_challenge.user_id != locked_user.id
+        || locked_challenge.used_at.is_some()
+        || locked_challenge.expires_at <= Utc::now()
+    {
+        return Err(AppError::Validation(
+            "challenge not found, expired, or already used".into(),
+        ));
+    }
+
+    let challenge_user_id = locked_challenge.user_id;
+
+    authz::require_active(
+        &locked_user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
+
+    if locked_user.password_hash.is_none() {
+        return Err(AppError::Forbidden(
+            "cannot verify email: no local password set".into(),
+        ));
+    }
+    if locked_user.email_verified_at.is_some() {
+        return Err(AppError::Validation("email already verified".into()));
+    }
+
     let account_deliveries =
-        repository::count_tokens_in_window(&mut *tx, challenge.user_id).await?;
+        repository::count_tokens_in_window(&mut *tx, challenge_user_id).await?;
     if account_deliveries >= MAX_ACCOUNT_DELIVERIES_PER_WINDOW {
         tx.commit().await?;
         return Err(AppError::AccountResendLimitReached);
     }
 
-    if repository::latest_unused_token_within_cooldown(&mut *tx, challenge.user_id).await? {
+    if repository::latest_unused_token_within_cooldown(&mut *tx, challenge_user_id).await? {
         tx.commit().await?;
         return Err(AppError::ResendCooldown);
     }
 
-    let resends =
-        repository::count_tokens_created_since(&mut *tx, challenge.user_id, challenge.created_at)
-            .await?;
+    let resends = repository::count_tokens_created_since(
+        &mut *tx,
+        challenge_user_id,
+        locked_challenge.created_at,
+    )
+    .await?;
     if resends >= max_resends {
         tx.commit().await?;
         return Err(AppError::ResendLimitReached);
     }
 
-    let token_id = repository::insert_token(&mut *tx, challenge.user_id, &code_hash).await?;
+    let token_id = repository::insert_token(&mut *tx, challenge_user_id, &code_hash).await?;
     tx.commit().await?;
 
+    let display_name = identity::display_name(
+        locked_user.first_name.as_deref(),
+        locked_user.last_name.as_deref(),
+        locked_user.name.as_deref(),
+    );
     let ctx = EmailVerificationContext {
-        user_email: &user.email,
-        user_name: user.name.as_deref(),
+        user_email: &locked_user.email,
+        user_name: display_name.as_deref(),
         verification_code: &raw_code,
         expires_in_minutes: 15,
         application_name: resolve_app_name(&state.config),
     };
     let (subject, plain_body, html_body) = render_verification_email(&ctx);
     let outgoing = OutgoingEmail {
-        to: user.email.clone(),
+        to: locked_user.email.clone(),
         subject,
         plain_body,
         html_body,
@@ -636,14 +759,14 @@ pub async fn resend_via_challenge(
         sensitive_code: raw_code.clone(),
     };
     if let Err(err) = state.email_sender.send(outgoing).await {
-        tracing::error!(%err, user_id = %challenge.user_id, "email verification delivery failed");
+        tracing::error!(%err, user_id = %challenge_user_id, "email verification delivery failed");
         repository::delete_token(&state.db, token_id).await?;
         return Err(AppError::Unavailable(
             "Email delivery failed. Please try again later.".into(),
         ));
     }
 
-    repository::invalidate_other_tokens(&state.db, challenge.user_id, token_id).await?;
+    repository::invalidate_other_tokens(&state.db, challenge_user_id, token_id).await?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -651,7 +774,7 @@ pub async fn resend_via_challenge(
     });
     if let Err(_e) = security_events::repository::create_security_event(
         &state.db,
-        Some(challenge.user_id),
+        Some(challenge_user_id),
         None,
         "auth.email_verification.resent",
         ip_address,

@@ -16,6 +16,7 @@ services:
       AUTH_ORIGIN: "${DEV_AUTH_ORIGIN:-http://localhost:3101/api/auth}"
       NUXT_PUBLIC_WEB_URL: "${DEV_BROWSER_ORIGIN:-http://localhost:3101}"
       NUXT_AUTH_SERVER_BASE_URL: http://api:3000
+      NUXT_LOCAL_OAUTH_PROVIDER_BASE_URL: http://local-oauth-provider:3900
       NUXT_WEB_DB_URL: "postgresql://${DEV_WEB_POSTGRES_USER:-atlas_web_dev}:${DEV_WEB_POSTGRES_PASSWORD:?Set DEV_WEB_POSTGRES_PASSWORD}@web-postgres-dev:5432/${DEV_WEB_POSTGRES_DB:-atlas_web_dev}"
     ports:
       - "127.0.0.1:${DEV_WEB_PORT:-3101}:3001"
@@ -56,7 +57,12 @@ services:
       APP_ENV: development
       DATABASE_URL: "postgresql://${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}:${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
       CORS_ALLOWED_ORIGINS: "${DEV_API_CORS_ORIGIN:-http://localhost:3101}"
+      GOOGLE_OAUTH_ENABLED: "${DEV_GOOGLE_OAUTH_ENABLED:-false}"
+      GOOGLE_CLIENT_ID: "${DEV_GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${DEV_GOOGLE_CLIENT_SECRET:-}"
       GOOGLE_OAUTH_REDIRECT_URL: "${DEV_OAUTH_REDIRECT_URL:-http://localhost:3101/api/bff/auth/oauth/google/callback}"
+      GOOGLE_OIDC_DISCOVERY_URL: "${DEV_GOOGLE_OIDC_DISCOVERY_URL:-http://local-oauth-provider:3900/.well-known/openid-configuration}"
+      GOOGLE_OAUTH_USERINFO_URL: "${DEV_GOOGLE_OAUTH_USERINFO_URL:-http://local-oauth-provider:3900/userinfo}"
     ports:
       - "127.0.0.1:${DEV_API_PORT:-3100}:3000"
     volumes:
@@ -67,6 +73,8 @@ services:
     working_dir: /workspace/apps/api
     depends_on:
       auth-postgres-dev:
+        condition: service_healthy
+      local-oauth-provider:
         condition: service_healthy
     networks:
       - development
@@ -81,6 +89,37 @@ services:
       retries: 12
       start_period: 30s
 
+  local-oauth-provider:
+    image: docker.io/library/node:24-bookworm
+    command: ["node", "scripts/auth-local-oauth-provider.mjs"]
+    working_dir: /workspace
+    environment:
+      AUTH_TEST_LOCAL_PROVIDER_PORT: "3900"
+      AUTH_TEST_LOCAL_PROVIDER_BROWSER_ORIGIN: "${DEV_LOCAL_OAUTH_BROWSER_ORIGIN:-http://localhost:3101/api/bff/auth/oauth/local-provider}"
+      AUTH_TEST_LOCAL_PROVIDER_API_ORIGIN: "http://local-oauth-provider:3900"
+      AUTH_TEST_LOCAL_PROVIDER_ISSUER: "http://local-oauth-provider:3900"
+      AUTH_TEST_LOCAL_PROVIDER_CLIENT_ID: "${DEV_LOCAL_OAUTH_CLIENT_ID:-atlas-auth-local-test-client}"
+      AUTH_TEST_LOCAL_PROVIDER_CLIENT_SECRET: "${DEV_LOCAL_OAUTH_CLIENT_SECRET:-atlas-auth-local-test-secret}"
+      AUTH_TEST_LOCAL_OAUTH_EMAIL: "${DEV_LOCAL_OAUTH_EMAIL:-atlas-oauth-test@example.test}"
+      AUTH_TEST_LOCAL_OAUTH_SUBJECT: "${DEV_LOCAL_OAUTH_SUBJECT:-atlas-local-oauth-subject}"
+    ports:
+      - "${DEV_LOCAL_OAUTH_PROVIDER_BIND_ADDRESS:-127.0.0.1}:${DEV_LOCAL_OAUTH_PROVIDER_PORT:-3900}:3900"
+    volumes:
+      - ".:/workspace:ro"
+    networks:
+      - development
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3900/health')
+          .then(r => process.exit(r.ok ? 0 : 1))
+          .catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
   auth-postgres-dev:
     image: docker.io/library/postgres:16-bookworm
     environment:
@@ -91,7 +130,6 @@ services:
       - "127.0.0.1:${DEV_AUTH_POSTGRES_PORT:-15433}:5432"
     volumes:
       - auth_postgres_data:/var/lib/postgresql/data
-      - "./schemas/api/schema.sql:/docker-entrypoint-initdb.d/10-api-schema.sql:ro"
     networks:
       development:
         aliases:

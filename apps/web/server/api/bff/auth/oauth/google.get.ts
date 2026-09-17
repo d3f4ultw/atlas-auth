@@ -3,6 +3,11 @@ import { buildAuthServerUrl } from '~/server/utils/authserver'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
+import {
+  generateOAuthBrowserProof,
+  OAUTH_BROWSER_PROOF_HEADER,
+  setOAuthBrowserProofCookie,
+} from '~/server/utils/oauth-browser-proof'
 
 /**
  * OAuth initiation endpoint. Proxies the browser to the AuthServer's
@@ -20,9 +25,15 @@ import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/er
  * leak nothing else.
  */
 export default defineEventHandler(async (event) => {
+  const browserProof = generateOAuthBrowserProof()
+
   try {
     const clientIp = getCanonicalClientIp(event)
-    const headers = buildAuthServerHeaders({}, clientIp.value)
+    const headers = buildAuthServerHeaders({
+      headers: {
+        [OAUTH_BROWSER_PROOF_HEADER]: browserProof,
+      },
+    }, clientIp.value)
     const response = await fetch(buildAuthServerUrl('/auth/oauth/google'), {
       headers,
       redirect: 'manual',
@@ -39,6 +50,7 @@ export default defineEventHandler(async (event) => {
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location')
       if (location) {
+        setOAuthBrowserProofCookie(event, browserProof)
         return sendRedirect(event, location, 302)
       }
     }

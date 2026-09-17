@@ -28,6 +28,24 @@ test('requireLiveSession performs an authoritative matching-identity probe', () 
   assert.match(source, /mapAuthErrorToBff\(statusMessage\)/)
 })
 
+test('status loss uses the generic terminal session contract and is not browser authority', () => {
+  const authClient = readWebSource('server/utils/auth-client.ts')
+  const liveSession = readWebSource('server/utils/require-live-session.ts')
+  const refresh = readWebSource('server/utils/withTokenRefresh.ts')
+  const browserIdentity = readWebSource('utils/auth-identity.ts')
+
+  assert.match(authClient, /invalid or expired session/)
+  assert.match(authClient, /AuthErrorCode\.SESSION_REVOKED/)
+  assert.match(liveSession, /clearBffSession\(event\)/)
+  assert.match(liveSession, /BffErrorCode\.SESSION_REVOKED/)
+  assert.match(refresh, /REFRESH_TOKEN_EXPIRED/)
+  assert.match(refresh, /clearBffSession\(event\)/)
+
+  // The browser identity projection must not become a second status authority.
+  assert.doesNotMatch(browserIdentity, /status/)
+  assert.doesNotMatch(authClient, /ACCOUNT_(?:DISABLED|LOCKED|SUSPENDED)/)
+})
+
 test('all web-owned profile and preferences routes enforce liveness before database access', () => {
   for (const relativePath of [profileGet, profilePatch, preferencesGet, preferencesPatch]) {
     const source = readWebSource(relativePath)

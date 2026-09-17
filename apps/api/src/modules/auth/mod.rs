@@ -16,7 +16,7 @@ use crate::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auth/logout", post(logout_handler))
-        .route("/auth/me", get(auth_me_handler))
+        .route("/auth/me", get(auth_me_handler).patch(update_name_handler))
         .route("/auth/sessions", get(list_sessions_handler))
         .route("/auth/sessions/{id}", delete(revoke_session_handler))
         .route("/auth/sessions/logout-others", post(logout_others_handler))
@@ -130,6 +130,7 @@ pub(crate) async fn refresh_handler(
         (status = 200, description = "Password changed successfully", body = crate::modules::openapi::dto::EmptyOkApiResponse),
         (status = 400, description = "Validation error", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 401, description = "Missing or invalid bearer token, or incorrect current password", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 403, description = "An active password-update access grant is required when 2FA is enabled", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 404, description = "User not found", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse)
     )
@@ -201,6 +202,32 @@ async fn auth_me_handler(
 
     let user = service::me(&state, &token).await?;
     Ok(ApiResponse::ok(user))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/auth/me",
+    tag = "auth",
+    security(("bearer_auth" = [])),
+    request_body = dto::UpdateNameRequest,
+    responses(
+        (status = 200, description = "Updated identity", body = crate::modules::openapi::dto::AuthUserApiResponse),
+        (status = 400, description = "Invalid name", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 401, description = "Invalid session", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 422, description = "Malformed body", body = crate::modules::openapi::dto::ErrorResponse)
+    )
+)]
+async fn update_name_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<dto::UpdateNameRequest>,
+) -> AppResult<ApiResponse<dto::AuthUserResponse>> {
+    let token = extract_bearer_token(&headers).ok_or_else(|| {
+        AppError::Authentication("missing or invalid Authorization header".into())
+    })?;
+    Ok(ApiResponse::ok(
+        service::update_name(&state, &token, body).await?,
+    ))
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {

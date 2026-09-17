@@ -7,6 +7,8 @@ import {
 } from '../logout-session-sync/helpers'
 import { isRegisterResponse } from '../../server/utils/auth-validators'
 
+export const NAME_PART_MAX_CODE_POINTS = 100
+
 export interface CookieCall {
   readonly name: string
   readonly value: string
@@ -24,11 +26,12 @@ interface RegisterCallOptions {
 
 export interface RegisterRouteHarnessOptions {
   readonly challengeCookieName: string
+  readonly requestBody?: Readonly<Record<string, unknown>>
 }
 
 export interface RegisterAuthCall {
   readonly path: string
-  readonly options: RegisterCallOptions
+  readonly options: RegisterCallOptions & { readonly body?: Readonly<Record<string, unknown>> }
 }
 
 export interface RegisterRouteHarness {
@@ -61,6 +64,17 @@ function evaluateSnippet<T>(snippet: string, scope: Readonly<Record<string, unkn
   return factory(...values) as T
 }
 
+function normalizeRequiredNamePart(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+
+  const trimmed = value.trim()
+  if (!trimmed || Array.from(trimmed).length > NAME_PART_MAX_CODE_POINTS) {
+    return undefined
+  }
+
+  return trimmed
+}
+
 export function buildRegisterRouteHarness(
   response: RegisterResponseFixture,
   cookieHeader?: string,
@@ -79,15 +93,18 @@ export function buildRegisterRouteHarness(
 
   const handler = evaluateSnippet<(target: FakeH3Event) => Promise<unknown>>(snippet, {
     requireOrigin: () => {},
-    readBody: async () => ({
+    readBody: async () => options?.requestBody ?? ({
       email: 'new-user@example.com',
       password: 'Password123',
-      name: 'New User',
+      firstName: 'New User',
+      lastName: 'Example',
+      turnstile_token: 'test-turnstile-token',
     }),
     getRequestHeader: () => undefined,
     EMAIL_RE: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
     PASSWORD_MIN_LENGTH: 8,
-    NAME_MAX_LENGTH: 100,
+    NAME_PART_MAX_CODE_POINTS,
+    normalizeRequiredNamePart,
     callAuthServer: async (_target: FakeH3Event, path: string, options: RegisterCallOptions): Promise<RegisterResponseFixture> => {
       authCalls.push({ path, options })
       if (!options.validate?.(response)) {
@@ -121,10 +138,13 @@ export function buildRegisterRouteHarness(
     },
     isRegisterResponse,
     AuthErrorCode: {},
-    BffErrorCode: {},
+    BffErrorCode: {
+      VALIDATION_ERROR: 'VALIDATION_ERROR',
+      SERVER_ERROR: 'SERVER_ERROR',
+    },
     getH3ErrorMessage: () => undefined,
     mapAuthErrorToBff: () => ({ bffCode: 'SERVER_ERROR', status: 500 }),
-    sendBffError: () => ({ error: 'SERVER_ERROR' }),
+    sendBffError: (_target: FakeH3Event, code: string) => ({ error: code }),
   })
 
   return {

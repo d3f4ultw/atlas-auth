@@ -19,7 +19,7 @@ pub struct SessionRow {
 }
 
 pub async fn create_session(
-    pool: &PgPool,
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
     user_id: Uuid,
     user_agent: Option<&str>,
     ip_address: Option<&str>,
@@ -37,7 +37,7 @@ pub async fn create_session(
     .bind(user_agent)
     .bind(ip_address)
     .bind(expires_at)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(AppError::from)
 }

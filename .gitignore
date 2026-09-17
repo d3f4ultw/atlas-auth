@@ -37,6 +37,12 @@ test-results/
 tests/
 playwright.config.ts
 
+# Auth profile browser tests are source fixtures, not local captures.
+!/tests/
+tests/*
+!/tests/auth/
+!/tests/auth/**
+
 # Local agent tooling and generated instructions
 /.agents/
 /.claude/
@@ -94,6 +100,7 @@ target/
 !env-example/.env.api.production.example
 !env-example/.env.web.development.example
 !env-example/.env.web.production.example
+!env-example/.env.auth-test.example
 **/.env *
 *.secret
 *.secrets
