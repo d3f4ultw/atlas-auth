@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { normalizeRequiredNamePart } from '../../utils/name-validation'
-import { normalizeAuthUser } from '../../utils/auth-identity'
+import { normalizeAuthUser, shouldShowAuthIdentityLoadError } from '../../utils/auth-identity'
 import { extractFunctionBody, readWebSource, transpileTs } from '../logout-session-sync/helpers'
 
 test('shared name validation preserves Unicode, internal spaces and code-point limits', () => {
@@ -112,6 +112,39 @@ test('settings modal leaves legacy fields empty and saves into the existing auth
   assert.equal(scope.isSavingName.value, false)
 })
 
+test('settings modal prefills persisted separated name fields', () => {
+  const source = readWebSource('pages/profile/settings.vue')
+  const scope = {
+    authMeData: { value: { user: { firstName: 'Google', lastName: 'User', name: 'Google User' } } },
+    firstName: { value: '' }, lastName: { value: '' },
+    nameSaveError: { value: null }, nameSubmitted: { value: false },
+    isNameModalOpen: { value: false },
+  }
+  const open = transpileTs(extractFunctionBody(source, 'function openNameModal()'))
+  const handlers = new Function(...Object.keys(scope), `${open}; return { openNameModal }`)(...Object.values(scope))
+  handlers.openNameModal()
+  assert.equal(scope.firstName.value, 'Google')
+  assert.equal(scope.lastName.value, 'User')
+  assert.equal(scope.isNameModalOpen.value, true)
+})
+
+test('settings keeps the SSR-hydrated auth-me state across client navigation', () => {
+  const authMe = readWebSource('composables/useAuthMe.ts')
+  const layout = readWebSource('layouts/authenticated.vue')
+  const settings = readWebSource('pages/profile/settings.vue')
+
+  assert.match(authMe, /key: AUTH_ME_KEY/)
+  assert.match(layout, /const authMe = useAuthMe\(\)[\s\S]*await authMe\.ready/)
+  assert.match(settings, /const \{[\s\S]*data: authMeData[\s\S]*\} = useAuthMe\(\)/)
+  assert.doesNotMatch(settings, /useFetch<.*auth\/me/)
+})
+
+test('loaded identity suppresses only the stale auth-me warning, not a real load failure', () => {
+  assert.equal(shouldShowAuthIdentityLoadError({ user: { id: 'user-1', email: 'user@example.com' } }, new Error('transient')), false)
+  assert.equal(shouldShowAuthIdentityLoadError({}, new Error('missing identity')), true)
+  assert.equal(shouldShowAuthIdentityLoadError(undefined, undefined), false)
+})
+
 test('settings modal uses the existing translated registration name labels', () => {
   const source = readWebSource('pages/profile/settings.vue')
   assert.match(source, /auth\.register\.firstName/)
@@ -127,4 +160,13 @@ test('settings Full name card follows the Email label/input/action grid', () => 
   assert.match(card, /sm:grid-cols-\[11rem_minmax\(0,1fr\)_8rem\]/)
   assert.match(card, /id="auth-full-name"[\s\S]*?disabled[\s\S]*?readonly/)
   assert.match(card, /settings.fullName.label[\s\S]*?auth-full-name[\s\S]*?settings.fullName.edit/)
+})
+
+test('settings uses authoritative password capability for name editing', () => {
+  const source = readWebSource('pages/profile/settings.vue')
+
+  assert.match(source, /authMeData\.value\?\.user\?\.has_password === true/)
+  assert.match(source, /authMeData\.value\?\.user\?\.has_password === false/)
+  assert.match(source, /<UButton[\s\S]*?v-if="canEditName"[\s\S]*?settings\.fullName\.edit/)
+  assert.doesNotMatch(source, /:disabled="[^"]*authMeError[^"]*"/)
 })

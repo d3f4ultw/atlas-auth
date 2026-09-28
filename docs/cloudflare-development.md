@@ -57,6 +57,7 @@ AUTH_ORIGIN=https://<qa-host>/api/auth
 NUXT_PUBLIC_WEB_URL=https://<qa-host>
 CORS_ALLOWED_ORIGINS=https://<qa-host>
 GOOGLE_OAUTH_REDIRECT_URL=https://<qa-host>/api/bff/auth/oauth/google/callback
+GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL=https://<qa-host>/api/bff/auth/2fa/sensitive/google/callback
 NUXT_PUBLIC_TURNSTILE_SITE_KEY=<dedicated QA site key>
 TURNSTILE_SECRET_KEY=<dedicated QA secret>
 ```

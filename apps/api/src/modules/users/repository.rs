@@ -67,10 +67,7 @@ pub async fn find_user_by_email(
     .map_err(AppError::from)
 }
 
-pub async fn find_user_by_id<'c, E>(
-    executor: E,
-    id: Uuid,
-) -> AppResult<Option<UserRow>>
+pub async fn find_user_by_id<'c, E>(executor: E, id: Uuid) -> AppResult<Option<UserRow>>
 where
     E: sqlx::Executor<'c, Database = sqlx::Postgres>,
 {
@@ -113,6 +110,28 @@ pub async fn update_user_name(
     .bind(first_name)
     .bind(last_name)
     .bind(compatibility_name)
+    .bind(user_id)
+    .fetch_one(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Fills only missing separated name parts from a trusted provider profile.
+/// Existing values are authoritative and are never overwritten by login.
+pub async fn fill_missing_user_name_parts(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+) -> AppResult<UserRow> {
+    sqlx::query_as::<_, UserRow>(
+        "UPDATE users SET first_name = COALESCE(first_name, $1), \
+         last_name = COALESCE(last_name, $2), updated_at = NOW() \
+         WHERE id = $3 \
+         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at",
+    )
+    .bind(first_name)
+    .bind(last_name)
     .bind(user_id)
     .fetch_one(executor)
     .await

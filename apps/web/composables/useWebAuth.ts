@@ -19,7 +19,7 @@ export interface LoginResponse {
 }
 
 export interface RegisterResponse {
-  status?: 'ok'
+  status?: 'accepted'
   error?: string
 }
 
@@ -92,10 +92,21 @@ export function useWebAuth() {
     })
   }
 
+  async function verifyRegistrationContinuation(code: string): Promise<VerifyEmailResponse> {
+    return $fetch('/api/bff/auth/registration-continuation-verify', {
+      method: 'POST',
+      body: { code },
+    })
+  }
+
   async function resendEmailVerification(): Promise<ResendEmailResponse> {
     return $fetch('/api/bff/auth/email-verification/challenge-resend', {
       method: 'POST',
     })
+  }
+
+  async function resendRegistrationContinuation(): Promise<ResendEmailResponse> {
+    return $fetch('/api/bff/auth/registration-continuation-resend', { method: 'POST' })
   }
 
   async function changePassword(
@@ -114,7 +125,9 @@ export function useWebAuth() {
     logout,
     verify2fa,
     verifyEmailVerification,
+    verifyRegistrationContinuation,
     resendEmailVerification,
+    resendRegistrationContinuation,
     changePassword,
   }
 }

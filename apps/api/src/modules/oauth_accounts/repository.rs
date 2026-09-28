@@ -37,6 +37,53 @@ where
     .map_err(AppError::from)
 }
 
+/// Return the provider identities authoritatively linked to one user. The
+/// sensitive Google account-confirmation flow requires exactly one Google row
+/// and rechecks that exact row during callback, so account-linking changes
+/// cannot silently change the identity being proved.
+pub async fn find_by_user_and_provider_for_update<'c, E>(
+    executor: E,
+    user_id: Uuid,
+    provider: &str,
+) -> AppResult<Vec<OAuthAccountRow>>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_as::<_, OAuthAccountRow>(
+        "SELECT id, user_id, provider, provider_account_id, \
+                provider_email, provider_email_verified, created_at, updated_at \
+         FROM oauth_accounts \
+         WHERE user_id = $1 AND provider = $2 \
+         ORDER BY created_at, id \
+         FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .fetch_all(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+pub async fn find_by_id_for_update<'c, E>(
+    executor: E,
+    id: Uuid,
+) -> AppResult<Option<OAuthAccountRow>>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_as::<_, OAuthAccountRow>(
+        "SELECT id, user_id, provider, provider_account_id, \
+                provider_email, provider_email_verified, created_at, updated_at \
+         FROM oauth_accounts \
+         WHERE id = $1 \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+    .map_err(AppError::from)
+}
+
 pub async fn create_oauth_account<'c, E>(
     executor: E,
     user_id: Uuid,

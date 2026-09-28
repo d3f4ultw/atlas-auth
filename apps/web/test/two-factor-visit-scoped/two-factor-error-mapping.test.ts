@@ -18,6 +18,30 @@ test('AuthServer SERVER_ERROR is exposed as an upstream BFF failure', () => {
   )
 })
 
+test('AuthServer and BFF SERVER_ERROR namespaces cannot collide', () => {
+  const authClient = readRepoSource('apps/web/server/utils/auth-client.ts')
+  const errors = readRepoSource('apps/web/server/utils/errors.ts')
+
+  assert.match(authClient, /SERVER_ERROR\s*=\s*'AUTH_SERVER_ERROR'/)
+  assert.match(errors, /SERVER_ERROR\s*=\s*'SERVER_ERROR'/)
+})
+
+test('login maps AuthServer failures while retaining genuine BFF SERVER_ERROR pass-through', () => {
+  const login = readRepoSource('apps/web/server/api/bff/auth/login.post.ts')
+  const authClient = readRepoSource('apps/web/server/utils/auth-client.ts')
+
+  assert.match(login, /Object\.values\(BffErrorCode\)[\s\S]*Object\.values\(AuthErrorCode\)[\s\S]*mapAuthErrorToBff/)
+  assert.match(authClient, /Object\.defineProperty\(err, 'authMessage',[\s\S]*enumerable: false/)
+  assert.doesNotMatch(login, /authMessage/)
+})
+
+test('logout maps typed AuthServer SERVER_ERROR and preserves BFF-owned errors', () => {
+  const logout = readRepoSource('apps/web/server/api/bff/auth/logout.post.ts')
+
+  assert.match(logout, /Object\.values\(BffErrorCode\)[\s\S]*statusMessage === AuthErrorCode\.SERVER_ERROR[\s\S]*mapAuthErrorToBff/)
+  assert.match(logout, /clearBffSession\(event\)[\s\S]*sendBffError\(event, mapped\.bffCode, mapped\.status\)/)
+})
+
 test('missing active visit remains a dedicated forbidden BFF error', () => {
   const errors = readRepoSource('apps/web/server/utils/errors.ts')
 

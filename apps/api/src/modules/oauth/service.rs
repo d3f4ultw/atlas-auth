@@ -4,21 +4,21 @@ use oauth2::{
     AuthorizationCode, PkceCodeChallenge, PkceCodeVerifier, TokenResponse as OAuth2TokenResponse,
 };
 use openidconnect::TokenResponse as OidcTokenResponse;
-use rand::Rng;
 use rand::distributions::Alphanumeric;
 use rand::rngs::OsRng;
+use rand::Rng;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::common::authz;
 use crate::common::crypto::totp::{decrypt_totp_secret, encrypt_totp_secret, parse_totp_key_hex};
 use crate::common::errors::{AppError, AppResult};
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::modules::auth::dto::AuthUserResponse;
 use crate::modules::{oauth_accounts, security_events, users};
+use crate::AppState;
 
 use super::dto::{GoogleUserInfo, OAuthCallbackResponse};
 use super::oidc;
@@ -45,7 +45,7 @@ fn emit_timing(correlation_id: Option<&str>, span: &'static str, start: Instant)
     );
 }
 
-fn generate_oauth_state() -> (String, String, String) {
+pub(crate) fn generate_oauth_state() -> (String, String, String) {
     let raw_state: String = OsRng
         .sample_iter(&Alphanumeric)
         .take(OAUTH_STATE_LEN)
@@ -63,7 +63,7 @@ fn generate_oauth_state() -> (String, String, String) {
     (raw_state, state_hash, nonce)
 }
 
-fn validate_pkce_verifier(verifier: &str) -> bool {
+pub(crate) fn validate_pkce_verifier(verifier: &str) -> bool {
     (43..=128).contains(&verifier.len())
         && verifier
             .bytes()
@@ -75,13 +75,16 @@ fn resolve_oauth_encryption_key(state: &AppState) -> AppResult<Vec<u8>> {
         .map_err(|_| AppError::Internal(OAUTH_PKCE_ERROR.into()))
 }
 
-fn encrypt_pkce_verifier(state: &AppState, verifier: &PkceCodeVerifier) -> AppResult<String> {
+pub(crate) fn encrypt_pkce_verifier(
+    state: &AppState,
+    verifier: &PkceCodeVerifier,
+) -> AppResult<String> {
     let key = resolve_oauth_encryption_key(state)?;
     encrypt_totp_secret(&key, verifier.secret().as_bytes())
         .map_err(|_| AppError::Internal(OAUTH_PKCE_ERROR.into()))
 }
 
-fn decrypt_pkce_verifier(
+pub(crate) fn decrypt_pkce_verifier(
     state: &AppState,
     encrypted_verifier: &str,
 ) -> AppResult<PkceCodeVerifier> {
@@ -102,11 +105,11 @@ fn decrypt_pkce_verifier(
     Ok(PkceCodeVerifier::new(verifier))
 }
 
-fn hash_oauth_browser_proof(browser_proof: &str) -> String {
+pub(crate) fn hash_oauth_browser_proof(browser_proof: &str) -> String {
     hex::encode(Sha256::digest(browser_proof.as_bytes()))
 }
 
-fn validate_oauth_browser_proof(browser_proof: &str) -> AppResult<()> {
+pub(crate) fn validate_oauth_browser_proof(browser_proof: &str) -> AppResult<()> {
     if browser_proof.len() == OAUTH_BROWSER_PROOF_LEN
         && browser_proof
             .bytes()
@@ -441,9 +444,10 @@ async fn handle_google_callback_with_endpoints(
     // ── end 2FA gate ──
 
     let t_session = Instant::now();
-    let issued =
-        crate::modules::auth::service::issue_session_and_tokens(state, &user, ip_address, user_agent)
-            .await?;
+    let issued = crate::modules::auth::service::issue_session_and_tokens(
+        state, &user, ip_address, user_agent,
+    )
+    .await?;
     let session_id = issued
         .session
         .as_ref()
@@ -543,25 +547,39 @@ async fn link_or_create_user(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<(users::repository::UserRow, &'static str)> {
+    let provider_first_name = provider_name_part(userinfo.given_name.as_deref());
+    let provider_last_name = provider_name_part(userinfo.family_name.as_deref());
+
     // Existing-account link and auto-verification mutations are kept behind
     // the same row lock as the status decision. A concurrent status change
     // therefore cannot turn a non-active account into an OAuth-linked one.
     let mut tx = pool.begin().await?;
-    let existing_oauth =
-        oauth_accounts::repository::find_by_provider_and_account_id(
-            &mut *tx,
-            "google",
-            &userinfo.sub,
-        )
-        .await?;
+    let existing_oauth = oauth_accounts::repository::find_by_provider_and_account_id(
+        &mut *tx,
+        "google",
+        &userinfo.sub,
+    )
+    .await?;
 
     if let Some(oauth_account) = existing_oauth {
-        let user = users::repository::find_user_by_id_for_update(&mut *tx, oauth_account.user_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::Internal("oauth account references non-existent user".into())
-            })?;
+        let mut user =
+            users::repository::find_user_by_id_for_update(&mut *tx, oauth_account.user_id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Internal("oauth account references non-existent user".into())
+                })?;
         authz::require_authentication_eligibility(&user)?;
+        if (user.first_name.is_none() && provider_first_name.is_some())
+            || (user.last_name.is_none() && provider_last_name.is_some())
+        {
+            user = users::repository::fill_missing_user_name_parts(
+                &mut *tx,
+                user.id,
+                provider_first_name.as_deref(),
+                provider_last_name.as_deref(),
+            )
+            .await?;
+        }
         if user.email_verified_at.is_none() {
             sqlx::query(
                 "UPDATE users SET email_verified_at = NOW() \
@@ -583,7 +601,7 @@ async fn link_or_create_user(
     let existing_user = users::repository::find_user_by_email(&mut *tx, &userinfo.email).await?;
 
     if let Some(user) = existing_user {
-        let user = users::repository::find_user_by_id_for_update(&mut *tx, user.id)
+        let mut user = users::repository::find_user_by_id_for_update(&mut *tx, user.id)
             .await?
             .ok_or_else(|| AppError::Internal("oauth account user disappeared".into()))?;
         authz::require_authentication_eligibility(&user)?;
@@ -595,6 +613,18 @@ async fn link_or_create_user(
                 "An account with this email already exists. Please sign in with your password."
                     .into(),
             ));
+        }
+
+        if (user.first_name.is_none() && provider_first_name.is_some())
+            || (user.last_name.is_none() && provider_last_name.is_some())
+        {
+            user = users::repository::fill_missing_user_name_parts(
+                &mut *tx,
+                user.id,
+                provider_first_name.as_deref(),
+                provider_last_name.as_deref(),
+            )
+            .await?;
         }
 
         // Existing Google-only account without an oauth_accounts row (should not
@@ -630,7 +660,14 @@ async fn link_or_create_user(
     // the new-account insert and provider-link operation.
     drop(tx);
 
-    let user = create_oauth_user(pool, &userinfo.email, userinfo.name.as_deref()).await?;
+    let user = create_oauth_user(
+        pool,
+        &userinfo.email,
+        userinfo.name.as_deref(),
+        provider_first_name.as_deref(),
+        provider_last_name.as_deref(),
+    )
+    .await?;
 
     oauth_accounts::repository::create_oauth_account(
         pool,
@@ -666,15 +703,19 @@ async fn create_oauth_user(
     pool: &sqlx::PgPool,
     email: &str,
     name: Option<&str>,
+    first_name: Option<&str>,
+    last_name: Option<&str>,
 ) -> AppResult<users::repository::UserRow> {
     sqlx::query_as::<_, users::repository::UserRow>(
-        "INSERT INTO users (id, email, password_hash, name, status, email_verified_at) \
-         VALUES ($1, $2, NULL, $3, 'active', NOW()) \
+        "INSERT INTO users (id, email, password_hash, name, first_name, last_name, status, email_verified_at) \
+         VALUES ($1, $2, NULL, $3, $4, $5, 'active', NOW()) \
          RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at",
     )
     .bind(Uuid::new_v4())
     .bind(email)
     .bind(name)
+    .bind(first_name)
+    .bind(last_name)
     .fetch_one(pool)
     .await
     .map_err(|err| match &err {
@@ -687,6 +728,16 @@ async fn create_oauth_user(
         }
         _ => AppError::from(err),
     })
+}
+
+fn provider_name_part(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty()
+        || value.chars().count() > crate::common::validation::NAME_PART_MAX_CODE_POINTS
+    {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 #[cfg(test)]
@@ -995,7 +1046,7 @@ mod tests {
             TestAtHash::Valid,
         );
         let jwks = Arc::new(Mutex::new(CoreJsonWebKeySet::new(vec![
-            signing_key.as_verification_key(),
+            signing_key.as_verification_key()
         ])));
 
         let provider = ProviderRecorder {
@@ -1201,6 +1252,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sensitive_id_token_without_auth_time_uses_normal_oidc_validation() {
+        let signing_key = test_signing_key(TEST_RSA_KEY_ID);
+        let result = verify_direct_token(
+            signed_test_id_token(
+                &signing_key,
+                "subject",
+                oidc::GOOGLE_ISSUER,
+                vec!["oauth-test-client"],
+                Some("test-oauth-nonce"),
+                None,
+                Utc::now(),
+                Utc::now() + Duration::hours(1),
+                TestAtHash::Absent,
+            ),
+            &signing_key,
+            "test-oauth-nonce",
+        )
+        .await
+        .expect("account-confirmation ID token without auth_time should verify");
+
+        assert_eq!(result, "subject");
+    }
+
+    #[tokio::test]
     async fn malformed_and_unsupported_id_tokens_are_rejected_by_the_typed_verifier() {
         assert!("not-a-jwt".parse::<CoreIdToken>().is_err());
 
@@ -1220,9 +1295,8 @@ mod tests {
         let _original_header = segments.next().expect("signed token header");
         let payload = segments.next().expect("signed token payload");
         let signature = segments.next().expect("signed token signature");
-        let unsupported_algorithm = format!(
-            "eyJhbGciOiJub25lIiwia2lkIjoib2F1dGgtdGVzdC1rZXktMSJ9.{payload}.{signature}"
-        );
+        let unsupported_algorithm =
+            format!("eyJhbGciOiJub25lIiwia2lkIjoib2F1dGgtdGVzdC1rZXktMSJ9.{payload}.{signature}");
         assert!(
             verify_direct_token(unsupported_algorithm, &signing_key, "test-oauth-nonce")
                 .await
@@ -1510,18 +1584,14 @@ mod tests {
             .expect("parse unknown-key token");
         let access_token = AccessToken::new("test-access-token".into());
 
-        assert!(
-            oidc_provider
-                .verify_id_token(&id_token, &access_token, "test-oauth-nonce")
-                .await
-                .is_err()
-        );
-        assert!(
-            oidc_provider
-                .verify_id_token(&id_token, &access_token, "test-oauth-nonce")
-                .await
-                .is_err()
-        );
+        assert!(oidc_provider
+            .verify_id_token(&id_token, &access_token, "test-oauth-nonce")
+            .await
+            .is_err());
+        assert!(oidc_provider
+            .verify_id_token(&id_token, &access_token, "test-oauth-nonce")
+            .await
+            .is_err());
         assert_eq!(provider.jwks_requests.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -1859,6 +1929,8 @@ mod tests {
             email: user_email.clone(),
             email_verified: true,
             name: Some("OAuth 2FA Test User".into()),
+            given_name: None,
+            family_name: None,
         };
         let (user, _) = link_or_create_user(&pool, &userinfo, None, None)
             .await
@@ -1962,6 +2034,17 @@ mod tests {
         assert_ne!(hash1, hash2);
     }
 
+    #[test]
+    fn provider_name_part_trims_and_rejects_invalid_values() {
+        assert_eq!(
+            provider_name_part(Some("  Given  ")).as_deref(),
+            Some("Given")
+        );
+        assert!(provider_name_part(None).is_none());
+        assert!(provider_name_part(Some("   ")).is_none());
+        assert!(provider_name_part(Some(&"a".repeat(101))).is_none());
+    }
+
     #[tokio::test]
     async fn oauth_account_resolution_allows_active_and_rejects_non_active() {
         let Some(pool) = test_pool().await else {
@@ -1974,20 +2057,72 @@ mod tests {
             email: format!("oauth-active-{}@example.com", Uuid::new_v4()),
             email_verified: true,
             name: Some("Active OAuth User".into()),
+            given_name: Some("Active".into()),
+            family_name: Some("OAuth".into()),
         };
         let (active_user, action) = link_or_create_user(&pool, &active_info, None, None)
             .await
             .expect("active OAuth account should resolve");
         assert_eq!(action, "new_account");
         assert_eq!(active_user.status, "active");
-        let active_account_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1",
-        )
-        .bind(active_user.id)
-        .fetch_one(&pool)
-        .await
-        .expect("count active OAuth link");
+        assert_eq!(active_user.first_name.as_deref(), Some("Active"));
+        assert_eq!(active_user.last_name.as_deref(), Some("OAuth"));
+        let active_account_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
+                .bind(active_user.id)
+                .fetch_one(&pool)
+                .await
+                .expect("count active OAuth link");
         assert_eq!(active_account_count, 1);
+
+        let legacy_user_id = Uuid::new_v4();
+        let legacy_email = format!("oauth-legacy-{}@example.com", Uuid::new_v4());
+        let legacy_sub = format!("oauth-legacy-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, name, status, email_verified_at) \
+             VALUES ($1, $2, NULL, 'Legacy OAuth User', 'active', NOW())",
+        )
+        .bind(legacy_user_id)
+        .bind(&legacy_email)
+        .execute(&pool)
+        .await
+        .expect("insert legacy OAuth user");
+        crate::modules::oauth_accounts::repository::create_oauth_account(
+            &pool,
+            legacy_user_id,
+            "google",
+            &legacy_sub,
+            Some(&legacy_email),
+            Some(true),
+        )
+        .await
+        .expect("create legacy OAuth link");
+
+        let legacy_info = GoogleUserInfo {
+            sub: legacy_sub.clone(),
+            email: legacy_email.clone(),
+            email_verified: true,
+            name: Some("Legacy OAuth User".into()),
+            given_name: Some("Recovered".into()),
+            family_name: Some("Provider".into()),
+        };
+        let (recovered_user, action) = link_or_create_user(&pool, &legacy_info, None, None)
+            .await
+            .expect("legacy OAuth account should resolve");
+        assert_eq!(action, "existing_linked");
+        assert_eq!(recovered_user.first_name.as_deref(), Some("Recovered"));
+        assert_eq!(recovered_user.last_name.as_deref(), Some("Provider"));
+
+        let changed_provider_info = GoogleUserInfo {
+            given_name: Some("Changed".into()),
+            family_name: Some("Provider".into()),
+            ..legacy_info
+        };
+        let (unchanged_user, _) = link_or_create_user(&pool, &changed_provider_info, None, None)
+            .await
+            .expect("existing OAuth account should remain linked");
+        assert_eq!(unchanged_user.first_name.as_deref(), Some("Recovered"));
+        assert_eq!(unchanged_user.last_name.as_deref(), Some("Provider"));
 
         // The active OAuth account uses the same final issuer as password and
         // challenge completion paths. This verifies the status-gated OAuth
@@ -2013,10 +2148,8 @@ mod tests {
         // A linked non-active account must fail before callback-side
         // auto-verification, linking, challenge creation, or issuance.
         let linked_non_active_id = Uuid::new_v4();
-        let linked_non_active_email = format!(
-            "oauth-linked-disabled-{}@example.com",
-            Uuid::new_v4()
-        );
+        let linked_non_active_email =
+            format!("oauth-linked-disabled-{}@example.com", Uuid::new_v4());
         let linked_non_active_sub = format!("oauth-linked-disabled-{}", Uuid::new_v4());
         sqlx::query(
             "INSERT INTO users (id, email, password_hash, status) \
@@ -2042,6 +2175,8 @@ mod tests {
             email: linked_non_active_email,
             email_verified: true,
             name: Some("Linked Disabled OAuth User".into()),
+            given_name: None,
+            family_name: None,
         };
         let linked_result = link_or_create_user(&pool, &linked_non_active_info, None, None).await;
         assert!(matches!(linked_result, Err(AppError::Authentication(_))));
@@ -2072,20 +2207,26 @@ mod tests {
             email: non_active_email,
             email_verified: true,
             name: Some("Disabled OAuth User".into()),
+            given_name: None,
+            family_name: None,
         };
 
         let result = link_or_create_user(&pool, &non_active_info, None, None).await;
         assert!(matches!(result, Err(AppError::Authentication(_))));
-        let link_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1",
-        )
-        .bind(non_active_id)
-        .fetch_one(&pool)
-        .await
-        .expect("count rejected OAuth links");
+        let link_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM oauth_accounts WHERE user_id = $1")
+                .bind(non_active_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count rejected OAuth links");
         assert_eq!(link_count, 0, "non-active callback must not link OAuth");
 
-        for user_id in [active_user.id, linked_non_active_id, non_active_id] {
+        for user_id in [
+            active_user.id,
+            legacy_user_id,
+            linked_non_active_id,
+            non_active_id,
+        ] {
             sqlx::query("DELETE FROM users WHERE id = $1")
                 .bind(user_id)
                 .execute(&pool)

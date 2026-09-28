@@ -77,6 +77,7 @@ pub const ENV_GOOGLE_OAUTH_ENABLED: &str = "GOOGLE_OAUTH_ENABLED";
 pub const ENV_GOOGLE_CLIENT_ID: &str = "GOOGLE_CLIENT_ID";
 pub const ENV_GOOGLE_CLIENT_SECRET: &str = "GOOGLE_CLIENT_SECRET";
 pub const ENV_GOOGLE_OAUTH_REDIRECT_URL: &str = "GOOGLE_OAUTH_REDIRECT_URL";
+pub const ENV_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL: &str = "GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL";
 /// Development-only OIDC discovery override used by the local provider
 /// fixture. Production must retain the pinned Google discovery document.
 pub const ENV_GOOGLE_OIDC_DISCOVERY_URL: &str = "GOOGLE_OIDC_DISCOVERY_URL";
@@ -84,6 +85,7 @@ pub const ENV_GOOGLE_OIDC_DISCOVERY_URL: &str = "GOOGLE_OIDC_DISCOVERY_URL";
 /// fixture. Production must retain the pinned Google UserInfo endpoint.
 pub const ENV_GOOGLE_OAUTH_USERINFO_URL: &str = "GOOGLE_OAUTH_USERINFO_URL";
 pub const ENV_TOTP_ENCRYPTION_KEY: &str = "TOTP_ENCRYPTION_KEY";
+pub const ENV_EMAIL_OUTBOX_ENCRYPTION_KEY: &str = "EMAIL_OUTBOX_ENCRYPTION_KEY";
 pub const ENV_TOTP_CHALLENGE_TTL_SECONDS: &str = "TOTP_CHALLENGE_TTL_SECONDS";
 pub const ENV_TOTP_ISSUER: &str = "TOTP_ISSUER";
 pub const ENV_OPENAPI_ENABLED: &str = "OPENAPI_ENABLED";
@@ -138,14 +140,18 @@ pub const DEFAULT_GOOGLE_CLIENT_SECRET: &str = "";
 /// redirects the user to after consent.
 pub const DEFAULT_GOOGLE_OAUTH_REDIRECT_URL: &str =
     "http://localhost:3000/auth/oauth/google/callback";
+pub const DEFAULT_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL: &str =
+    "http://localhost:3000/auth/2fa/sensitive/google/callback";
 pub const DEFAULT_GOOGLE_OIDC_DISCOVERY_URL: &str =
     "https://accounts.google.com/.well-known/openid-configuration";
-pub const DEFAULT_GOOGLE_OAUTH_USERINFO_URL: &str =
-    "https://www.googleapis.com/oauth2/v2/userinfo";
+pub const DEFAULT_GOOGLE_OAUTH_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 /// Default TOTP encryption key — empty, so encryption is a no-op
 /// until explicitly configured in production.
 pub const DEFAULT_TOTP_ENCRYPTION_KEY: &str = "";
+/// Development-only key for encrypted PostgreSQL email-outbox payloads.
+pub const DEFAULT_EMAIL_OUTBOX_ENCRYPTION_KEY: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// Default TOTP challenge TTL in seconds (300 = 5 minutes).
 pub const DEFAULT_TOTP_CHALLENGE_TTL_SECONDS: i64 = 300;
 /// Default TOTP issuer shown in authenticator apps.
@@ -253,6 +259,10 @@ pub struct AppConfig {
     /// Redirect URL registered with Google. Defaults to the local
     /// callback endpoint. Must be set when `google_oauth_enabled` is `true`.
     pub google_oauth_redirect_url: String,
+    /// Dedicated callback URL for the session-bound sensitive Google
+    /// reauthentication flow. It must not share ordinary login callback
+    /// semantics in production.
+    pub google_sensitive_reauth_redirect_url: String,
     /// OIDC discovery endpoint. The default is the pinned Google endpoint;
     /// a local HTTP endpoint is accepted only in development so the real
     /// Web/BFF flow can use the deterministic provider fixture.
@@ -265,6 +275,8 @@ pub struct AppConfig {
     /// must be set to a strong random value in production.
     /// Never logged or serialized.
     pub totp_encryption_key: String,
+    /// Dedicated AES-256-GCM key for durable email payloads; never shared with TOTP.
+    pub email_outbox_encryption_key: Sensitive<String>,
     /// TTL for TOTP challenge tokens in seconds (default: 300 = 5 minutes).
     /// Determines how long a user has to complete 2FA after authenticating
     /// with their primary method.
@@ -373,6 +385,10 @@ impl AppConfig {
                 ENV_GOOGLE_OAUTH_REDIRECT_URL,
                 DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
             )?,
+            google_sensitive_reauth_redirect_url: read_string(
+                ENV_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL,
+                DEFAULT_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL.to_string(),
+            )?,
             google_oidc_discovery_url: read_string(
                 ENV_GOOGLE_OIDC_DISCOVERY_URL,
                 DEFAULT_GOOGLE_OIDC_DISCOVERY_URL.to_string(),
@@ -385,6 +401,10 @@ impl AppConfig {
                 ENV_TOTP_ENCRYPTION_KEY,
                 DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
             )?,
+            email_outbox_encryption_key: Sensitive::new(read_string(
+                ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
+                DEFAULT_EMAIL_OUTBOX_ENCRYPTION_KEY.to_string(),
+            )?),
             totp_challenge_ttl_seconds: read_i64(
                 ENV_TOTP_CHALLENGE_TTL_SECONDS,
                 DEFAULT_TOTP_CHALLENGE_TTL_SECONDS,
@@ -421,6 +441,28 @@ impl AppConfig {
         self.client_ip
             .validate_for_environment(&self.app_env)
             .map_err(client_ip_config_error)?;
+
+        crate::common::crypto::outbox::parse_key(self.email_outbox_encryption_key.expose())
+            .map_err(|error| ConfigError::InvalidValue {
+                var: ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
+                reason: error.to_string(),
+            })?;
+        if self.app_env != "development"
+            && self.email_outbox_encryption_key.expose() == DEFAULT_EMAIL_OUTBOX_ENCRYPTION_KEY
+        {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
+                reason: "must be a unique random key outside development".to_string(),
+            });
+        }
+        if !self.totp_encryption_key.is_empty()
+            && self.email_outbox_encryption_key.expose() == &self.totp_encryption_key
+        {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
+                reason: "must not reuse TOTP_ENCRYPTION_KEY".to_string(),
+            });
+        }
 
         if self.app_env != "production" {
             return Ok(());
@@ -502,6 +544,15 @@ impl AppConfig {
             });
         }
 
+        if let Err(error) =
+            crate::common::crypto::outbox::parse_key(self.email_outbox_encryption_key.expose())
+        {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
+                reason: error.to_string(),
+            });
+        }
+
         if self.turnstile_enabled && self.turnstile_secret_key.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 var: ENV_TURNSTILE_SECRET_KEY,
@@ -566,9 +617,14 @@ impl Default for AppConfig {
             google_client_id: DEFAULT_GOOGLE_CLIENT_ID.to_string(),
             google_client_secret: DEFAULT_GOOGLE_CLIENT_SECRET.to_string(),
             google_oauth_redirect_url: DEFAULT_GOOGLE_OAUTH_REDIRECT_URL.to_string(),
+            google_sensitive_reauth_redirect_url: DEFAULT_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL
+                .to_string(),
             google_oidc_discovery_url: DEFAULT_GOOGLE_OIDC_DISCOVERY_URL.to_string(),
             google_oauth_userinfo_url: DEFAULT_GOOGLE_OAUTH_USERINFO_URL.to_string(),
             totp_encryption_key: DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
+            email_outbox_encryption_key: Sensitive::new(
+                DEFAULT_EMAIL_OUTBOX_ENCRYPTION_KEY.to_string(),
+            ),
             totp_challenge_ttl_seconds: DEFAULT_TOTP_CHALLENGE_TTL_SECONDS,
             totp_issuer: DEFAULT_TOTP_ISSUER.to_string(),
             openapi_enabled: DEFAULT_OPENAPI_ENABLED,
@@ -886,23 +942,34 @@ fn validate_production_google_oauth(config: &AppConfig) -> Result<(), ConfigErro
         });
     }
 
-    let redirect_url = config.google_oauth_redirect_url.trim();
+    validate_production_google_redirect(
+        ENV_GOOGLE_OAUTH_REDIRECT_URL,
+        &config.google_oauth_redirect_url,
+    )?;
+    validate_production_google_redirect(
+        ENV_GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL,
+        &config.google_sensitive_reauth_redirect_url,
+    )
+}
+
+fn validate_production_google_redirect(var: &'static str, value: &str) -> Result<(), ConfigError> {
+    let redirect_url = value.trim();
     if redirect_url.is_empty() {
         return Err(ConfigError::InvalidValue {
-            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            var,
             reason: "must be non-empty when GOOGLE_OAUTH_ENABLED=true".to_string(),
         });
     }
 
     let parsed_url =
         reqwest::Url::parse(redirect_url).map_err(|error| ConfigError::InvalidValue {
-            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            var,
             reason: format!("must be a valid HTTPS URL: {error}"),
         })?;
 
     if parsed_url.scheme() != "https" {
         return Err(ConfigError::InvalidValue {
-            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            var,
             reason: "must use HTTPS in production".to_string(),
         });
     }
@@ -910,13 +977,13 @@ fn validate_production_google_oauth(config: &AppConfig) -> Result<(), ConfigErro
     let host = parsed_url
         .host_str()
         .ok_or_else(|| ConfigError::InvalidValue {
-            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            var,
             reason: "must include a public hostname in production".to_string(),
         })?;
 
     if is_development_hostname(host) {
         return Err(ConfigError::InvalidValue {
-            var: ENV_GOOGLE_OAUTH_REDIRECT_URL,
+            var,
             reason:
                 "must not use a localhost, loopback, private, or development hostname in production"
                     .to_string(),
@@ -1304,7 +1371,10 @@ mod tests {
         let mut production_config = valid_production_config();
         production_config.api_source_fingerprint = DEFAULT_API_SOURCE_FINGERPRINT.to_string();
 
-        assert_eq!(config.api_source_fingerprint, DEFAULT_API_SOURCE_FINGERPRINT);
+        assert_eq!(
+            config.api_source_fingerprint,
+            DEFAULT_API_SOURCE_FINGERPRINT
+        );
         assert_invalid_value_for(production_config, ENV_API_SOURCE_FINGERPRINT);
     }
 
@@ -1345,6 +1415,9 @@ mod tests {
             api_source_fingerprint: "b".repeat(64),
             totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string(),
+            email_outbox_encryption_key: Sensitive::new(
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+            ),
             email_verification_hex_cutover_at: Some(
                 DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
                     .unwrap()
@@ -1685,6 +1758,8 @@ mod tests {
         config.google_client_secret = "google-client-secret".to_string();
         config.google_oauth_redirect_url =
             "https://app.example.com/api/bff/auth/oauth/google/callback".to_string();
+        config.google_sensitive_reauth_redirect_url =
+            "https://app.example.com/api/bff/auth/2fa/sensitive/google/callback".to_string();
 
         assert!(config.validate_production().is_ok());
     }
@@ -1701,6 +1776,9 @@ mod tests {
     fn staging_bypasses_production_secret_validation() {
         let config = AppConfig {
             app_env: "staging".to_string(),
+            email_outbox_encryption_key: Sensitive::new(
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+            ),
             client_ip: ClientIpConfig::trusted_header(vec![IpCidr::parse("10.0.0.0/8").unwrap()]),
             ..AppConfig::default()
         };

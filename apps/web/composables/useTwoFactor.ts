@@ -32,7 +32,11 @@ export type SensitiveReauthPurpose = 'mutation' | 'access'
 export type SensitiveReauthCancelPurpose = SensitiveReauthPurpose
 
 export interface SensitiveReauthStartResponse {
-  step: 'password' | 'factor'
+  step: 'password' | 'factor' | 'google'
+}
+
+export interface SensitiveGoogleReauthStartResponse {
+  authorization_url: string
 }
 
 export interface SensitiveReauthPasswordResponse {
@@ -48,7 +52,20 @@ export { type TwoFactorStatus }
 
 export function useTwoFactor() {
   async function enrollTwoFactor(): Promise<TwoFactorEnrollResponse> {
-    return $fetch('/api/bff/auth/2fa/enroll', { method: 'POST' })
+    const correlationId = globalThis.crypto.randomUUID()
+    const startedAt = performance.now()
+
+    try {
+      return await $fetch('/api/bff/auth/2fa/enroll', {
+        method: 'POST',
+      })
+    } finally {
+      console.log(JSON.stringify({
+        event: 'client.two_factor.enroll.total',
+        correlationId,
+        durationMs: Math.round((performance.now() - startedAt) * 100) / 100,
+      }))
+    }
   }
 
   async function confirmTwoFactor(code: string): Promise<TwoFactorConfirmResponse> {
@@ -62,6 +79,12 @@ export function useTwoFactor() {
     return $fetch('/api/bff/auth/2fa/sensitive/start', {
       method: 'POST',
       body: { action },
+    })
+  }
+
+  async function startSensitiveGoogleReauth(): Promise<SensitiveGoogleReauthStartResponse> {
+    return $fetch('/api/bff/auth/2fa/sensitive/google/start', {
+      method: 'POST',
     })
   }
 
@@ -146,6 +169,7 @@ export function useTwoFactor() {
     enrollTwoFactor,
     confirmTwoFactor,
     startSensitiveReauth,
+    startSensitiveGoogleReauth,
     verifySensitiveReauthPassword,
     finalizeSensitiveReauth,
     cancelSensitiveReauth,

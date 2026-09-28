@@ -1,5 +1,6 @@
 import { appendResponseHeader } from 'h3'
 import type { AuthIdentity } from '~/utils/auth-identity'
+import { visibleAsyncError } from '~/utils/async-state'
 
 export const AUTH_ME_KEY = 'auth-me'
 
@@ -27,18 +28,17 @@ export function useAuthMe() {
     key: AUTH_ME_KEY,
     onResponse({ response }) {
       if (!event) return
-
       for (const cookie of response.headers.getSetCookie?.() ?? []) {
         appendResponseHeader(event, 'set-cookie', cookie)
       }
     },
   })
-  const { data, pending, error, refresh } = authMe
+  const { data, pending, error: rawError, refresh } = authMe
 
   return {
     data,
     pending,
-    error,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
     refresh,
     ready: authMe.then(() => undefined),
   }

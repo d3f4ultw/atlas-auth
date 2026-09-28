@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+APP_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+DEPLOYMENT_ENV_FILE="${DEPLOYMENT_ENV_FILE:-$APP_DIR/.env.deployment}"
+RELEASE_DIR="${ATLAS_RELEASE_DIR:-$APP_DIR/releases}"
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  scripts/atlas-release create [web|api|all]
+  scripts/atlas-release verify <release-manifest>
+  scripts/atlas-release export <release-manifest>
+  scripts/atlas-release promote <release-manifest> [web|api|all]
+
+create builds each affected production image once, validates the exact image,
+records its ID/digest/fingerprint, and exports that exact image. promote
+consumes the recorded references with --no-build; it never builds an image.
+EOF
+  exit 2
+}
+
+podman_local() { podman --remote=false "$@"; }
+
+is_fingerprint() { [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]]; }
+is_image_id() { [[ "${1:-}" =~ ^(sha256:)?[0-9a-f]{64}$ ]]; }
+
+image_label() {
+  local image="$1" key="$2" format
+  printf -v format '{{ index .Config.Labels "%s" }}' "$key"
+  podman_local image inspect --format "$format" "$image"
+}
+
+image_id() { podman_local image inspect --format '{{.Id}}' "$1"; }
+image_digest() { podman_local image inspect --format '{{.Digest}}' "$1" 2>/dev/null || true; }
+
+read_manifest_value() {
+  local manifest="$1" key="$2"
+  awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' "$manifest"
+}
+
+require_manifest() {
+  local manifest="$1"
+  [[ -f "$manifest" ]] || { echo "Release manifest not found: $manifest" >&2; exit 1; }
+  [[ "$(read_manifest_value "$manifest" schema)" == "atlas-release:v1" ]] || {
+    echo "Unsupported release manifest schema" >&2
+    exit 1
+  }
+}
+
+validate_recorded_image() {
+  local manifest="$1" product="$2"
+  local ref expected_id expected_fp label_key actual_id actual_fp
+  ref="$(read_manifest_value "$manifest" "$product.image_ref")"
+  expected_id="$(read_manifest_value "$manifest" "$product.image_id")"
+  expected_fp="$(read_manifest_value "$manifest" "$product.source_fingerprint")"
+  label_key="app.${product}-source-fingerprint"
+
+  [[ -n "$ref" ]] && is_image_id "$expected_id" && is_fingerprint "$expected_fp" || {
+    echo "Incomplete $product record in $manifest" >&2
+    return 1
+  }
+  podman_local image exists "$ref" || { echo "Exact $product image is unavailable: $ref" >&2; return 1; }
+  actual_id="$(image_id "$ref")"
+  actual_fp="$(image_label "$ref" "$label_key")"
+  [[ "$actual_id" == "$expected_id" && "$actual_fp" == "$expected_fp" ]] || {
+    echo "Exact $product image no longer matches its release manifest" >&2
+    return 1
+  }
+  if [[ "$product" == web ]]; then
+    podman_local run --rm --entrypoint node "$ref" -e 'process.exit(process.version ? 0 : 1)' >/dev/null
+  else
+    podman_local run --rm --entrypoint /bin/sh "$ref" -c 'test -x /app/api && test -x /app/api-db-migrate-production && test -s /app/api-source-fingerprint'
+  fi
+}
+
+verify_manifest() {
+  local manifest="$1"
+  require_manifest "$manifest"
+  local target="${2:-all}"
+  case "$target" in
+    web) validate_recorded_image "$manifest" web ;;
+    api) validate_recorded_image "$manifest" api ;;
+    all) validate_recorded_image "$manifest" web; validate_recorded_image "$manifest" api ;;
+    *) echo "target must be web, api, or all" >&2; exit 2 ;;
+  esac
+}
+
+build_one() {
+  local product="$1" release_ref="$2" fingerprint
+  if [[ "$product" == web ]]; then
+    fingerprint="$(bash "$APP_DIR/scripts/web-source-fingerprint" "$APP_DIR")"
+    is_fingerprint "$fingerprint" || { echo "Web fingerprint is malformed" >&2; return 1; }
+    podman_local build --build-arg "WEB_SOURCE_FINGERPRINT=$fingerprint" \
+      -f "$APP_DIR/Containerfile.web" -t "$release_ref" "$APP_DIR"
+  else
+    fingerprint="$(bash "$APP_DIR/scripts/api-source-fingerprint" "$APP_DIR")"
+    is_fingerprint "$fingerprint" || { echo "API fingerprint is malformed" >&2; return 1; }
+    podman_local build --build-arg "API_SOURCE_FINGERPRINT=$fingerprint" \
+      -f "$APP_DIR/Containerfile.api" -t "$release_ref" "$APP_DIR"
+  fi
+  printf '%s\n' "$fingerprint"
+}
+
+create_release() {
+  local target="${1:-all}"
+  case "$target" in web|api|all) ;; *) echo "target must be web, api, or all" >&2; exit 2 ;; esac
+  mkdir -p "$RELEASE_DIR"
+
+  local release_id="$(date -u +%Y%m%dT%H%M%SZ)"
+  local manifest="$RELEASE_DIR/atlas-auth-${release_id}.manifest"
+  local web_ref="" api_ref="" web_fp="" api_fp="" web_id="" api_id="" web_digest="" api_digest=""
+  local web_archive="" api_archive=""
+
+  if [[ "$target" == web || "$target" == all ]]; then
+    web_ref="localhost/atlas-auth-demo-web:release-${release_id}"
+    web_fp="$(build_one web "$web_ref")"
+    web_id="$(image_id "$web_ref")"
+    web_digest="$(image_digest "$web_ref")"
+    validate_recorded_image <(printf 'schema=atlas-release:v1\nweb.image_ref=%s\nweb.image_id=%s\nweb.source_fingerprint=%s\n' "$web_ref" "$web_id" "$web_fp") web
+    web_archive="$RELEASE_DIR/atlas-auth-${release_id}-web.oci.tar"
+    podman_local save --format oci-archive -o "$web_archive" "$web_ref"
+  fi
+
+  if [[ "$target" == api || "$target" == all ]]; then
+    api_ref="localhost/atlas-auth-demo-api:release-${release_id}"
+    api_fp="$(build_one api "$api_ref")"
+    api_id="$(image_id "$api_ref")"
+    api_digest="$(image_digest "$api_ref")"
+    validate_recorded_image <(printf 'schema=atlas-release:v1\napi.image_ref=%s\napi.image_id=%s\napi.source_fingerprint=%s\n' "$api_ref" "$api_id" "$api_fp") api
+    api_archive="$RELEASE_DIR/atlas-auth-${release_id}-api.oci.tar"
+    podman_local save --format oci-archive -o "$api_archive" "$api_ref"
+  fi
+
+  {
+    printf 'schema=atlas-release:v1\nrelease_id=%s\ncreated_at=%s\ntarget=%s\n' "$release_id" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$target"
+    [[ -z "$web_ref" ]] || printf 'web.image_ref=%s\nweb.image_id=%s\nweb.image_digest=%s\nweb.source_fingerprint=%s\nweb.archive=%s\nweb.archive_sha256=%s\n' "$web_ref" "$web_id" "$web_digest" "$web_fp" "$web_archive" "$(sha256sum "$web_archive" | cut -d' ' -f1)"
+    [[ -z "$api_ref" ]] || printf 'api.image_ref=%s\napi.image_id=%s\napi.image_digest=%s\napi.source_fingerprint=%s\napi.archive=%s\napi.archive_sha256=%s\n' "$api_ref" "$api_id" "$api_digest" "$api_fp" "$api_archive" "$(sha256sum "$api_archive" | cut -d' ' -f1)"
+  } > "$manifest"
+  verify_manifest "$manifest" "$target"
+  echo "$manifest"
+}
+
+export_release() {
+  local manifest="$1"
+  require_manifest "$manifest"
+  local product ref archive
+  for product in web api; do
+    ref="$(read_manifest_value "$manifest" "$product.image_ref")"
+    [[ -n "$ref" ]] || continue
+    archive="$(read_manifest_value "$manifest" "$product.archive")"
+    [[ -n "$archive" ]] || archive="${manifest%.manifest}-${product}.oci.tar"
+    podman_local save --format oci-archive -o "$archive" "$ref"
+    echo "$product archive: $archive"
+  done
+  verify_manifest "$manifest" "$(read_manifest_value "$manifest" target)"
+}
+
+promote_release() {
+  local manifest="$1" target="${2:-all}"
+  verify_manifest "$manifest" "$target"
+  case "$target" in
+    web) local compose_services=(web) ;;
+    api) local compose_services=(api) ;;
+    all) local compose_services=(api web) ;;
+    *) echo "target must be web, api, or all" >&2; exit 2 ;;
+  esac
+  [[ -f "$DEPLOYMENT_ENV_FILE" ]] || { echo "Missing $DEPLOYMENT_ENV_FILE" >&2; exit 1; }
+  set -a
+  # shellcheck disable=SC1090
+  source "$DEPLOYMENT_ENV_FILE"
+  set +a
+
+  local web_ref api_ref api_env database_url
+  web_ref="$(read_manifest_value "$manifest" web.image_ref)"
+  api_ref="$(read_manifest_value "$manifest" api.image_ref)"
+  [[ -z "$web_ref" || "$target" == api ]] || export DEPLOYMENT_WEB_IMAGE="$web_ref"
+  [[ -z "$api_ref" || "$target" == web ]] || export DEPLOYMENT_API_IMAGE="$api_ref"
+  api_env="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
+  [[ "$api_env" = /* ]] || api_env="$APP_DIR/$api_env"
+  database_url="$(awk -F= '$1 == "DATABASE_URL" { sub(/^[^=]*=/, ""); print; exit }' "$api_env")"
+  database_url="${database_url%\"}"; database_url="${database_url#\"}"
+
+  # This is the later promotion path: it consumes the exact validated API
+  # image and then the exact image references through Compose. It is never
+  # invoked by this setup task.
+  if [[ "$target" != web ]]; then
+    podman_local run --rm --network "$DEPLOYMENT_NETWORK" \
+      -e "DATABASE_URL=$database_url" -e APP_ENV=production \
+      -e API_MIGRATION_MODE=production -e API_MIGRATION_AUTHORIZED=true \
+      --entrypoint /app/api-db-migrate-production "$api_ref"
+  fi
+  podman-compose --podman-path "$APP_DIR/scripts/atlas-podman" \
+    --env-file "$DEPLOYMENT_ENV_FILE" -p "$DEPLOYMENT_PROJECT_NAME" \
+    -f "${DEPLOYMENT_COMPOSE_FILE:-compose.yaml}" \
+    up -d --no-build --no-deps --force-recreate \
+    "${compose_services[@]}"
+  echo "Promoted exact release manifest without rebuilding: $manifest"
+}
+
+case "${1:-}" in
+  create) shift; create_release "${1:-all}" ;;
+  verify) [[ "$#" -ge 2 ]] || usage; verify_manifest "$2" "${3:-all}" ;;
+  export) [[ "$#" -eq 2 ]] || usage; export_release "$2" ;;
+  promote) [[ "$#" -ge 2 ]] || usage; promote_release "$2" "${3:-all}" ;;
+  *) usage ;;
+esac

@@ -1,3 +1,6 @@
+import { appendResponseHeader } from 'h3'
+import { visibleAsyncError } from '~/utils/async-state'
+
 export interface UserPreferences {
   id: string
   theme: string
@@ -37,7 +40,8 @@ export function clearPreferences(): void {
 }
 
 export function usePreferences() {
-  const { data, pending, error, refresh } = useFetch<{ preferences: UserPreferences }>('/api/bff/preferences', {
+  const event = useRequestEvent()
+  const preferencesAsyncData = useFetch<{ preferences: UserPreferences }>('/api/bff/preferences', {
     key: PREFERENCES_CACHE_KEY,
     getCachedData(key, nuxtApp) {
       if (!import.meta.client) return undefined
@@ -65,7 +69,14 @@ export function usePreferences() {
       }
       return input
     },
+    onResponse({ response }) {
+      if (!event) return
+      for (const cookie of response.headers.getSetCookie?.() ?? []) {
+        appendResponseHeader(event, 'set-cookie', cookie)
+      }
+    },
   })
+  const { data, pending, error: rawError, refresh } = preferencesAsyncData
 
   const preferences = computed(() => data.value?.preferences)
 
@@ -80,5 +91,13 @@ export function usePreferences() {
     return result
   }
 
-  return { preferences, pending, error, refresh, updatePreferences, clear: clearPreferences }
+  return {
+    preferences,
+    pending,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
+    refresh,
+    ready: preferencesAsyncData.then(() => undefined),
+    updatePreferences,
+    clear: clearPreferences,
+  }
 }

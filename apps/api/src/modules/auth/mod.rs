@@ -42,7 +42,7 @@ pub(crate) fn rate_limited_router() -> Router<AppState> {
         description = "User registration details"
     ),
     responses(
-        (status = 200, description = "Registration accepted — if the email is new, a verification code was sent; otherwise the response is indistinguishable to prevent account enumeration", body = crate::modules::openapi::dto::RegisterApiResponse),
+        (status = 200, description = "Registration intake durably accepted. Processing and email delivery occur asynchronously; the response contains only an opaque registration continuation.", body = crate::modules::openapi::dto::RegisterApiResponse),
         (status = 400, description = "Validation error (e.g. weak password, invalid email)", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse)
     )

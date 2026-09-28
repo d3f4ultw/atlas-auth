@@ -116,25 +116,26 @@ export async function ensureProfile(
   authUserId: string,
   displayName?: string | null,
 ): Promise<AppProfile> {
-  // 1. Try to find an existing profile.
+  // Insert first so concurrent authenticated requests cannot race between a
+  // SELECT and INSERT. An existing row is never changed by profile ensure.
+  const created = await query<AppProfile>(
+    `INSERT INTO app_user_profiles (auth_user_id, display_name)
+     VALUES ($1, $2)
+     ON CONFLICT (auth_user_id) DO NOTHING
+     RETURNING *`,
+    [authUserId, displayName ?? null],
+  )
+
+  if (created.rows.length > 0) {
+    return created.rows[0]!
+  }
+
   const existing = await query<AppProfile>(
     `SELECT * FROM app_user_profiles WHERE auth_user_id = $1`,
     [authUserId],
   )
 
-  if (existing.rows.length > 0) {
-    return existing.rows[0]!
-  }
-
-  // 2. No profile yet — create one with defaults.
-  const created = await query<AppProfile>(
-    `INSERT INTO app_user_profiles (auth_user_id, display_name)
-     VALUES ($1, $2)
-     RETURNING *`,
-    [authUserId, displayName ?? null],
-  )
-
-  return created.rows[0]!
+  return existing.rows[0]!
 }
 
 // ─── Preferences helpers ───────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { appendResponseHeader } from 'h3'
+import { visibleAsyncError } from '~/utils/async-state'
 
 export interface TwoFactorStatus {
   enabled: boolean
@@ -40,12 +41,7 @@ interface UseSecurityOptions {
 export function useSecurity(options: UseSecurityOptions = {}) {
   const { immediate = true } = options
   const event = useRequestEvent()
-  const {
-    data,
-    refresh: refreshAsyncData,
-    pending,
-    error,
-  } = useFetch<TwoFactorStatus>('/api/bff/security/2fa-status', {
+  const securityAsyncData = useFetch<TwoFactorStatus>('/api/bff/security/2fa-status', {
     key: TWO_FACTOR_STATUS_KEY,
     immediate,
     getCachedData(key, nuxtApp) {
@@ -76,7 +72,6 @@ export function useSecurity(options: UseSecurityOptions = {}) {
     },
     onResponse({ response }) {
       if (!event) return
-
       for (const cookie of response.headers.getSetCookie?.() ?? []) {
         appendResponseHeader(event, 'set-cookie', cookie)
       }
@@ -87,6 +82,12 @@ export function useSecurity(options: UseSecurityOptions = {}) {
       }
     },
   })
+  const {
+    data,
+    refresh: refreshAsyncData,
+    pending,
+    error: rawError,
+  } = securityAsyncData
 
   async function forceRefreshStatus() {
     clearTwoFactorStatus()
@@ -96,9 +97,10 @@ export function useSecurity(options: UseSecurityOptions = {}) {
   return {
     status: data,
     pending,
-    error,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
     refresh: forceRefreshStatus,
     fetch2faStatus: forceRefreshStatus,
+    ready: securityAsyncData.then(() => undefined),
     clear: clearTwoFactorStatus,
   }
 }

@@ -15,7 +15,13 @@ import {
   getCanonicalClientIp,
   parseBffClientIpConfig,
   ClientIpBoundaryError,
+  createDevIngressPeerProof,
+  DEV_INGRESS_PEER_HEADER,
+  DEV_INGRESS_PEER_PROOF_HEADER,
   isClientIpBoundaryError,
+  INTERNAL_CANONICAL_CLIENT_IP_HEADER,
+  INTERNAL_CANONICAL_CLIENT_IP_PROOF_HEADER,
+  stageCanonicalClientIpForInternalFetch,
 } from '../../server/utils/client-ip-request'
 import { readWebSource } from '../logout-session-sync/helpers'
 
@@ -26,32 +32,29 @@ type RuntimeConfig = {
 }
 
 type RuntimeGlobal = typeof globalThis & {
-  useRuntimeConfig?: () => RuntimeConfig
+  __atlasTestRuntimeConfig?: RuntimeConfig
 }
 
 const runtimeGlobal = globalThis as RuntimeGlobal
-const originalUseRuntimeConfig = runtimeGlobal.useRuntimeConfig
 let activeRuntimeConfig: RuntimeConfig = {
   clientIpMode: CLIENT_IP_MODE.LOCAL_DEVELOPMENT,
   trustedIngressCidrs: '',
   appEnv: 'development',
 }
 
-runtimeGlobal.useRuntimeConfig = () => activeRuntimeConfig
+runtimeGlobal.__atlasTestRuntimeConfig = activeRuntimeConfig
 
 test.after(() => {
-  if (originalUseRuntimeConfig) {
-    runtimeGlobal.useRuntimeConfig = originalUseRuntimeConfig
-  } else {
-    delete runtimeGlobal.useRuntimeConfig
-  }
+  delete runtimeGlobal.__atlasTestRuntimeConfig
 })
 
 function makeRequestEvent(
   remoteAddress: string | undefined,
   headers: Record<string, string | readonly string[] | undefined> = {},
+  context: Record<string, unknown> = {},
 ): Parameters<typeof getCanonicalClientIp>[0] {
   return {
+    context,
     node: {
       req: {
         headers,
@@ -63,7 +66,17 @@ function makeRequestEvent(
 
 function useRuntimeConfig(config: RuntimeConfig): void {
   activeRuntimeConfig = config
+  runtimeGlobal.__atlasTestRuntimeConfig = config
 }
+
+test('client-IP helper binds Nuxt runtime config through a runtime import', () => {
+  // Given: the server utility source that owns the client-IP boundary.
+  const source = readWebSource('server/utils/client-ip-request.ts')
+
+  // When/Then: runtime config is imported as executable Nuxt code, not merely declared for TypeScript.
+  assert.match(source, /import\s+\{\s*useRuntimeConfig\s*\}\s+from\s+['"]#imports['"]\s*;?\s*$/m)
+  assert.doesNotMatch(source, /declare\s+function\s+useRuntimeConfig/)
+})
 
 test('canonical IP parser accepts IPv4 and canonical IPv6 while normalizing mapped IPv6', () => {
   // Given: native IPv4, expanded IPv6, and an IPv4-mapped IPv6 literal.
@@ -245,6 +258,76 @@ test('getCanonicalClientIp preserves valid real peers in local development', () 
   assert.equal(getCanonicalClientIp(makeRequestEvent('192.0.2.7')).value, '192.0.2.7')
 })
 
+test('getCanonicalClientIp uses H3 context clientAddress when the Node socket peer is unavailable', () => {
+  // Given: Nitro/H3 has retained the direct peer in its supported request context,
+  // while the development adapter leaves the legacy Node socket address empty.
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER,
+    trustedIngressCidrs: '198.51.100.0/24',
+    appEnv: 'production',
+  })
+
+  // When: the trusted-header boundary resolves the request peer.
+  const clientIp = getCanonicalClientIp(
+    makeRequestEvent(undefined, { 'cf-connecting-ip': '192.0.2.7' }, {
+      clientAddress: '198.51.100.7',
+    }),
+  )
+
+  // Then: the H3-provided peer is trusted and the forwarded client IP is normalized.
+  assert.equal(clientIp.value, '192.0.2.7')
+})
+
+test('development ingress peer bridge requires a valid proof and is ignored outside development', () => {
+  // Given: the Nuxt development worker has no socket peer, but the parent
+  // listener has supplied its signed ingress peer.
+  const environment = process.env as Record<string, string | undefined>
+  const previousNodeEnv = environment.NODE_ENV
+  const previousSecret = environment.NUXT_SECRET
+  environment.NODE_ENV = 'development'
+  environment.NUXT_SECRET = 'test-only-server-secret'
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER,
+    trustedIngressCidrs: '10.99.0.0/24',
+    appEnv: 'production',
+  })
+
+  try {
+    const peer = '10.99.0.119'
+    const headers = {
+      [DEV_INGRESS_PEER_HEADER]: peer,
+      [DEV_INGRESS_PEER_PROOF_HEADER]: createDevIngressPeerProof(peer),
+      'cf-connecting-ip': '192.0.2.7',
+    }
+
+    // When: the signed bridge header is present and the worker socket is empty.
+    // Then: the existing trusted-CIDR boundary accepts the parent peer.
+    assert.equal(getCanonicalClientIp(makeRequestEvent(undefined, headers)).value, '192.0.2.7')
+
+    // A forged bridge header must fail closed rather than become an identity.
+    assert.throws(
+      () => getCanonicalClientIp(makeRequestEvent(undefined, {
+        ...headers,
+        [DEV_INGRESS_PEER_PROOF_HEADER]: '0'.repeat(64),
+      })),
+      (error: unknown) => error instanceof ClientIpBoundaryError && error.reason === 'missing-peer',
+    )
+
+    // The development-only bridge must not be honored by production requests.
+    environment.NODE_ENV = 'production'
+    assert.throws(
+      () => getCanonicalClientIp(makeRequestEvent(undefined, headers)),
+      (error: unknown) => error instanceof ClientIpBoundaryError && error.reason === 'missing-peer',
+    )
+  }
+  finally {
+    if (previousNodeEnv === undefined) delete environment.NODE_ENV
+    else environment.NODE_ENV = previousNodeEnv
+    if (previousSecret === undefined) delete environment.NUXT_SECRET
+    else environment.NUXT_SECRET = previousSecret
+  }
+})
+
 test('getCanonicalClientIp still rejects malformed, padded, and multi-value real peers', () => {
   // Given: non-empty peer values that cannot identify one usable IP address.
   useRuntimeConfig({
@@ -294,6 +377,42 @@ test('getCanonicalClientIp fails closed for an empty peer outside local developm
     () => getCanonicalClientIp(makeRequestEvent('')),
     (error: unknown) => error instanceof ClientIpConfigError && error.reason === 'local-development-environment',
   )
+})
+
+test('validated outer IP crosses Nitro in-process fetch through a sealed request header', () => {
+  // Given: a production request that passed the trusted ingress boundary.
+  const previousSecret = process.env.NUXT_SECRET
+  process.env.NUXT_SECRET = 'test-only-server-secret'
+  useRuntimeConfig({
+    clientIpMode: CLIENT_IP_MODE.TRUSTED_HEADER,
+    trustedIngressCidrs: '198.51.100.0/24',
+    appEnv: 'production',
+  })
+
+  try {
+    const outer = makeRequestEvent('198.51.100.7', { 'cf-connecting-ip': '192.0.2.7' })
+    const canonicalClientIp = getCanonicalClientIp(outer)
+
+    // When: the renderer stages that already-validated identity for an
+    // in-process BFF event with no real socket peer.
+    stageCanonicalClientIpForInternalFetch(outer, canonicalClientIp.value)
+    const nested = makeRequestEvent(undefined, {
+      [INTERNAL_CANONICAL_CLIENT_IP_HEADER]: outer.node.req.headers[INTERNAL_CANONICAL_CLIENT_IP_HEADER],
+      [INTERNAL_CANONICAL_CLIENT_IP_PROOF_HEADER]: outer.node.req.headers[INTERNAL_CANONICAL_CLIENT_IP_PROOF_HEADER],
+    })
+
+    // Then: the nested request recovers the same identity, while a forged
+    // browser-supplied value still fails closed.
+    assert.deepEqual(getCanonicalClientIp(nested), canonicalClientIp)
+    assert.throws(() => getCanonicalClientIp(makeRequestEvent(undefined, {
+      [INTERNAL_CANONICAL_CLIENT_IP_HEADER]: '192.0.2.7',
+      [INTERNAL_CANONICAL_CLIENT_IP_PROOF_HEADER]: 'forged',
+    })), ClientIpBoundaryError)
+  }
+  finally {
+    if (previousSecret === undefined) delete process.env.NUXT_SECRET
+    else process.env.NUXT_SECRET = previousSecret
+  }
 })
 
 test('renderer middleware does not promote a forwarded IP after boundary failure', () => {

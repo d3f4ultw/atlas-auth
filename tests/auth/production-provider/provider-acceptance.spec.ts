@@ -101,14 +101,9 @@ test.describe.serial('production provider acceptance profile', () => {
     const registerButton = page.locator('button.btn-auth-blue')
     await expect(registerButton).toBeEnabled({ timeout: 120_000 })
     await registerButton.click()
-    await expect(page).toHaveURL(/\/login(?:\?|$)/)
-    await gotoHydratedAuthPage(page, '/login')
+    await expect(page).toHaveURL(/\/email-verification\/challenge/)
 
     const verificationCode = await mailbox.waitForCode(email, 'email_verification', registrationStarted)
-    await page.locator('#login-email').fill(email)
-    await page.locator('#login-password').fill(password)
-    await page.locator('button.btn-auth-blue').click()
-    await expect(page).toHaveURL(/\/email-verification\/challenge/)
     await fillEmailVerificationCode(verificationCode)
     await expect(page).toHaveURL(/\/dashboard/)
 

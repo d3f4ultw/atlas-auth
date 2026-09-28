@@ -35,6 +35,7 @@ pub enum SensitiveReauthStep {
     Password,
     Factor,
     Access,
+    Google,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -52,7 +53,8 @@ pub struct SensitiveReauthStartRequest {
 /// HttpOnly cookie and returns only `step` to browser JavaScript.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SensitiveReauthStartResponse {
-    pub challenge_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub challenge_id: Option<Uuid>,
     pub step: SensitiveReauthStep,
 }
 

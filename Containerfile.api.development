@@ -16,4 +16,7 @@ WORKDIR /workspace/apps/api
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "cargo run --bin api-db-migrate && cargo watch --poll -x 'run --bin api'"]
+# Migrations are explicit operator actions in scripts/atlas-dev. cargo-watch
+# owns only the API process so ordinary Rust edits rebuild/restart the child
+# process without rebuilding or recreating this toolchain container.
+CMD ["cargo", "watch", "--poll", "-x", "run --bin api"]

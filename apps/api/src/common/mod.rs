@@ -1,8 +1,8 @@
+pub mod authz;
 pub mod crypto;
 pub mod email;
 pub mod errors;
 pub mod extractors;
-pub mod authz;
 pub mod identity;
 pub mod jwt;
 pub mod middleware;

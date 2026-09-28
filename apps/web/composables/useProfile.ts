@@ -1,3 +1,7 @@
+import { appendResponseHeader } from 'h3'
+import type { NuxtApp } from '#app'
+import { visibleAsyncError } from '~/utils/async-state'
+
 export interface AppProfile {
   id: string
   display_name: string | null
@@ -12,6 +16,11 @@ export interface ProfileUpdatePayload {
   display_name?: string | null
   bio?: string | null
   onboarding_completed?: boolean
+}
+
+export interface UseProfileOptions {
+  readonly lazy?: boolean
+  readonly server?: boolean
 }
 
 // Client-only, in-memory cache for the current Nuxt app instance.
@@ -29,6 +38,34 @@ function isProfileResponse(value: unknown): value is { profile: AppProfile } {
 function cacheProfile(key: string, data: { profile: AppProfile }): void {
   if (!import.meta.client) return
   profileCache.set(key, { data })
+}
+
+function getProfileCachedData(key: string, nuxtApp: NuxtApp): { profile: AppProfile } | undefined {
+  if (!import.meta.client) return undefined
+
+  if (nuxtApp.isHydrating) {
+    const payloadData = nuxtApp.payload.data[key]
+    if (isProfileResponse(payloadData)) {
+      cacheProfile(key, payloadData)
+      return payloadData
+    }
+  }
+
+  const entry = profileCache.get(key)
+  if (!entry) return undefined
+  // Defensive: drop on shape drift instead of handing back garbage.
+  if (!isProfileResponse(entry.data)) {
+    profileCache.delete(key)
+    return undefined
+  }
+  return entry.data
+}
+
+function transformProfile(input: { profile: AppProfile }) {
+  if (isProfileResponse(input)) {
+    cacheProfile(PROFILE_CACHE_KEY, input)
+  }
+  return input
 }
 
 /**
@@ -49,36 +86,22 @@ export function clearProfile(): void {
   clearNuxtData(PROFILE_CACHE_KEY)
 }
 
-export function useProfile() {
-  const { data, pending, error, refresh } = useFetch<{ profile: AppProfile }>('/api/bff/profile', {
+export function useProfile(options: UseProfileOptions = {}) {
+  const event = useRequestEvent()
+  const profileAsyncData = useFetch<{ profile: AppProfile }>('/api/bff/profile', {
     key: PROFILE_CACHE_KEY,
-    getCachedData(key, nuxtApp) {
-      if (!import.meta.client) return undefined
-
-      if (nuxtApp.isHydrating) {
-        const payloadData = nuxtApp.payload.data[key]
-        if (isProfileResponse(payloadData)) {
-          cacheProfile(key, payloadData)
-          return payloadData
-        }
+    lazy: options.lazy ?? false,
+    server: options.server ?? true,
+    getCachedData: getProfileCachedData,
+    transform: transformProfile,
+    onResponse({ response }) {
+      if (!event) return
+      for (const cookie of response.headers.getSetCookie?.() ?? []) {
+        appendResponseHeader(event, 'set-cookie', cookie)
       }
-
-      const entry = profileCache.get(key)
-      if (!entry) return undefined
-      // Defensive: drop on shape drift instead of handing back garbage.
-      if (!isProfileResponse(entry.data)) {
-        profileCache.delete(key)
-        return undefined
-      }
-      return entry.data
-    },
-    transform(input) {
-      if (isProfileResponse(input)) {
-        cacheProfile(PROFILE_CACHE_KEY, input)
-      }
-      return input
     },
   })
+  const { data, pending, error: rawError, refresh } = profileAsyncData
 
   const profile = computed(() => data.value?.profile)
 
@@ -93,5 +116,13 @@ export function useProfile() {
     return result
   }
 
-  return { profile, pending, error, refresh, updateProfile, clear: clearProfile }
+  return {
+    profile,
+    pending,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
+    refresh,
+    ready: profileAsyncData.then(() => undefined),
+    updateProfile,
+    clear: clearProfile,
+  }
 }

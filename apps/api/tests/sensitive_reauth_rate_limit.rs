@@ -53,7 +53,9 @@ async fn post(app: &Router, uri: &str, addr: SocketAddr, body: Value) -> (Status
         .method("POST")
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&body).expect("serialize body")))
+        .body(Body::from(
+            serde_json::to_vec(&body).expect("serialize body"),
+        ))
         .expect("build request");
     request.extensions_mut().insert(ConnectInfo(addr));
 

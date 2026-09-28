@@ -189,6 +189,16 @@ pub fn build_app(state: AppState) -> Router {
             .with_state(state.clone())
             .layer(middleware::make_governor_layer(5, 12));
 
+    let registration_continuation_status_rl = modules::registration::continuation_status_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(10, 6));
+    let registration_continuation_verify_rl = modules::registration::continuation_verify_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(10, 6));
+    let registration_continuation_resend_rl = modules::registration::continuation_resend_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(5, 12));
+
     // Protected application routes — canonical-IP enforced (outermost for these routes)
     let protected = Router::new()
         .merge(modules::auth::router())
@@ -211,6 +221,9 @@ pub fn build_app(state: AppState) -> Router {
         .merge(email_verification_verify_rl)
         .merge(email_verification_challenge_verify_rl)
         .merge(email_verification_challenge_resend_rl)
+        .merge(registration_continuation_status_rl)
+        .merge(registration_continuation_verify_rl)
+        .merge(registration_continuation_resend_rl)
         .layer(axum::middleware::from_fn_with_state(
             client_ip_config,
             middleware::attach_canonical_client_ip,

@@ -26,7 +26,12 @@ definePageMeta({
   layout: 'auth',
 })
 
-const { verifyEmailVerification, resendEmailVerification } = useWebAuth()
+const {
+  verifyEmailVerification,
+  verifyRegistrationContinuation,
+  resendEmailVerification,
+  resendRegistrationContinuation,
+} = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const runtimeConfig = useRuntimeConfig()
 const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
@@ -78,7 +83,9 @@ const {
     return getChallengeStatus()
   }
 
-  return $fetch('/api/bff/auth/challenge', {
+  return $fetch(route.query.codeSent === '1'
+    ? '/api/bff/auth/registration-continuation-status'
+    : '/api/bff/auth/challenge', {
     credentials: 'same-origin',
   })
 }, {
@@ -127,6 +134,12 @@ onBeforeUnmount(() => {
 async function applyChallengeBootstrap(response: unknown): Promise<void> {
   if (!isValidChallengeStatusResponse(response)) {
     bootstrapState.value = 'error'
+    return
+  }
+
+  if (response.valid && route.query.codeSent === '1') {
+    destinationEmail.value = null
+    bootstrapState.value = 'valid'
     return
   }
 
@@ -472,7 +485,9 @@ async function onSubmit() {
   isVerifying.value = true
 
   try {
-    const response = await verifyEmailVerification(code.value)
+    const response = route.query.codeSent === '1'
+      ? await verifyRegistrationContinuation(code.value)
+      : await verifyEmailVerification(code.value)
 
     if (response.authenticated && response.user) {
       isCompleting.value = true
@@ -538,7 +553,9 @@ async function onResend() {
   isResending.value = true
 
   try {
-    const response = await resendEmailVerification()
+    const response = route.query.codeSent === '1'
+      ? await resendRegistrationContinuation()
+      : await resendEmailVerification()
 
     if (response.status === 'ok') {
       setCode('')

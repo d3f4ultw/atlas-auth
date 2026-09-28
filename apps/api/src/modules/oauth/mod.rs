@@ -1,24 +1,30 @@
 pub mod dto;
 pub(crate) mod oidc;
 pub mod repository;
+pub(crate) mod sensitive;
 pub mod service;
 
 #[doc(hidden)]
 pub use oidc::GoogleOidcProvider;
 
-use axum::Router;
 use axum::extract::{Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Redirect};
+use axum::Router;
+use std::time::Instant;
+use uuid::Uuid;
 
-use crate::AppState;
+use crate::common::authz;
 use crate::common::errors::{AppError, AppResult};
 use crate::common::middleware::CanonicalClientIp;
+use crate::common::response::ApiResponse;
 use crate::modules::openapi::dto::{ErrorResponse, OAuthCapabilitiesApiResponse};
+use crate::AppState;
 
 use self::dto::{OAuthCallbackQuery, OAuthCallbackResponse};
 
 const OAUTH_BROWSER_PROOF_HEADER: &str = "x-auth-oauth-browser-proof";
+const SENSITIVE_OIDC_BROWSER_PROOF_HEADER: &str = "x-auth-sensitive-oidc-browser-proof";
 
 fn required_browser_proof(headers: &HeaderMap) -> AppResult<&str> {
     headers
@@ -39,6 +45,113 @@ pub fn router() -> Router<AppState> {
             "/auth/oauth/google/callback",
             axum::routing::get(callback_handler),
         )
+        .route(
+            "/auth/2fa/sensitive/google/start",
+            axum::routing::post(sensitive_google_start_handler),
+        )
+        .route(
+            "/auth/2fa/sensitive/google/callback",
+            axum::routing::post(sensitive_google_callback_handler),
+        )
+}
+
+fn required_sensitive_browser_proof(headers: &HeaderMap) -> AppResult<&str> {
+    headers
+        .get(SENSITIVE_OIDC_BROWSER_PROOF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::Validation("sensitive browser proof required".into()))
+}
+
+fn request_correlation_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-correlation-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+async fn validate_bearer_session(state: &AppState, headers: &HeaderMap) -> AppResult<(Uuid, Uuid)> {
+    let token = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::Authentication("missing or invalid Authorization header".into())
+        })?;
+    let context = authz::require_live_session(state, token).await?;
+    Ok((context.user.id, context.session.id))
+}
+
+async fn sensitive_google_start_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+) -> AppResult<Json<ApiResponse<dto::SensitiveGoogleReauthStartResponse>>> {
+    let correlation_id = request_correlation_id(&headers);
+    let (user_id, session_id) = validate_bearer_session(&state, &headers).await?;
+    let browser_proof = required_sensitive_browser_proof(&headers)?;
+    let ip = client_ip.to_string();
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    let response = sensitive::start(
+        &state,
+        user_id,
+        session_id,
+        browser_proof,
+        Some(&ip),
+        user_agent,
+        correlation_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(ApiResponse::ok(response)))
+}
+
+async fn sensitive_google_callback_handler(
+    State(state): State<AppState>,
+    Extension(client_ip): Extension<CanonicalClientIp>,
+    headers: HeaderMap,
+    Json(body): Json<dto::SensitiveGoogleReauthCallbackRequest>,
+) -> AppResult<Json<ApiResponse<dto::SensitiveGoogleReauthCallbackResponse>>> {
+    let correlation_id = request_correlation_id(&headers);
+    let handler_start = Instant::now();
+    sensitive::diagnostic_event(
+        correlation_id.as_deref(),
+        "google_sensitive_account_confirmation.handler_entry",
+    );
+    let live_session_start = Instant::now();
+    let live_session = validate_bearer_session(&state, &headers).await;
+    sensitive::diagnostic_timing(
+        correlation_id.as_deref(),
+        "live_session_validation_ms",
+        live_session_start,
+    );
+    let (user_id, session_id) = live_session?;
+    let browser_proof = required_sensitive_browser_proof(&headers)?;
+    let ip = client_ip.to_string();
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    let response = sensitive::callback(
+        &state,
+        user_id,
+        session_id,
+        browser_proof,
+        body,
+        Some(&ip),
+        user_agent,
+        correlation_id.as_deref(),
+    )
+    .await;
+    sensitive::diagnostic_timing(
+        correlation_id.as_deref(),
+        "authserver_handler_total_ms",
+        handler_start,
+    );
+    let response = response?;
+    Ok(Json(ApiResponse::ok(response)))
 }
 
 /// Redirect to Google OAuth consent screen.

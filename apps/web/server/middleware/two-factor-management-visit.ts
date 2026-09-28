@@ -20,9 +20,12 @@ function isHtmlDocumentRequest(event: H3Event): boolean {
  */
 export default defineEventHandler(async (event) => {
   const rawPath = event.node.req.url?.split('?', 1)[0] ?? ''
+  const isTargetDocument = isTwoFactorManagementPath(rawPath) && isHtmlDocumentRequest(event)
+
+  if (isTargetDocument) return
+
   if (
     !rawPath
-    || isTwoFactorManagementPath(rawPath)
     || rawPath.startsWith('/api/')
     || rawPath.startsWith('/_nuxt/')
     || !isHtmlDocumentRequest(event)

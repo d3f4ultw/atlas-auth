@@ -59,17 +59,12 @@ pub(crate) fn require_active(
 pub(crate) fn require_authentication_eligibility(
     user: &users::repository::UserRow,
 ) -> AppResult<()> {
-    require_active(
-        user,
-        AppError::Authentication("invalid credentials".into()),
-    )
+    require_active(user, AppError::Authentication("invalid credentials".into()))
 }
 
 /// Gate a resolved account before a refresh rotation creates replacement
 /// credentials.
-pub(crate) fn require_refresh_eligibility(
-    user: &users::repository::UserRow,
-) -> AppResult<()> {
+pub(crate) fn require_refresh_eligibility(user: &users::repository::UserRow) -> AppResult<()> {
     require_active(
         user,
         AppError::Authentication("invalid refresh token".into()),

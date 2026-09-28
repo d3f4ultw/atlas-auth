@@ -53,8 +53,18 @@ export function isRecoveryCodesResponse(v: unknown): v is RecoveryCodesResponse 
 }
 
 export function isSensitiveReauthStartResponse(v: unknown): v is SensitiveReauthStartResponse {
-  return isRecord(v) && isString(v.challenge_id)
-    && (v.step === 'password' || v.step === 'factor')
+  return isRecord(v)
+    && (v.challenge_id === undefined || isString(v.challenge_id))
+    && (v.step === 'password' || v.step === 'factor' || v.step === 'google')
+    && (v.step === 'google' ? v.challenge_id === undefined : isString(v.challenge_id))
+}
+
+export function isSensitiveGoogleReauthStartResponse(v: unknown): v is SensitiveGoogleReauthStartResponse {
+  return isRecord(v) && isString(v.transaction_id) && isString(v.authorization_url)
+}
+
+export function isSensitiveGoogleReauthCallbackResponse(v: unknown): v is SensitiveGoogleReauthCallbackResponse {
+  return isRecord(v) && isString(v.access_grant_id)
 }
 
 export function isSensitiveReauthPasswordResponse(v: unknown): v is SensitiveReauthPasswordResponse {
@@ -186,8 +196,17 @@ export interface RecoveryCodesResponse {
 }
 
 export interface SensitiveReauthStartResponse {
-  challenge_id: string
-  step: 'password' | 'factor'
+  challenge_id?: string
+  step: 'password' | 'factor' | 'google'
+}
+
+export interface SensitiveGoogleReauthStartResponse {
+  transaction_id: string
+  authorization_url: string
+}
+
+export interface SensitiveGoogleReauthCallbackResponse {
+  access_grant_id: string
 }
 
 export interface SensitiveReauthPasswordResponse {
@@ -254,8 +273,7 @@ export interface PasswordResetMessageResponse {
 }
 
 export interface RegisterResponse {
-  message: string
-  challenge_token?: string
+  continuation_secret: string
 }
 
 export interface PasswordResetVerifyResponse {
@@ -267,14 +285,10 @@ export function isPasswordResetMessageResponse(v: unknown): v is PasswordResetMe
 }
 
 export function isRegisterResponse(v: unknown): v is RegisterResponse {
-  if (!isRecord(v)) return false
-  if (!isString(v.message)) return false
-  if ('challenge_token' in v && !isString(v.challenge_token)) return false
-  if ('user' in v || 'challenge_type' in v || 'session' in v
-      || 'tokens' in v || 'access_token' in v || 'refresh_token' in v) {
-    return false
-  }
-  return true
+  return isRecord(v)
+    && Object.keys(v).length === 1
+    && isString(v.continuation_secret)
+    && /^[a-f0-9]{64}$/.test(v.continuation_secret)
 }
 
 export function isPasswordResetVerifyResponse(v: unknown): v is PasswordResetVerifyResponse {

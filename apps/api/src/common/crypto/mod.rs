@@ -12,6 +12,7 @@
 //! 12-byte nonce per secret. The encrypted value is stored as hex-encoded
 //! `nonce || ciphertext`.
 
+pub mod outbox;
 pub mod totp;
 
 use argon2::{

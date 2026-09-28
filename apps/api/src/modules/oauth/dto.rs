@@ -35,11 +35,39 @@ pub struct GoogleUserInfo {
     #[serde(alias = "verified_email")]
     pub email_verified: bool,
     pub name: Option<String>,
+    #[serde(default)]
+    pub given_name: Option<String>,
+    #[serde(default)]
+    pub family_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OAuthCapabilitiesResponse {
     pub google_oauth_enabled: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveGoogleReauthStartResponse {
+    /// Internal handoff only: the BFF stores this in an HttpOnly cookie and
+    /// never returns it to browser JavaScript.
+    pub transaction_id: Uuid,
+    pub authorization_url: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SensitiveGoogleReauthCallbackRequest {
+    #[schema(value_type = String)]
+    pub transaction_id: crate::common::email::Sensitive<Uuid>,
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveGoogleReauthCallbackResponse {
+    /// Internal handoff only: the BFF converts this opaque id into the
+    /// existing HttpOnly management-access cookie.
+    pub access_grant_id: Uuid,
 }
 
 #[cfg(test)]
@@ -68,6 +96,8 @@ mod tests {
         assert_eq!(userinfo.email, "a@b.c");
         assert!(userinfo.email_verified);
         assert_eq!(userinfo.name.as_deref(), Some("A B"));
+        assert_eq!(userinfo.given_name.as_deref(), Some("A"));
+        assert_eq!(userinfo.family_name.as_deref(), Some("B"));
     }
 
     #[test]
@@ -86,6 +116,8 @@ mod tests {
         assert_eq!(userinfo.email, "legacy@b.c");
         assert!(!userinfo.email_verified);
         assert_eq!(userinfo.name.as_deref(), Some("Legacy User"));
+        assert!(userinfo.given_name.is_none());
+        assert!(userinfo.family_name.is_none());
     }
 
     // ── OAuthCallbackQuery construction tests ──────────────────────────

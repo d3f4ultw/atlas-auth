@@ -460,7 +460,7 @@ async fn security_event_count(pool: &PgPool, event_type: &str, ip_address: &str)
     .bind(ip_address)
     .fetch_one(pool)
     .await
-        .expect("count security events")
+    .expect("count security events")
 }
 
 async fn user_security_event_count(pool: &PgPool, user_id: Uuid, event_type: &str) -> i64 {
@@ -508,7 +508,14 @@ async fn wait_for_user_lock_waiters(pool: &PgPool, application_name: &str, expec
 async fn account_snapshot(
     pool: &PgPool,
     user_id: Uuid,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>, bool, String) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    String,
+) {
     sqlx::query_as(
         "SELECT password_hash, first_name, last_name, name, \
          email_verified_at IS NOT NULL, status FROM users WHERE id = $1",
@@ -2349,7 +2356,7 @@ async fn challenge_resend_transaction_rolls_back_on_database_failure() {
         .begin()
         .await
         .expect("begin resend transaction fixture");
-    repository::insert_token(&mut *tx, user_id, &sha256_hex("ROLLBK01"))
+    repository::insert_token(&mut *tx, user_id, &sha256_hex("ROLLBK01"), 1)
         .await
         .expect("insert token inside transaction fixture");
     let database_failure = sqlx::query("SELECT 1 / 0").execute(&mut *tx).await;

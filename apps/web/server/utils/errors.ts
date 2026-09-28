@@ -20,6 +20,11 @@ export enum BffErrorCode {
   VALIDATION_ERROR = 'VALIDATION_ERROR',
   /** The requested password-gated action requires a local password. */
   PASSWORD_REQUIRED = 'PASSWORD_REQUIRED',
+  PROVIDER_REAUTH_REQUIRED = 'PROVIDER_REAUTH_REQUIRED',
+  PROVIDER_REAUTH_FAILED = 'PROVIDER_REAUTH_FAILED',
+  PROVIDER_IDENTITY_MISMATCH = 'PROVIDER_IDENTITY_MISMATCH',
+  SENSITIVE_TRANSACTION_EXPIRED = 'SENSITIVE_TRANSACTION_EXPIRED',
+  SENSITIVE_ACCESS_DENIED = 'SENSITIVE_ACCESS_DENIED',
   /** The current session has no valid Two-Factor page-access grant. */
   TWO_FACTOR_ACCESS_REQUIRED = 'TWO_FACTOR_ACCESS_REQUIRED',
   /** A sensitive mutation was attempted without an active management visit. */
@@ -93,6 +98,16 @@ export function mapAuthErrorToBff(code: AuthErrorCode): { bffCode: BffErrorCode;
       return { bffCode: BffErrorCode.UNAUTHORIZED, status: 401 }
     case AuthErrorCode.PASSWORD_REQUIRED:
       return { bffCode: BffErrorCode.PASSWORD_REQUIRED, status: 403 }
+    case AuthErrorCode.PROVIDER_REAUTH_REQUIRED:
+      return { bffCode: BffErrorCode.PROVIDER_REAUTH_REQUIRED, status: 403 }
+    case AuthErrorCode.PROVIDER_REAUTH_FAILED:
+      return { bffCode: BffErrorCode.PROVIDER_REAUTH_FAILED, status: 400 }
+    case AuthErrorCode.PROVIDER_IDENTITY_MISMATCH:
+      return { bffCode: BffErrorCode.PROVIDER_IDENTITY_MISMATCH, status: 403 }
+    case AuthErrorCode.SENSITIVE_TRANSACTION_EXPIRED:
+      return { bffCode: BffErrorCode.SENSITIVE_TRANSACTION_EXPIRED, status: 400 }
+    case AuthErrorCode.SENSITIVE_ACCESS_DENIED:
+      return { bffCode: BffErrorCode.SENSITIVE_ACCESS_DENIED, status: 403 }
     case AuthErrorCode.ACCESS_TOKEN_EXPIRED:
     case AuthErrorCode.REFRESH_TOKEN_EXPIRED:
       return { bffCode: BffErrorCode.SESSION_EXPIRED, status: 401 }

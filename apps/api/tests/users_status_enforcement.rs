@@ -144,11 +144,12 @@ async fn account_counts(pool: &PgPool, user_id: Uuid) -> (i64, i64, i64, i64) {
     .fetch_one(pool)
     .await
     .expect("count refresh tokens");
-    let challenges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(pool)
-        .await
-        .expect("count login challenges");
+    let challenges: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM auth_challenges WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .expect("count login challenges");
     let reset_tokens: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE user_id = $1")
             .bind(user_id)
@@ -188,10 +189,8 @@ async fn login(
                 .as_str()
                 .expect("refresh token")
                 .to_string(),
-            session_id: Uuid::parse_str(
-                data["session"]["id"].as_str().expect("session id"),
-            )
-            .expect("session UUID"),
+            session_id: Uuid::parse_str(data["session"]["id"].as_str().expect("session id"))
+                .expect("session UUID"),
         })
     } else {
         None
@@ -206,7 +205,13 @@ async fn exact_active_status_allows_login_and_every_other_value_fails_closed() {
         return;
     };
 
-    for status_value in ["active", "pending_verification", "disabled", "locked", "unknown"] {
+    for status_value in [
+        "active",
+        "pending_verification",
+        "disabled",
+        "locked",
+        "unknown",
+    ] {
         let (user_id, email, password) = insert_user(&pool, status_value, true).await;
         let app = test_app(&pool, test_config());
         let (status, body, artifacts) = login(&app, &email, &password).await;
@@ -218,12 +223,20 @@ async fn exact_active_status_allows_login_and_every_other_value_fails_closed() {
             assert_eq!(counts.0, 1, "active login must create one session");
             assert_eq!(counts.1, 1, "active login must create one refresh token");
         } else {
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "status={status_value}: {body}");
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "status={status_value}: {body}"
+            );
             assert!(body["error"]["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("invalid credentials")));
             assert!(artifacts.is_none());
-            assert_eq!(counts, (0, 0, 0, 0), "status={status_value} created auth state");
+            assert_eq!(
+                counts,
+                (0, 0, 0, 0),
+                "status={status_value} created auth state"
+            );
         }
 
         cleanup_user(&pool, user_id).await;
@@ -328,15 +341,14 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         assert!(!body.to_string().contains("disabled"));
     }
 
-    let sensitive_challenge_id = Uuid::parse_str(&sensitive_challenge)
-        .expect("sensitive challenge UUID");
-    let sensitive_used_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1",
-    )
-    .bind(sensitive_challenge_id)
-    .fetch_one(&pool)
-    .await
-    .expect("read pending sensitive challenge state");
+    let sensitive_challenge_id =
+        Uuid::parse_str(&sensitive_challenge).expect("sensitive challenge UUID");
+    let sensitive_used_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1")
+            .bind(sensitive_challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read pending sensitive challenge state");
     assert!(
         sensitive_used_at.is_none(),
         "status loss must not consume the pending sensitive challenge"
@@ -425,6 +437,7 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         &pool,
         user_id,
         &sha256_hex("12345678"),
+        1,
     )
     .await
     .expect("create verification token");
@@ -526,7 +539,11 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         json!({"email":email,"code":"12345678","new_password":"ChangedStatus-Aa1!"}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "reset confirm body: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "reset confirm body: {body}"
+    );
 
     let used_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT used_at FROM password_reset_tokens WHERE id = $1")
@@ -534,7 +551,10 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
             .fetch_one(&pool)
             .await
             .expect("read reset token state");
-    assert!(used_at.is_none(), "non-active reset must not consume a token");
+    assert!(
+        used_at.is_none(),
+        "non-active reset must not consume a token"
+    );
     let stored_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_one(&pool)
@@ -543,7 +563,10 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
     assert!(verify_password(&password, &stored_hash).expect("verify unchanged password"));
     let after = account_counts(&pool, user_id).await;
     assert_eq!(after.0, 0, "recovery paths must not issue a session");
-    assert_eq!(after.2, before.2, "verification must not consume the challenge");
+    assert_eq!(
+        after.2, before.2,
+        "verification must not consume the challenge"
+    );
     cleanup_user(&pool, user_id).await;
 }
 
@@ -661,13 +684,12 @@ async fn non_active_logout_and_session_revocation_remain_cleanup_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "logout body: {body}");
-    let revoked: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT revoked_at FROM refresh_tokens WHERE id = $1",
-    )
-    .bind(cleanup_refresh.id)
-    .fetch_one(&pool)
-    .await
-    .expect("read logout token");
+    let revoked: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM refresh_tokens WHERE id = $1")
+            .bind(cleanup_refresh.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read logout token");
     assert!(revoked.is_some());
 
     cleanup_user(&pool, user_id).await;

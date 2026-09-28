@@ -7,7 +7,7 @@
 //! | Provider   | Sender                    | Behavior on `send`               |
 //! |------------|---------------------------|-----------------------------------|
 //! | `disabled` | (none)                    | Returns [`EmailError::Unavailable`] |
-//! | `log`      | [`LogSender`]             | Writes `template_kind`, `sensitive_code`, and a hashed recipient to the `email_sensitive` tracing target |
+//! | `log`      | [`LogSender`]             | Writes only the template kind and a hashed recipient identifier |
 //! | `smtp`     | [`SmtpSender`]            | Delivers over SMTP via `lettre`, building multipart/alternative from provided bodies |
 //!
 //! Native `async fn` in traits is not dyn-compatible, so dynamic
@@ -53,6 +53,19 @@ pub enum EmailError {
     /// (network, TLS, SMTP response). Maps to HTTP 503.
     #[error("email delivery failed: {0}")]
     Delivery(String),
+
+    /// An SMTP 5xx response or locally invalid message/recipient; retrying
+    /// the same payload cannot make this delivery succeed.
+    #[error("email delivery failed permanently")]
+    PermanentDelivery,
+
+    /// An SMTP 4xx response; the outbox should retry with backoff.
+    #[error("email delivery temporarily unavailable")]
+    TemporaryDelivery,
+
+    /// Network or provider timeout; the outbox should retry with backoff.
+    #[error("email delivery timed out")]
+    Timeout,
 }
 
 impl From<EmailError> for AppError {
@@ -85,7 +98,7 @@ pub enum DynEmailSender {
     /// No delivery configured — every send returns
     /// [`EmailError::Unavailable`] without side effects.
     Disabled,
-    /// Development sender logging codes to the `email_sensitive` target.
+    /// Development sender logging only non-secret delivery metadata.
     Log(LogSender),
     /// Production sender delivering over SMTP. Boxed to keep the enum
     /// small (`SmtpSender` holds a pooled transport + parsed mailbox).
@@ -128,6 +141,19 @@ impl DynEmailSender {
             Self::Disabled => Err(EmailError::Unavailable(Self::DISABLED_MESSAGE.to_string())),
             Self::Log(sender) => sender.send(email).await,
             Self::Smtp(sender) => sender.send(email).await,
+        }
+    }
+
+    /// Delivers an outbox message with its persisted stable Message-ID.
+    pub async fn send_with_message_id(
+        &self,
+        email: OutgoingEmail,
+        message_id: &str,
+    ) -> Result<(), EmailError> {
+        match self {
+            Self::Disabled => Err(EmailError::Unavailable(Self::DISABLED_MESSAGE.to_string())),
+            Self::Log(sender) => sender.send(email).await,
+            Self::Smtp(sender) => sender.send_with_message_id(email, message_id).await,
         }
     }
 }

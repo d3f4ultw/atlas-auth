@@ -23,8 +23,7 @@ use totp_rs::Secret;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const TEST_TOTP_KEY_HEX: &str =
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const TEST_TOTP_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn database_url() -> Option<String> {
     dotenvy::dotenv().ok();
@@ -246,7 +245,11 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         serde_json::json!({}),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "grantless access bypass: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "grantless access bypass: {body}"
+    );
     assert_eq!(body["error"]["code"], "password_update_access_required");
 
     let challenge_id = start_password_update_access(&app, &user).await;
@@ -263,11 +266,15 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "wrong finalizer accepted: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "wrong finalizer accepted: {body}"
+    );
     assert_eq!(body["error"]["code"], "two_factor_visit_required");
 
-    let totp = build_totp(&secret_bytes, &config.totp_issuer, &user.email)
-        .expect("build test TOTP");
+    let totp =
+        build_totp(&secret_bytes, &config.totp_issuer, &user.email).expect("build test TOTP");
     let code = totp.generate_current().expect("generate current TOTP code");
     let (status, body) = post(
         &app,
@@ -279,7 +286,11 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "unexpected TOTP finalize response: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected TOTP finalize response: {body}"
+    );
     assert_eq!(body["data"]["action"], "access_password_update");
 
     let (access_granted_at, used_at, factor_recovery_code_id, grant_expires_at): (
@@ -295,13 +306,12 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
     .fetch_one(&pool)
     .await
     .expect("read promoted password-update grant");
-    let session_expires_at: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT expires_at FROM sessions WHERE id = $1",
-    )
-    .bind(user.session_id)
-    .fetch_one(&pool)
-    .await
-    .expect("read session expiry");
+    let session_expires_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = $1")
+            .bind(user.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read session expiry");
     assert!(access_granted_at.is_some());
     assert!(used_at.is_none());
     assert!(factor_recovery_code_id.is_none());
@@ -336,15 +346,18 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong current response: {body}");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "wrong current response: {body}"
+    );
 
-    let used_after_wrong_current: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1",
-    )
-    .bind(challenge_id)
-    .fetch_one(&pool)
-    .await
-    .expect("read grant after wrong current password");
+    let used_after_wrong_current: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read grant after wrong current password");
     assert!(used_after_wrong_current.is_none());
 
     let (status, body) = post(
@@ -358,15 +371,18 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "valid password change failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "valid password change failed: {body}"
+    );
 
-    let (used_at,): (Option<DateTime<Utc>>,) = sqlx::query_as(
-        "SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1",
-    )
-    .bind(challenge_id)
-    .fetch_one(&pool)
-    .await
-    .expect("read consumed TOTP grant");
+    let (used_at,): (Option<DateTime<Utc>>,) =
+        sqlx::query_as("SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read consumed TOTP grant");
     assert!(used_at.is_some());
 
     let (status, body) = post(
@@ -376,7 +392,11 @@ async fn totp_grant_is_action_bound_and_consumed_by_password_mutation() {
         serde_json::json!({ "challenge_id": challenge_id }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "used grant remained valid: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "used grant remained valid: {body}"
+    );
     assert_eq!(body["error"]["code"], "password_update_access_required");
 
     cleanup_user(&pool, user.user_id).await;
@@ -409,12 +429,8 @@ async fn password_update_grant_is_session_bound_and_route_exit_revokes_it() {
     let app = test_app(&pool, config);
     let challenge_id = start_password_update_access(&app, &user).await;
 
-    let totp = build_totp(
-        &_secret_bytes,
-        &test_config().totp_issuer,
-        &user.email,
-    )
-    .expect("build test TOTP");
+    let totp = build_totp(&_secret_bytes, &test_config().totp_issuer, &user.email)
+        .expect("build test TOTP");
     let code = totp.generate_current().expect("generate current TOTP code");
     let (status, body) = post(
         &app,
@@ -449,7 +465,11 @@ async fn password_update_grant_is_session_bound_and_route_exit_revokes_it() {
         serde_json::json!({ "challenge_id": challenge_id }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "route exit did not revoke grant: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "route exit did not revoke grant: {body}"
+    );
 
     let (status, body) = post(
         &app,
@@ -458,7 +478,11 @@ async fn password_update_grant_is_session_bound_and_route_exit_revokes_it() {
         serde_json::json!({ "challenge_id": challenge_id }),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "revoked grant remained valid: {body}");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "revoked grant remained valid: {body}"
+    );
     assert_eq!(body["error"]["code"], "password_update_access_required");
 
     cleanup_user(&pool, user.user_id).await;
@@ -475,15 +499,13 @@ async fn recovery_reference_is_not_consumed_until_password_change_succeeds() {
     let _secret_bytes = enable_test_totp(&pool, user.user_id).await;
     let recovery_code = "RECOV12345";
     let recovery_id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO recovery_codes (id, user_id, code_hash) VALUES ($1, $2, $3)",
-    )
-    .bind(recovery_id)
-    .bind(user.user_id)
-    .bind(hash_test_recovery_code(recovery_code))
-    .execute(&pool)
-    .await
-    .expect("insert test recovery code");
+    sqlx::query("INSERT INTO recovery_codes (id, user_id, code_hash) VALUES ($1, $2, $3)")
+        .bind(recovery_id)
+        .bind(user.user_id)
+        .bind(hash_test_recovery_code(recovery_code))
+        .execute(&pool)
+        .await
+        .expect("insert test recovery code");
     let app = test_app(&pool, config);
     let challenge_id = start_password_update_access(&app, &user).await;
 
@@ -525,15 +547,18 @@ async fn recovery_reference_is_not_consumed_until_password_change_succeeds() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong current response: {body}");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "wrong current response: {body}"
+    );
 
-    let recovery_used_after_failure: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT used_at FROM recovery_codes WHERE id = $1",
-    )
-    .bind(recovery_id)
-    .fetch_one(&pool)
-    .await
-    .expect("read recovery after failed mutation");
+    let recovery_used_after_failure: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT used_at FROM recovery_codes WHERE id = $1")
+            .bind(recovery_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read recovery after failed mutation");
     assert!(recovery_used_after_failure.is_none());
 
     let (status, body) = post(
@@ -547,7 +572,11 @@ async fn recovery_reference_is_not_consumed_until_password_change_succeeds() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "recovery-backed password change failed: {body}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "recovery-backed password change failed: {body}"
+    );
 
     let (grant_used_at, recovery_used_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
         sqlx::query_as(

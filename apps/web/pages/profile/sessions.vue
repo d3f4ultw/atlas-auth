@@ -61,6 +61,9 @@ onBeforeUnmount(() => {
   }
 })
 
+const sessionsState = useSessions(now)
+if (import.meta.server) await sessionsState.ready
+
 const {
   activeSessions,
   pending,
@@ -69,7 +72,7 @@ const {
   refresh,
   revokeSession,
   logoutOthers,
-} = useSessions(now)
+} = sessionsState
 
 // A completed initial request may have either data or an error. Keep that
 // distinct from an in-progress first request so background refreshes retain

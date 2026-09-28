@@ -16,13 +16,13 @@ use api::common::email::DynEmailSender;
 use api::common::tokens::sha256_hex;
 use api::config::AppConfig;
 use api::modules::password_reset::repository;
-use api::{AppState, build_app};
-use axum::Router;
+use api::{build_app, AppState};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1351,11 +1351,9 @@ async fn weak_new_password_fails_before_token_consumption() {
 
     assert_eq!(result.0, StatusCode::BAD_REQUEST);
     assert_eq!(result.1["error"]["code"], "validation");
-    assert!(
-        result.1["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("password"))
-    );
+    assert!(result.1["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("password")));
     assert!(used_at.is_none());
     assert_eq!(current_hash, original_hash);
 }

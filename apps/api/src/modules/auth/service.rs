@@ -6,19 +6,12 @@ use serde_json::json;
 
 use crate::common::authz;
 use crate::common::crypto;
-use crate::common::email::template::{
-    render_verification_email, resolve_app_name, EmailVerificationContext,
-};
-use crate::common::email::OutgoingEmail;
 use crate::common::errors::{AppError, AppResult};
-use crate::common::identity;
 use crate::common::rate_limit::key::MfaOperation;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens::{self, RAW_REFRESH_TOKEN_LEN};
 use crate::common::{self, validation};
-use crate::modules::{
-    anti_bot, email_verification, refresh_tokens, security_events, sessions, two_factor, users,
-};
+use crate::modules::{anti_bot, refresh_tokens, security_events, sessions, two_factor, users};
 use crate::AppState;
 
 use super::dto::{
@@ -116,31 +109,8 @@ pub async fn register(
     validation::validate_password(&req.password)?;
     let first_name = validation::validate_required_name_part(&req.first_name, "first name")?;
     let last_name = validation::validate_required_name_part(&req.last_name, "last name")?;
-    let name = format!("{first_name} {last_name}");
-
-    // ── Registration evidence gate (independent of IP Governor) ──────────
-    //
-    // IP evidence: flow-scoped 10/60 mirroring the Governor's canonical-IP
-    // budget for in-process observability. All attempts (valid and invalid)
-    // increment this bucket. The Governor remains authoritative.
-    //
-    // Identity evidence: Disabled — registration has no numeric identity
-    // policy. The AccountDigest key is constructed and always allows. The
-    // disabled hook serves as an explicit typed integration point that can
-    // be given a policy later without changing the failure-site wiring.
-    let account_digest = state
-        .rate_limiter
-        .digest_provider()
-        .digest_normalized_email(&email);
-    let account_evidence_key = RateLimitKey::Composite(Box::new([
-        RateLimitKey::Flow(RateLimitFlow::Registration),
-        RateLimitKey::AccountDigest(account_digest),
-    ]));
-    let account_evidence_policy = RateLimitPolicy::disabled();
-
-    // All-attempt IP evidence: increment before any further work.
-    // When ip_address is None (test-only path) the Governor still handles
-    // IP rate limiting; the evidence gate is skipped.
+    // Keep the existing all-attempt IP registration policy. Email identity
+    // is deliberately not looked up on the request path.
     if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         let ip_evidence_key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::Registration),
@@ -176,14 +146,6 @@ pub async fn register(
         .await?;
 
         if !verified {
-            // Account evidence: increment on anti-bot proof failure
-            // (Disabled policy — never blocks, records integration point)
-            let _ = state.rate_limiter.check_and_increment(
-                &account_evidence_key,
-                &account_evidence_policy,
-                Instant::now(),
-            );
-
             let metadata = json!({
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -206,140 +168,16 @@ pub async fn register(
     }
 
     let password_hash = crypto::hash_password(&req.password)
-        .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))?;
+        .map_err(|_| AppError::Internal("password hashing failed".into()))?;
 
-    let user = match users::repository::create_user(
-        &state.db,
+    crate::modules::registration::enqueue_registration_payload(
+        state,
         &email,
         &password_hash,
         &first_name,
         &last_name,
-        Some(&name),
-        "active",
     )
     .await
-    {
-        Ok(u) => u,
-        Err(AppError::Conflict(_)) => {
-            // Account evidence: increment on duplicate registration attempt
-            // (Disabled policy — never blocks, records integration point)
-            let _ = state.rate_limiter.check_and_increment(
-                &account_evidence_key,
-                &account_evidence_policy,
-                Instant::now(),
-            );
-
-            let metadata = json!({
-                "ip_address": ip_address,
-                "user_agent": user_agent,
-            });
-            security_events::repository::create_security_event(
-                &state.db,
-                None,
-                None,
-                "auth.register.duplicate_detected",
-                ip_address,
-                user_agent,
-                metadata,
-            )
-            .await?;
-
-            return Ok(RegisterResponse {
-                message: "If this email can be registered, the next steps have been initiated."
-                    .into(),
-                challenge_token: None,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-
-    let metadata = json!({
-        "ip_address": ip_address,
-        "user_agent": user_agent,
-    });
-
-    let _event = security_events::repository::create_security_event(
-        &state.db,
-        Some(user.id),
-        None,
-        "auth.register",
-        ip_address,
-        user_agent,
-        metadata,
-    )
-    .await?;
-
-    // ── Email-verification flow (no session created) ─────────────
-
-    let raw_code = tokens::generate_verification_code();
-    let code_hash = tokens::sha256_hex(&raw_code);
-
-    let token_id =
-        email_verification::repository::insert_token(&state.db, user.id, &code_hash).await?;
-
-    let display_name = identity::display_name(
-        user.first_name.as_deref(),
-        user.last_name.as_deref(),
-        user.name.as_deref(),
-    );
-    let ctx = EmailVerificationContext {
-        user_email: &user.email,
-        user_name: display_name.as_deref(),
-        verification_code: &raw_code,
-        expires_in_minutes: 15,
-        application_name: resolve_app_name(&state.config),
-    };
-    let (subject, plain_body, html_body) = render_verification_email(&ctx);
-    let outgoing = OutgoingEmail {
-        to: user.email.clone(),
-        subject,
-        plain_body,
-        html_body,
-        template_kind: "email_verification".to_string(),
-        sensitive_code: raw_code.clone(),
-    };
-    if let Err(err) = state.email_sender.send(outgoing).await {
-        tracing::error!(%err, %user.id, "email verification delivery failed on register");
-        email_verification::repository::delete_token(&state.db, token_id).await?;
-
-        return Ok(RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated.".into(),
-            challenge_token: None,
-        });
-    }
-
-    let challenge = two_factor::repository::create_challenge(
-        &state.db,
-        user.id,
-        "email_verification_login",
-        Utc::now() + Duration::minutes(15),
-    )
-    .await?;
-
-    // Best-effort security event for the emitted code.
-    let sent_metadata = json!({
-        "ip_address": ip_address,
-        "user_agent": user_agent,
-        "token_id": token_id.to_string(),
-    });
-    if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
-        Some(user.id),
-        None,
-        "auth.email_verification.sent",
-        ip_address,
-        user_agent,
-        sent_metadata,
-    )
-    .await
-    {
-        tracing::warn!("failed to write security event (auth.email_verification.sent)");
-    }
-
-    Ok(RegisterResponse {
-        message: "If this email can be registered, the next steps have been initiated.".into(),
-        challenge_token: Some(challenge.id),
-    })
 }
 
 pub async fn login(
@@ -504,12 +342,10 @@ pub async fn login(
     // Email verification gate — if email is not verified, issue a challenge instead of a session.
     if user.email_verified_at.is_none() {
         let mut challenge_tx = state.db.begin().await?;
-        let locked_user = users::repository::find_user_by_id_for_update(
-            &mut *challenge_tx,
-            user.id,
-        )
-        .await?
-        .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+        let locked_user =
+            users::repository::find_user_by_id_for_update(&mut *challenge_tx, user.id)
+                .await?
+                .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
         authz::require_authentication_eligibility(&locked_user)?;
         let challenge = crate::modules::two_factor::repository::create_challenge(
             &mut *challenge_tx,
@@ -930,14 +766,9 @@ pub async fn update_name(
     )?;
     let _ = sessions::repository::update_last_seen(&mut *tx, context.session.id).await;
 
-    let user = users::repository::update_user_name(
-        &mut *tx,
-        owner.id,
-        &first,
-        &last,
-        &compatibility_name,
-    )
-    .await?;
+    let user =
+        users::repository::update_user_name(&mut *tx, owner.id, &first, &last, &compatibility_name)
+            .await?;
     tx.commit().await?;
     Ok(AuthUserResponse::from_user(&user))
 }
@@ -1139,7 +970,9 @@ pub async fn change_password(
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
 
     if claims.sub != session.user_id {
-        return Err(AppError::Authentication("invalid or expired session".into()));
+        return Err(AppError::Authentication(
+            "invalid or expired session".into(),
+        ));
     }
 
     let user = users::repository::find_user_by_id_for_update(&mut *tx, session.user_id)
@@ -1193,10 +1026,7 @@ pub async fn change_password(
 
         Some(
             two_factor::repository::find_password_update_access_for_update(
-                &mut *tx,
-                grant_id,
-                user.id,
-                session.id,
+                &mut *tx, grant_id, user.id, session.id,
             )
             .await?
             .ok_or(AppError::PasswordUpdateAccessRequired)?,
@@ -1274,10 +1104,7 @@ pub async fn change_password(
         }
 
         let marked = two_factor::repository::mark_password_update_access_used(
-            &mut *tx,
-            grant.id,
-            user.id,
-            session.id,
+            &mut *tx, grant.id, user.id, session.id,
         )
         .await?;
         if !marked {
@@ -1352,8 +1179,14 @@ mod tests {
         let other_session_id =
             uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
 
-        assert!(!is_revoke_target_allowed(current_session_id, current_session_id));
-        assert!(is_revoke_target_allowed(other_session_id, current_session_id));
+        assert!(!is_revoke_target_allowed(
+            current_session_id,
+            current_session_id
+        ));
+        assert!(is_revoke_target_allowed(
+            other_session_id,
+            current_session_id
+        ));
     }
 
     // ── Token hashing (no database needed) ───────────────────────
@@ -1403,45 +1236,18 @@ mod tests {
 
     #[test]
     fn register_response_serializes_correctly() {
-        let message = "If this email can be registered, the next steps have been initiated.";
-        let message_only = RegisterResponse {
-            message: message.to_string(),
-            challenge_token: None,
+        let response = RegisterResponse {
+            continuation_secret: "a".repeat(64),
         };
-        let message_only_json = serde_json::to_value(&message_only).unwrap();
-        assert_eq!(message_only_json, serde_json::json!({ "message": message }));
-
-        let challenge_token =
-            uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
-        let with_token = RegisterResponse {
-            message: message.to_string(),
-            challenge_token: Some(challenge_token),
-        };
-        let with_token_json = serde_json::to_value(&with_token).unwrap();
-        assert_eq!(
-            with_token_json,
-            serde_json::json!({
-                "message": message,
-                "challenge_token": challenge_token.to_string(),
-            })
-        );
-        assert_eq!(
-            with_token_json["challenge_token"].as_str().unwrap(),
-            challenge_token.to_string()
-        );
-        assert!(
-            uuid::Uuid::parse_str(with_token_json["challenge_token"].as_str().unwrap()).is_ok()
-        );
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert_eq!(value["continuation_secret"].as_str().unwrap().len(), 64);
     }
 
     #[test]
     fn register_response_has_no_leak_fields() {
         let resp = RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated."
-                .to_string(),
-            challenge_token: Some(
-                uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
-            ),
+            continuation_secret: "b".repeat(64),
         };
         let json = serde_json::to_value(&resp).unwrap();
         let obj = json.as_object().unwrap();
@@ -1452,6 +1258,8 @@ mod tests {
             "tokens",
             "access_token",
             "refresh_token",
+            "email",
+            "password",
         ] {
             assert!(
                 !obj.contains_key(forbidden),

@@ -138,12 +138,24 @@ git pull --ff-only
 
 run_production_preflight
 
+WEB_SOURCE_FINGERPRINT=""
+WEB_EXPECTED_IMAGE_ID=""
 API_SOURCE_FINGERPRINT=""
+API_EXPECTED_IMAGE_ID=""
 API_RUNTIME_FINGERPRINT=""
 
 is_deployable_fingerprint() {
   local value="${1:-}"
   [[ "$value" =~ ^[0-9a-f]{64}$ ]]
+}
+
+compute_web_source_fingerprint() {
+  WEB_SOURCE_FINGERPRINT="$(bash "$APP_DIR/scripts/web-source-fingerprint" "$APP_DIR")"
+  if ! is_deployable_fingerprint "$WEB_SOURCE_FINGERPRINT"; then
+    echo "The Web source fingerprint is missing or malformed" >&2
+    return 1
+  fi
+  echo "Web source fingerprint: $WEB_SOURCE_FINGERPRINT"
 }
 
 compute_api_source_fingerprint() {
@@ -229,10 +241,20 @@ wait_for_web() {
 }
 
 build_web() {
+  compute_web_source_fingerprint
+
   podman build \
+    --build-arg "WEB_SOURCE_FINGERPRINT=$WEB_SOURCE_FINGERPRINT" \
     -f Containerfile.web \
     -t "$DEPLOYMENT_WEB_IMAGE" \
     .
+
+  WEB_EXPECTED_IMAGE_ID="$(bash "$APP_DIR/scripts/deployment-runtime-parity" \
+    record \
+    "$DEPLOYMENT_WEB_IMAGE" \
+    "$WEB_SOURCE_FINGERPRINT" \
+    app.web-source-fingerprint)"
+  echo "Expected Web image ID: $WEB_EXPECTED_IMAGE_ID"
 }
 
 build_api() {
@@ -244,11 +266,19 @@ build_api() {
     -t "$DEPLOYMENT_API_IMAGE" \
     .
 
+  API_EXPECTED_IMAGE_ID="$(bash "$APP_DIR/scripts/deployment-runtime-parity" \
+    record \
+    "$DEPLOYMENT_API_IMAGE" \
+    "$API_SOURCE_FINGERPRINT" \
+    app.api-source-fingerprint)"
+  echo "Expected API image ID: $API_EXPECTED_IMAGE_ID"
+
   verify_api_image_fingerprint
 }
 
 run_production_api_migrations() {
   local api_env_file="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
+  local database_url
   if [[ "$api_env_file" != /* ]]; then
     api_env_file="$APP_DIR/$api_env_file"
   fi
@@ -260,9 +290,23 @@ run_production_api_migrations() {
 
   echo "Running the explicitly authorized production API migration step"
 
+  # podman-compose normalizes quoted .env values, while podman --env-file
+  # preserves the surrounding quotes. The migration binary only needs the
+  # database URL, so pass its normalized value explicitly without logging it.
+  database_url="$(awk -F= '$1 == "DATABASE_URL" { sub(/^[^=]*=/, ""); print; exit }' "$api_env_file")"
+  if [[ "$database_url" == \"*\" ]]; then
+    database_url="${database_url:1:${#database_url}-2}"
+  elif [[ "$database_url" == \'*\' ]]; then
+    database_url="${database_url:1:${#database_url}-2}"
+  fi
+  if [[ -z "$database_url" || "$database_url" != *://* ]]; then
+    echo "DATABASE_URL is missing or malformed in $api_env_file" >&2
+    return 1
+  fi
+
   podman run --rm \
     --network "$DEPLOYMENT_NETWORK" \
-    --env-file "$api_env_file" \
+    -e "DATABASE_URL=$database_url" \
     -e APP_ENV=production \
     -e API_MIGRATION_MODE=production \
     -e API_MIGRATION_AUTHORIZED=true \
@@ -307,6 +351,26 @@ verify_api_image_fingerprint() {
   fi
 
   echo "API image fingerprint verified"
+}
+
+verify_web_runtime_parity() {
+  bash "$APP_DIR/scripts/deployment-runtime-parity" \
+    verify \
+    web \
+    "${DEPLOYMENT_SLUG}-web" \
+    "$WEB_EXPECTED_IMAGE_ID" \
+    "$WEB_SOURCE_FINGERPRINT" \
+    app.web-source-fingerprint
+}
+
+verify_api_container_parity() {
+  bash "$APP_DIR/scripts/deployment-runtime-parity" \
+    verify \
+    api \
+    "${DEPLOYMENT_SLUG}-api" \
+    "$API_EXPECTED_IMAGE_ID" \
+    "$API_SOURCE_FINGERPRINT" \
+    app.api-source-fingerprint
 }
 
 read_api_runtime_fingerprint() {
@@ -380,6 +444,7 @@ deploy_web() {
   compose \
     up -d --no-build --no-deps --force-recreate web
 
+  verify_web_runtime_parity
   wait_for_web
 
   if ! prune_old_rollback_tags \
@@ -400,6 +465,7 @@ deploy_api() {
     return 1
   fi
 
+  verify_api_container_parity
   verify_api_runtime
   check_api_endpoint /api/health/db
   wait_for_web
@@ -428,6 +494,7 @@ deploy_all() {
     return 1
   fi
 
+  verify_api_container_parity
   verify_api_runtime
   check_api_endpoint /api/health/db
   echo "API service is healthy and provenance-verified"
@@ -435,6 +502,7 @@ deploy_all() {
   compose \
     up -d --no-build --no-deps --force-recreate web
 
+  verify_web_runtime_parity
   wait_for_web
 
   if ! prune_old_rollback_tags \

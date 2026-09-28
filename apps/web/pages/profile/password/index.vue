@@ -9,11 +9,13 @@ const compactSettingsCardUi = {
 }
 
 const { data: meData, pending: mePending } = useAuthMe()
+const securityState = useSecurity()
+if (import.meta.server) await securityState.ready
 const {
   status: twoFactorStatus,
   error: twoFactorError,
   refresh: refreshTwoFactorStatus,
-} = useSecurity()
+} = securityState
 const { toast, toastClass } = useScopedToast('password')
 const { t } = useI18n()
 

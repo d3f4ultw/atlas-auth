@@ -1,7 +1,7 @@
 -- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.
 -- PostgreSQL: 16
--- Source migration fingerprint: 200f8b6a4d03e9cfbdbd3368dcba5dbc345515b20510f5160de209af5a0f7b9b
--- Migration versions: 000_create_web_schema_migrations,001_create_app_user_profiles,002_create_user_preferences,003_alter_user_preferences_defaults
+-- Source migration fingerprint: 4520fe4242479660727a0f5739e683ac7d957c53194cd7bc0d7cc06f04645ec1
+-- Migration versions: 000_create_web_schema_migrations,001_create_app_user_profiles,002_create_user_preferences,003_alter_user_preferences_defaults,004_create_two_factor_bootstrap_diagnostics,005_drop_two_factor_bootstrap_diagnostics
 -- Snapshot contains schema definitions only; migration-history rows are omitted.
 --
 -- PostgreSQL database dump

@@ -23,6 +23,8 @@ function validCompose() {
           NUXT_AUTH_SERVER_BASE_URL: 'http://api:3000',
           NUXT_SECRET: 'web-secret-fixture',
           NUXT_WEB_DB_URL: 'postgresql://web:password@web-postgres:5432/web',
+          NUXT_AUTH_CHALLENGE_COOKIE_NAME: 'application.challenge-token',
+          NUXT_SENSITIVE_REAUTH_COOKIE_NAME: 'application.sensitive-reauth',
           NUXT_CLIENT_IP_MODE: 'trusted-header',
           NUXT_TRUSTED_INGRESS_CIDRS: '10.0.0.0/8',
         },
@@ -142,6 +144,63 @@ services:
   assert.equal(parsed.services.api.environment.APP_ENV, 'production')
 })
 
+test('preflight parses indentless sequences emitted by podman-compose 1.3.0', () => {
+  const parsed = parseComposeConfig(`
+networks:
+  app_network:
+    external: true
+    name: atlas-auth-network
+services:
+  api:
+    container_name: atlas-auth-api
+    env_file:
+    - .env.api.production
+    expose:
+    - '3000'
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - curl --fail http://127.0.0.1:\${APP_PORT}/api/health
+    networks:
+    - app_network
+  web:
+    env_file:
+    - .env.web.production
+    environment:
+      NODE_ENV: production
+    networks:
+    - app_network
+    ports:
+    - 127.0.0.1:3001:3001
+`)
+
+  assert.deepEqual(parsed.services.api.env_file, ['.env.api.production'])
+  assert.deepEqual(parsed.services.api.expose, ['3000'])
+  assert.deepEqual(parsed.services.api.healthcheck.test, [
+    'CMD-SHELL',
+    'curl --fail http://127.0.0.1:${APP_PORT}/api/health',
+  ])
+  assert.deepEqual(parsed.services.web.networks, ['app_network'])
+  assert.equal(parsed.services.web.ports[0], '127.0.0.1:3001:3001')
+})
+
+test('production preflight rejects missing or colliding sensitive re-auth cookie names', () => {
+  const missing = validCompose()
+  delete missing.services.web.environment.NUXT_SENSITIVE_REAUTH_COOKIE_NAME
+  assert.match(
+    runValidation(missing).errors.join('\n'),
+    /web\.NUXT_SENSITIVE_REAUTH_COOKIE_NAME is required/,
+  )
+
+  const colliding = validCompose()
+  colliding.services.web.environment.NUXT_SENSITIVE_REAUTH_COOKIE_NAME =
+    colliding.services.web.environment.NUXT_AUTH_CHALLENGE_COOKIE_NAME
+  assert.match(
+    runValidation(colliding).errors.join('\n'),
+    /web\.NUXT_SENSITIVE_REAUTH_COOKIE_NAME must differ/,
+  )
+})
+
 test('deploy entry point runs the preflight before image preservation or recreation', () => {
   const deployScript = fs.readFileSync(new URL('./deploy-atlas-auth', import.meta.url), 'utf8')
   const preflightIndex = deployScript.lastIndexOf('\nrun_production_preflight\n')
@@ -154,4 +213,28 @@ test('deploy entry point runs the preflight before image preservation or recreat
   assert.match(deployScript, /--compose-config/)
   assert.match(deployScript, /--api-env/)
   assert.match(deployScript, /--web-env/)
+})
+
+test('deployment records and verifies immutable Web/API image parity independently', () => {
+  const deployScript = fs.readFileSync(new URL('./deploy-atlas-auth', import.meta.url), 'utf8')
+
+  assert.match(deployScript, /WEB_SOURCE_FINGERPRINT/)
+  assert.match(deployScript, /API_SOURCE_FINGERPRINT/)
+  assert.match(deployScript, /WEB_EXPECTED_IMAGE_ID/)
+  assert.match(deployScript, /API_EXPECTED_IMAGE_ID/)
+  assert.match(deployScript, /deployment-runtime-parity.*record/s)
+  assert.match(deployScript, /verify_web_runtime_parity/)
+  assert.match(deployScript, /verify_api_container_parity/)
+
+  const webBuild = deployScript.indexOf('build_web()')
+  const webRecreate = deployScript.indexOf('force-recreate web')
+  const webVerify = deployScript.indexOf('  verify_web_runtime_parity\n', webRecreate)
+  const apiBuild = deployScript.indexOf('build_api()')
+  const apiRecreate = deployScript.indexOf('force-recreate api')
+  const apiVerify = deployScript.indexOf('  verify_api_container_parity\n', apiRecreate)
+
+  assert.ok(webBuild < webRecreate)
+  assert.ok(webRecreate < webVerify)
+  assert.ok(apiBuild < apiRecreate)
+  assert.ok(apiRecreate < apiVerify)
 })

@@ -6,7 +6,6 @@ import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
 const { refresh } = useAuth()
-const { preferences, error: preferencesError } = usePreferences()
 const colorMode = useColorMode()
 const { handleSessionLoss } = useAuthSessionLoss()
 const { locale, setLocale } = useI18n()
@@ -26,6 +25,55 @@ const sidebarCollapseIcon = computed(() => {
 onMounted(() => {
   mounted.value = true
 })
+
+const requiresAuth = computed(() => {
+  const middleware = route.meta.middleware
+  const list = Array.isArray(middleware) ? middleware : [middleware]
+  return list.includes('auth')
+})
+
+// Establish one authoritative session result before any authenticated data
+// loader can reach the BFF. This keeps the initial SSR order deterministic:
+// session validation/refresh -> critical authenticated bootstrap.
+const authMe = useAuthMe()
+
+if (requiresAuth.value) {
+  await authMe.ready
+
+  if (!authMe.error.value && authMe.data.value?.authenticated === false) {
+    if (import.meta.client) {
+      try {
+        await refresh()
+      }
+      catch {
+        // ignore
+      }
+    }
+
+    await navigateTo('/login')
+  }
+}
+
+// The management page does not render profile-owned data. Its profile state
+// is only observed for confirmed session loss, so fetching it must not delay
+// the access-validated 2FA document. Keep the same async-data owner/key and
+// start it after hydration for this route; all other authenticated routes
+// retain the existing blocking profile bootstrap.
+const deferProfileBootstrap = route.path === '/profile/authentication/two-factor'
+const profileState = useProfile({
+  lazy: deferProfileBootstrap,
+  server: !deferProfileBootstrap,
+})
+
+if (!deferProfileBootstrap) {
+  await profileState.ready
+}
+
+const preferencesState = usePreferences()
+await preferencesState.ready
+
+const { preferences, error: preferencesError } = preferencesState
+const { error: profileError } = profileState
 
 type ThemePreference = 'system' | 'light' | 'dark'
 
@@ -70,8 +118,9 @@ watch(preferences, (value) => {
   }
 }, { immediate: true })
 
-watch(preferencesError, (error) => {
-  if (import.meta.client && isConfirmedSessionLoss(error)) {
+watch([preferencesError, profileError], (errors) => {
+  const error = errors.find(value => isConfirmedSessionLoss(value))
+  if (import.meta.client && error) {
     void handleSessionLoss()
   }
 }, { immediate: true })
@@ -107,30 +156,6 @@ useHead(() => ({
 
 const pageTitle = computed(() => PAGE_TITLES[route.path] ?? runtimeConfig.public.appName)
 const isProfileSectionRoute = computed(() => route.path.startsWith('/profile/'))
-
-const requiresAuth = computed(() => {
-  const middleware = route.meta.middleware
-  const list = Array.isArray(middleware) ? middleware : [middleware]
-  return list.includes('auth')
-})
-const authMe = useAuthMe()
-
-if (requiresAuth.value) {
-  await authMe.ready
-
-  if (!authMe.error.value && authMe.data.value?.authenticated === false) {
-    if (import.meta.client) {
-      try {
-        await refresh()
-      }
-      catch {
-        // ignore
-      }
-    }
-
-    await navigateTo('/login')
-  }
-}
 
 const { settingsNavigationItems } = useProfileSettingsNavigation()
 
@@ -319,9 +344,10 @@ function openMobileSidebar(): void {
 
 <template>
   <UDashboardGroup class="app-dashboard">
-    <NavSidebar
+    <LazyNavSidebar
       v-model:collapsed="collapsed"
       v-model:open="mobileOpen"
+      hydrate-on-idle
       @mobile-after-leave="restoreMobileFocus"
     />
 

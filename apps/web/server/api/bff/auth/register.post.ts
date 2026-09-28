@@ -1,7 +1,7 @@
-import { getRequestHeader } from 'h3'
+import { getRequestHeader, setResponseHeader, setResponseStatus } from 'h3'
 import { normalizeRequiredNamePart } from '~/utils/name-validation'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { clearChallengeCookie } from '~/server/utils/authserver'
+import { setRegistrationContinuationCookie } from '~/server/utils/registration-continuation-cookie'
 import { isRegisterResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
 
@@ -44,7 +44,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    await callAuthServer(event, '/auth/register', {
+    const response = await callAuthServer(event, '/auth/register', {
       validate: isRegisterResponse,
       method: 'POST',
       headers: incomingUserAgent ? { 'user-agent': incomingUserAgent } : undefined,
@@ -57,8 +57,10 @@ export default defineEventHandler(async (event) => {
       },
     })
 
-    clearChallengeCookie(event)
-    return { status: 'ok' }
+    setRegistrationContinuationCookie(event, response.continuation_secret)
+    setResponseStatus(event, 202)
+    setResponseHeader(event, 'Cache-Control', 'no-store')
+    return { status: 'accepted' }
   } catch (err) {
     const statusMessage = getH3ErrorMessage(err)
 

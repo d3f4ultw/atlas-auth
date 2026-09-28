@@ -349,7 +349,9 @@
         },
         "confirmAccess": {
           "title": "Confirm access",
+          "identityTitle": "Confirm your identity",
           "description": "Enter your password to continue.",
+          "googleDescription": "Select the Google account linked to Atlas to continue managing Two-Factor Authentication.",
           "passwordLabel": "Password",
           "passwordPlaceholder": "Your account password",
           "cancel": "Cancel",
@@ -357,6 +359,11 @@
           "errorTitle": "Access confirmation failed",
           "invalidPassword": "Incorrect password. Please try again.",
           "passwordRequired": "A local password is required to confirm access.",
+          "continueWithGoogle": "Continue with Google",
+          "providerRequired": "Confirm the Google account linked to Atlas to continue.",
+          "providerFailed": "Google account confirmation could not be completed. Please try again.",
+          "identityMismatch": "The selected Google account does not match this Atlas account.",
+          "transactionExpired": "This identity confirmation expired. Please try again.",
           "startFailed": "Could not start access confirmation. Please try again.",
           "rateLimited": "Too many attempts. Please try again later."
         },

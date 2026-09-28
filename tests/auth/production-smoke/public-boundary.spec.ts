@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { requestJson, webOrigin } from '../support/api'
+import { gotoHydratedAuthPage, requestJson, webOrigin } from '../support/api'
 
 function markNotApplicable(testInfo: { annotations: Array<{ type: string; description?: string }> }, description: string) {
   testInfo.annotations.push({ type: 'not-applicable', description })
@@ -76,7 +76,7 @@ test.describe('production smoke and boundary profile', () => {
       return
     }
 
-    await page.goto('/login')
+    await gotoHydratedAuthPage(page, '/login')
     await page.locator('#login-email').fill(accountEmail)
     await page.locator('#login-password').fill(accountPassword)
     await page.locator('button.btn-auth-blue').click()
@@ -87,7 +87,7 @@ test.describe('production smoke and boundary profile', () => {
     for (const cookie of authCookies) {
       expect(cookie.secure, cookie.name).toBe(true)
       expect(cookie.httpOnly, cookie.name).toBe(true)
-      expect(['lax', 'strict', 'none']).toContain(cookie.sameSite)
+      expect(['Strict', 'Lax', 'None']).toContain(cookie.sameSite)
       expect(cookie.path).toBe('/')
     }
     const logout = await requestJson(context, '/api/bff/auth/logout', { method: 'POST', body: {} })
