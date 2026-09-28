@@ -23,10 +23,13 @@ use lettre::{
     transport::smtp::{authentication::Credentials, AsyncSmtpTransport},
     AsyncTransport, Tokio1Executor,
 };
+use std::time::Duration;
 
 use crate::config::AppConfig;
 
 use super::{EmailError, EmailSender, OutgoingEmail};
+
+const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sends pre-rendered emails over SMTP.
 ///
@@ -68,7 +71,8 @@ impl SmtpSender {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host)
         }
         .map_err(|err| EmailError::Unavailable(format!("invalid SMTP configuration: {err}")))?
-        .port(config.smtp_port);
+        .port(config.smtp_port)
+        .timeout(Some(SMTP_TIMEOUT));
 
         let builder = if config.smtp_user.is_empty() {
             builder
@@ -84,6 +88,58 @@ impl SmtpSender {
             from,
         })
     }
+
+    pub async fn send_with_message_id(
+        &self,
+        email: OutgoingEmail,
+        message_id: &str,
+    ) -> Result<(), EmailError> {
+        self.send_inner(email, Some(message_id)).await
+    }
+
+    async fn send_inner(
+        &self,
+        email: OutgoingEmail,
+        message_id: Option<&str>,
+    ) -> Result<(), EmailError> {
+        let to: Mailbox = email
+            .to
+            .parse()
+            .map_err(|_| EmailError::PermanentDelivery)?;
+
+        let mut builder = Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(&email.subject);
+        if let Some(message_id) = message_id {
+            builder = builder.message_id(Some(message_id.to_string()));
+        }
+        let message = builder
+            .multipart(MultiPart::alternative_plain_html(
+                email.plain_body,
+                email.html_body,
+            ))
+            .map_err(|_| EmailError::PermanentDelivery)?;
+
+        self.transport
+            .send(message)
+            .await
+            .map_err(classify_smtp_error)?;
+        Ok(())
+    }
+}
+
+fn classify_smtp_error(error: lettre::transport::smtp::Error) -> EmailError {
+    if error.is_permanent() {
+        EmailError::PermanentDelivery
+    } else if error.is_timeout() {
+        EmailError::Timeout
+    } else if error.is_transient() {
+        EmailError::TemporaryDelivery
+    } else {
+        // Connection, TLS, protocol, and transport errors are retryable.
+        EmailError::Delivery("SMTP transport failure".to_string())
+    }
 }
 
 impl EmailSender for SmtpSender {
@@ -93,26 +149,7 @@ impl EmailSender for SmtpSender {
     /// The sender has zero template knowledge; it trusts the caller
     /// to have already rendered the subject, plain body, and HTML body.
     async fn send(&self, email: OutgoingEmail) -> Result<(), EmailError> {
-        let to: Mailbox = email
-            .to
-            .parse()
-            .map_err(|err| EmailError::Delivery(format!("invalid recipient address: {err}")))?;
-
-        let message = Message::builder()
-            .from(self.from.clone())
-            .to(to)
-            .subject(&email.subject)
-            .multipart(MultiPart::alternative_plain_html(
-                email.plain_body,
-                email.html_body,
-            ))
-            .map_err(|err| EmailError::Delivery(format!("failed to build message: {err}")))?;
-
-        self.transport
-            .send(message)
-            .await
-            .map_err(|err| EmailError::Delivery(format!("SMTP delivery failed: {err}")))?;
-        Ok(())
+        self.send_inner(email, None).await
     }
 }
 
@@ -187,6 +224,6 @@ mod tests {
         let sender = SmtpSender::from_config(&smtp_config()).unwrap();
         let email = outgoing_email("not-an-address");
         let result = sender.send(email).await;
-        assert!(matches!(result, Err(EmailError::Delivery(_))));
+        assert!(matches!(result, Err(EmailError::PermanentDelivery)));
     }
 }

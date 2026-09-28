@@ -8,6 +8,7 @@ pub mod openapi;
 pub mod password_reset;
 pub mod profile;
 pub mod refresh_tokens;
+pub mod registration;
 pub mod security_events;
 pub mod sessions;
 pub mod two_factor;

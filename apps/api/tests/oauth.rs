@@ -275,13 +275,12 @@ async fn initiation_emits_s256_challenges_without_verifiers() {
         assert!(!location_one.contains(verifier.secret()));
         assert!(!location_two.contains(verifier.secret()));
 
-        let stored_nonce: String = sqlx::query_scalar(
-            "SELECT nonce FROM oauth_states WHERE state_hash = $1",
-        )
-        .bind(sha256_hex(&raw_state))
-        .fetch_one(&pool)
-        .await
-        .expect("read generated OAuth nonce");
+        let stored_nonce: String =
+            sqlx::query_scalar("SELECT nonce FROM oauth_states WHERE state_hash = $1")
+                .bind(sha256_hex(&raw_state))
+                .fetch_one(&pool)
+                .await
+                .expect("read generated OAuth nonce");
         assert_eq!(
             query.get("nonce").map(String::as_str),
             Some(stored_nonce.as_str())

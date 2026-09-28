@@ -130,8 +130,8 @@ async function onSubmit() {
       turnstileToken.value || undefined,
     )
 
-    if (response.status === 'ok') {
-      await navigateTo('/login?registered=1')
+    if (response.status === 'accepted') {
+      await navigateTo('/email-verification/challenge?codeSent=1')
       return
     }
 

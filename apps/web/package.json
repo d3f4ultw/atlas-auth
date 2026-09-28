@@ -11,6 +11,7 @@
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck",
     "lint": "eslint .",
+    "test:real-client-ip": "node --import tsx/esm --experimental-loader ./test/real-client-ip/nuxt-imports-test-loader.mjs --test ./test/real-client-ip/client-ip.test.ts ./test/real-client-ip/auth-client.test.ts ./test/real-client-ip/oauth.test.ts",
     "db:migrate": "pnpm exec tsx server/scripts/migrate.ts",
     "db:migrate:down": "pnpm exec tsx server/scripts/migrate.ts down",
     "test:logout-session-sync": "pnpm exec tsx --test test/logout-session-sync/*.test.ts && pnpm exec tsx server/scripts/assert-logout-cookie-coverage.ts"

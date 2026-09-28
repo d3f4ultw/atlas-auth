@@ -4,6 +4,8 @@
 
 FROM docker.io/library/node:24-bookworm-slim AS builder
 
+ARG WEB_SOURCE_FINGERPRINT
+
 WORKDIR /repo
 
 # Enable Corepack and pin pnpm to the exact version declared in package.json.
@@ -12,9 +14,12 @@ RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
 # Dependency manifests and config files required for `pnpm install` and
 # `nuxt prepare` must be copied before source to keep layer caching effective.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY Containerfile.web ./Containerfile.web
+COPY scripts/web-source-fingerprint ./scripts/web-source-fingerprint
 COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/web/tsconfig.json ./apps/web/
 COPY apps/web/i18n ./apps/web/i18n
 COPY apps/web/server/client-ip-cidr.ts apps/web/server/client-ip-parser.ts ./apps/web/server/
+COPY apps/web/server/utils/client-ip.ts apps/web/server/utils/client-ip-request.ts apps/web/server/utils/server-secret.ts ./apps/web/server/utils/
 COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
 
 # Install the workspace with the frozen lockfile.
@@ -37,6 +42,17 @@ COPY apps/web/test ./apps/web/test
 COPY apps/web/types ./apps/web/types
 COPY apps/web/utils ./apps/web/utils
 
+RUN set -eu; \
+    if ! printf '%s\n' "$WEB_SOURCE_FINGERPRINT" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "WEB_SOURCE_FINGERPRINT must be a 64-character lowercase SHA-256" >&2; \
+        exit 1; \
+    fi; \
+    computed_fingerprint="$(/repo/scripts/web-source-fingerprint /repo)"; \
+    if [ "$computed_fingerprint" != "$WEB_SOURCE_FINGERPRINT" ]; then \
+        echo "Web source fingerprint does not match the build argument" >&2; \
+        exit 1; \
+    fi
+
 # Build the `web` workspace for production.
 ENV NODE_ENV=production
 RUN pnpm --filter web build
@@ -45,6 +61,8 @@ RUN pnpm --filter web build
 # Runtime image: contains only the Nitro `.output` artifact.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/node:24-bookworm-slim
+
+ARG WEB_SOURCE_FINGERPRINT
 
 WORKDIR /app
 
@@ -64,6 +82,8 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=node:node /repo/apps/web/.output ./.output
 
 USER node
+
+LABEL app.web-source-fingerprint="$WEB_SOURCE_FINGERPRINT"
 
 EXPOSE 3001
 

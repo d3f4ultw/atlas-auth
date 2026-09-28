@@ -51,10 +51,13 @@ pub fn router() -> Router<AppState> {
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     // The shape is fixed by the public API contract; do not route
     // through `ApiResponse` (which would drop the `service` field).
-    let body = with_build_info(json!({
-        "status": "ok",
-        "service": SERVICE_NAME,
-    }), &state.config.api_source_fingerprint);
+    let body = with_build_info(
+        json!({
+            "status": "ok",
+            "service": SERVICE_NAME,
+        }),
+        &state.config.api_source_fingerprint,
+    );
     Json(body)
 }
 
@@ -94,11 +97,14 @@ async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
 async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
     match db::check_pool(&state.db).await {
         Ok(_) => {
-            let body = with_build_info(json!({
-                "status": "ok",
-                "service": SERVICE_NAME,
-                "database": "connected",
-            }), &state.config.api_source_fingerprint);
+            let body = with_build_info(
+                json!({
+                    "status": "ok",
+                    "service": SERVICE_NAME,
+                    "database": "connected",
+                }),
+                &state.config.api_source_fingerprint,
+            );
             (StatusCode::OK, Json(body))
         }
         Err(err) => {
@@ -107,11 +113,14 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
             // payload generic so we do not leak connection strings or
             // database internals to anonymous probers.
             tracing::error!(error = %err, "database readiness check failed");
-            let body = with_build_info(json!({
-                "status": "error",
-                "service": SERVICE_NAME,
-                "database": "disconnected",
-            }), &state.config.api_source_fingerprint);
+            let body = with_build_info(
+                json!({
+                    "status": "error",
+                    "service": SERVICE_NAME,
+                    "database": "disconnected",
+                }),
+                &state.config.api_source_fingerprint,
+            );
             (StatusCode::SERVICE_UNAVAILABLE, Json(body))
         }
     }
@@ -136,31 +145,40 @@ async fn health_db(State(state): State<AppState>) -> impl IntoResponse {
 async fn health_redis(State(state): State<AppState>) -> impl IntoResponse {
     match &state.redis {
         None => {
-            let body = with_build_info(json!({
-                "status": "ok",
-                "service": SERVICE_NAME,
-                "redis": "disabled",
-            }), &state.config.api_source_fingerprint);
+            let body = with_build_info(
+                json!({
+                    "status": "ok",
+                    "service": SERVICE_NAME,
+                    "redis": "disabled",
+                }),
+                &state.config.api_source_fingerprint,
+            );
             (StatusCode::OK, Json(body))
         }
         Some(client) => {
             let mut c = client.clone();
             match redis::ping(&mut c).await {
                 Ok(()) => {
-                    let body = with_build_info(json!({
-                        "status": "ok",
-                        "service": SERVICE_NAME,
-                        "redis": "connected",
-                    }), &state.config.api_source_fingerprint);
+                    let body = with_build_info(
+                        json!({
+                            "status": "ok",
+                            "service": SERVICE_NAME,
+                            "redis": "connected",
+                        }),
+                        &state.config.api_source_fingerprint,
+                    );
                     (StatusCode::OK, Json(body))
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "Redis readiness check failed");
-                    let body = with_build_info(json!({
-                        "status": "error",
-                        "service": SERVICE_NAME,
-                        "redis": "unavailable",
-                    }), &state.config.api_source_fingerprint);
+                    let body = with_build_info(
+                        json!({
+                            "status": "error",
+                            "service": SERVICE_NAME,
+                            "redis": "unavailable",
+                        }),
+                        &state.config.api_source_fingerprint,
+                    );
                     (StatusCode::SERVICE_UNAVAILABLE, Json(body))
                 }
             }

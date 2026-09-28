@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# This manifest mirrors the inputs copied by Containerfile.web. It contains
+# content hashes only, so mtimes, absolute paths, generated output, and runtime
+# configuration cannot affect the result.
+readonly FINGERPRINT_SCHEMA="atlas-web-source-fingerprint:v1"
+readonly ROOT="$(cd -- "${1:-.}" && pwd -P)"
+
+if [[ "$#" -gt 1 ]]; then
+  echo "usage: $0 [repository-root]" >&2
+  exit 2
+fi
+
+cd -- "$ROOT"
+
+required_files=(
+  "Containerfile.web"
+  "scripts/web-source-fingerprint"
+  "package.json"
+  "pnpm-lock.yaml"
+  "pnpm-workspace.yaml"
+  "apps/web/package.json"
+  "apps/web/nuxt.config.ts"
+  "apps/web/app.config.ts"
+  "apps/web/tsconfig.json"
+  "apps/web/eslint.config.mjs"
+  "apps/web/app.vue"
+)
+
+source_directories=(
+  "apps/web/app"
+  "apps/web/assets"
+  "apps/web/components"
+  "apps/web/composables"
+  "apps/web/i18n"
+  "apps/web/layouts"
+  "apps/web/middleware"
+  "apps/web/pages"
+  "apps/web/plugins"
+  "apps/web/public"
+  "apps/web/server"
+  "apps/web/test"
+  "apps/web/types"
+  "apps/web/utils"
+)
+
+for path in "${required_files[@]}"; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "required fingerprint input is not a regular file: $path" >&2
+    exit 1
+  fi
+done
+
+for path in "${source_directories[@]}"; do
+  if [[ ! -d "$path" || -L "$path" ]]; then
+    echo "required fingerprint input is not a regular directory: $path" >&2
+    exit 1
+  fi
+done
+
+manifest_dir="$(mktemp -d)"
+manifest_file="$manifest_dir/manifest"
+trap 'rm -rf -- "$manifest_dir"' EXIT
+
+{
+  printf '%s\0' "${required_files[@]}"
+  for path in "${source_directories[@]}"; do
+    find "$path" -type f ! -type l -print0
+  done
+} | LC_ALL=C sort -z > "$manifest_dir/paths"
+
+printf '%s\0' "$FINGERPRINT_SCHEMA" > "$manifest_file"
+
+while IFS= read -r -d '' path; do
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "fingerprint input is not a regular file: $path" >&2
+    exit 1
+  fi
+
+  digest="$(sha256sum -- "$path")"
+  digest="${digest%% *}"
+  printf '%s\0%s\n' "$path" "$digest" >> "$manifest_file"
+done < "$manifest_dir/paths"
+
+sha256sum -- "$manifest_file" | cut -d ' ' -f 1

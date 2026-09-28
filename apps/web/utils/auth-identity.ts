@@ -41,3 +41,14 @@ export function displayAuthIdentity(
   if (lastName) return lastName
   return identity?.name || undefined
 }
+
+/**
+ * An async-data error is actionable for identity UI only while no identity
+ * payload is available. A loaded identity must not show a stale error state.
+ */
+export function shouldShowAuthIdentityLoadError(
+  data: { user?: unknown } | null | undefined,
+  error: unknown,
+): boolean {
+  return Boolean(error && !data?.user)
+}

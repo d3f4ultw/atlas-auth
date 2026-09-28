@@ -7,13 +7,15 @@ definePageMeta({
   middleware: ['auth', 'two-factor-access'],
 })
 
+const twoFactorStatusState = useSecurity()
+if (import.meta.server) await twoFactorStatusState.ready
 const {
   status,
   pending: statusPending,
   error: statusError,
   fetch2faStatus,
   clear: clearTwoFactorStatus,
-} = useSecurity()
+} = twoFactorStatusState
 const {
   enrollTwoFactor,
   confirmTwoFactor,
@@ -88,7 +90,6 @@ watch(
     }
 
     isGeneratingQrCode.value = true
-
     try {
       const dataUrl = await QRCode.toDataURL(uri, {
         errorCorrectionLevel: 'M',

@@ -731,7 +731,7 @@ async fn resend_restores_capacity_after_failed_provisional_token_cleanup() {
     .execute(&pool)
     .await
     .expect("insert prior delivery fixtures");
-    let provisional_id = repository::insert_token(&pool, user.user_id, &sha256_hex("INFLIGHT"))
+    let provisional_id = repository::insert_token(&pool, user.user_id, &sha256_hex("INFLIGHT"), 3)
         .await
         .expect("insert provisional in-flight token");
     let app = test_app(&pool, config, sender);

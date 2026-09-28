@@ -1,5 +1,33 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import tailwindcss from "@tailwindcss/vite"
 import { CLIENT_IP_MODE_LOCAL_DEVELOPMENT } from './server/utils/client-ip'
+import devIngressPeerProof from './server/utils/dev-ingress-peer-proof'
+
+type DevViteServer = {
+  readonly middlewares: {
+    use(handler: (request: IncomingMessage, response: ServerResponse, next: () => void) => void): void
+  }
+}
+
+const devIngressPeerPlugin = process.env.NODE_ENV === 'development'
+  ? {
+      name: 'atlas-dev-ingress-peer',
+      configureServer(server: DevViteServer): void {
+        server.middlewares.use((request, _response, next) => {
+          Reflect.deleteProperty(request.headers, devIngressPeerProof.DEV_INGRESS_PEER_HEADER)
+          Reflect.deleteProperty(request.headers, devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER)
+
+          const peer = request.socket?.remoteAddress
+          if (peer && process.env.NUXT_SECRET?.trim()) {
+            request.headers[devIngressPeerProof.DEV_INGRESS_PEER_HEADER] = peer
+            request.headers[devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER] = devIngressPeerProof.createDevIngressPeerProof(peer)
+          }
+
+          next()
+        })
+      },
+    }
+  : undefined
 
 const clientIpRuntimeConfig = {
   clientIpMode: process.env.NUXT_CLIENT_IP_MODE ?? CLIENT_IP_MODE_LOCAL_DEVELOPMENT,
@@ -9,11 +37,20 @@ const clientIpRuntimeConfig = {
   readonly trustedIngressCidrs: string
 }
 
+const publicDevHmrEnabled = process.env.NODE_ENV === 'development'
+  && process.env.ATLAS_PUBLIC_DEV_HMR === 'true'
+
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   // Nuxt 4: keep Nuxt 3-style folder layout (srcDir at project root,
   // app code under `app/`). See: https://nuxt.com/docs/4.x/getting-started/upgrade
   srcDir: '.',
+
+  // Keep Nuxt's generated DEV state off the repository bind mount. This path
+  // is relative to the Web root and lives in the existing node_modules volume.
+  ...(process.env.NODE_ENV === 'development' ? {
+    buildDir: 'node_modules/.cache/nuxt-build',
+  } : {}),
 
   dir: {
     app: 'app',
@@ -43,7 +80,7 @@ export default defineNuxtConfig({
   },
 
   vite: {
-    plugins: [tailwindcss()],
+    plugins: [tailwindcss(), ...(devIngressPeerPlugin ? [devIngressPeerPlugin] : [])],
     optimizeDeps: {
       include: ['qrcode'],
     },
@@ -53,6 +90,29 @@ export default defineNuxtConfig({
         usePolling: process.env.NODE_ENV === 'development',
         interval: 300,
       },
+      ...(process.env.NODE_ENV === 'development' ? {
+        // Vite's versioned dependency URLs are mutable across DEV restarts;
+        // never let the public DEV ingress cache those module responses.
+        headers: {
+          'Cache-Control': 'no-store',
+        },
+      } : {}),
+      // The Cloudflare Tunnel terminates HTTPS and forwards the browser to
+      // Nuxt's internal port 3001. These values are emitted only for the
+      // explicit public fast-dev process; production builds keep the default
+      // Vite configuration untouched. Nuxt's typed Vite surface exposes the
+      // compatible hmr alias; Vite forwards these values to its WebSocket
+      // server and the browser-side client.
+      ...(publicDevHmrEnabled ? {
+        // Vite rejects the public HTTPS Host header by default when the
+        // development server is behind Cloudflare Tunnel.
+        allowedHosts: ['app.atlasauth.xyz'],
+        hmr: {
+          protocol: 'wss',
+          host: 'app.atlasauth.xyz',
+          clientPort: 443,
+        },
+      } : {}),
     },
   },
 

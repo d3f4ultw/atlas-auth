@@ -85,8 +85,8 @@ pub use templates::{render_password_reset_email, render_verification_email};
 /// | `plain_body` | UTF-8 plain-text body (rendered by the template) |
 /// | `html_body` | UTF-8 HTML body (rendered by the template, all dynamic values HTML-escaped) |
 /// | `template_kind` | Logical template name for observability (e.g. `"email_verification"`, `"password_reset"`) |
-/// | `sensitive_code` | The sensitive code sent to the user. Log senders may emit this; transport senders must not. Empty when the code is already embedded in the bodies. |
-#[derive(Debug, Clone)]
+/// | `sensitive_code` | The sensitive code sent to the user. It must never be logged. |
+#[derive(Clone)]
 pub struct OutgoingEmail {
     /// Recipient address (already validated by the caller).
     pub to: String,
@@ -98,8 +98,7 @@ pub struct OutgoingEmail {
     pub html_body: String,
     /// Logical template name for observability (e.g. `"email_verification"`, `"password_reset"`).
     pub template_kind: String,
-    /// The sensitive code sent to the user. Log senders may emit this;
-    /// transport senders should not.  Empty string when the code is
+    /// The sensitive code sent to the user. It must never be logged. Empty string when the code is
     /// not available at the send site or is embedded in the bodies.
     pub sensitive_code: String,
 }

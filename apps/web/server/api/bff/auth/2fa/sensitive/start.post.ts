@@ -78,10 +78,18 @@ export default defineEventHandler(async (event) => {
 
     // The opaque handle is private to the BFF cookie. Browser JavaScript gets
     // only the next step and cannot forge or replay the server state.
+    if (data.step === 'google') {
+      if (action === 'accessTwoFactorManagement') return { step: data.step }
+      return sendBffError(event, BffErrorCode.PROVIDER_REAUTH_FAILED, 400)
+    }
+    const challengeId = data.challenge_id
+    if (!challengeId) {
+      return sendBffError(event, BffErrorCode.UPSTREAM_AUTH_ERROR, 503)
+    }
     if (action === 'accessTwoFactorManagement') {
-      setSensitiveReauthAccessCookie(event, data.challenge_id)
+      setSensitiveReauthAccessCookie(event, challengeId)
     } else {
-      setSensitiveReauthCookie(event, data.challenge_id)
+      setSensitiveReauthCookie(event, challengeId)
     }
     return { step: data.step }
   } catch (err) {

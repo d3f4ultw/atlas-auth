@@ -124,7 +124,6 @@ pub fn validate_required_name_part(value: &str, field_name: &str) -> Result<Stri
     Ok(value.to_string())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

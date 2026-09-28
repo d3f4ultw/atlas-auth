@@ -1,6 +1,7 @@
-import type { H3Event } from 'h3'
+import { getRequestURL, type H3Event } from 'h3'
 import { callAuthServer, isRecord } from '../utils/auth-client'
 import { getChallengeCookie } from '../utils/authserver'
+import { getRegistrationContinuationCookie } from '../utils/registration-continuation-cookie'
 
 interface ChallengeStatusResponse {
   valid: boolean
@@ -16,6 +17,17 @@ function isChallengeStatusResponse(value: unknown): value is ChallengeStatusResp
 }
 
 async function getChallengeStatus(event: H3Event): Promise<ChallengeStatusResponse> {
+  if (getRequestURL(event).searchParams.get('codeSent') === '1') {
+    const continuationSecret = getRegistrationContinuationCookie(event)
+    if (!continuationSecret) return { valid: false }
+    const registrationStatus = await callAuthServer(event, '/auth/registration-continuation/status', {
+      validate: (value): value is { valid: boolean } => isRecord(value) && typeof value.valid === 'boolean',
+      method: 'POST',
+      body: { continuation_secret: continuationSecret },
+    })
+    return { valid: registrationStatus.valid }
+  }
+
   const challengeToken = getChallengeCookie(event)
 
   if (!challengeToken) {

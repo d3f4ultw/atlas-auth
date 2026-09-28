@@ -9,6 +9,8 @@ import {
   sendBffError,
 } from '~/server/utils/errors'
 import {
+  clearSensitiveReauthAccessCookie,
+  clearSensitiveReauthCookie,
   getSensitiveReauthAccessCookie,
   getSensitiveReauthCookie,
   setSensitiveReauthAccessVisitCookie,
@@ -28,6 +30,20 @@ function isAuthErrorCode(value: unknown): value is AuthErrorCode {
   return typeof value === 'string' && Object.values(AuthErrorCode).includes(value as AuthErrorCode)
 }
 
+function clearSelectedSensitiveCookie(event: Parameters<typeof getSensitiveReauthAccessCookie>[0], accessPurpose: boolean): void {
+  if (accessPurpose) clearSensitiveReauthAccessCookie(event)
+  else clearSensitiveReauthCookie(event)
+}
+
+function isSessionLossCode(value: string | undefined): boolean {
+  return value === AuthErrorCode.ACCESS_TOKEN_EXPIRED
+    || value === AuthErrorCode.REFRESH_TOKEN_EXPIRED
+    || value === AuthErrorCode.REFRESH_REUSE_DETECTED
+    || value === AuthErrorCode.SESSION_REVOKED
+    || value === BffErrorCode.SESSION_EXPIRED
+    || value === BffErrorCode.SESSION_REVOKED
+}
+
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
   const session = await requireSession(event)
@@ -40,7 +56,8 @@ export default defineEventHandler(async (event) => {
   // AuthServer still validates the selected challenge's action, user, live
   // session, expiry, and password state, so browser input cannot authorize a
   // different operation or bypass password verification.
-  const challengeId = isAccessPurpose(body)
+  const accessPurpose = isAccessPurpose(body)
+  const challengeId = accessPurpose
     ? getSensitiveReauthAccessCookie(event)
     : getSensitiveReauthCookie(event)
   if (!challengeId) return sendBffError(event, BffErrorCode.VALIDATION_ERROR, 400)
@@ -70,8 +87,18 @@ export default defineEventHandler(async (event) => {
     // Resolve the AuthServer namespace before the overlapping BFF namespace;
     // otherwise AuthErrorCode.SERVER_ERROR would escape as generic BFF 500.
     if (isAuthErrorCode(statusMessage)) {
+      if (statusMessage === AuthErrorCode.CHALLENGE_INVALID) {
+        clearSelectedSensitiveCookie(event, accessPurpose)
+        return sendBffError(event, BffErrorCode.SENSITIVE_TRANSACTION_EXPIRED, 400)
+      }
+      if (isSessionLossCode(statusMessage)) {
+        clearSelectedSensitiveCookie(event, accessPurpose)
+      }
       const mapped = mapAuthErrorToBff(statusMessage)
       return sendBffError(event, mapped.bffCode, mapped.status)
+    }
+    if (isSessionLossCode(statusMessage)) {
+      clearSelectedSensitiveCookie(event, accessPurpose)
     }
     if (Object.values(BffErrorCode).includes(statusMessage as BffErrorCode)) throw err
     return sendBffError(event, BffErrorCode.UPSTREAM_AUTH_ERROR, 503)

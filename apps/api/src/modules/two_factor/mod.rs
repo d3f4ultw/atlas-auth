@@ -13,6 +13,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::common::authz;
@@ -132,6 +133,29 @@ fn header_to_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name)?.to_str().ok().map(|s| s.to_string())
 }
 
+fn request_correlation_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-correlation-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| Uuid::parse_str(value).is_ok())
+        .map(ToOwned::to_owned)
+}
+
+fn emit_enrollment_timing(correlation_id: Option<&str>, phase: &'static str, start: Instant) {
+    let Some(correlation_id) = correlation_id else {
+        return;
+    };
+
+    tracing::info!(
+        target: "two_factor_enrollment",
+        correlation_id,
+        phase,
+        duration_us = start.elapsed().as_micros(),
+        performed = true,
+        "timing",
+    );
+}
+
 /// Validate the user session from the `Authorization: Bearer <JWT>` header.
 ///
 /// # Steps
@@ -201,11 +225,46 @@ pub(crate) async fn enroll_handler(
     Extension(client_ip): Extension<CanonicalClientIp>,
     headers: HeaderMap,
 ) -> AppResult<ApiResponse<dto::EnrollResponse>> {
+    let correlation_id = request_correlation_id(&headers);
+    let handler_start = Instant::now();
+    let session_validation_start = Instant::now();
     let (user_id, _session) = validate_bearer_session(&state, &headers).await?;
+    emit_enrollment_timing(
+        correlation_id.as_deref(),
+        "authserver.enroll.authorization_session_validation",
+        session_validation_start,
+    );
     let ip = client_ip.to_string();
     let ua = header_to_str(&headers, "user-agent");
-    let resp = service::enroll(&state, user_id, Some(&ip), ua.as_deref()).await?;
-    Ok(ApiResponse::ok(resp))
+    let service_start = Instant::now();
+    let resp = service::enroll(
+        &state,
+        user_id,
+        Some(&ip),
+        ua.as_deref(),
+        correlation_id.as_deref(),
+    )
+    .await?;
+    emit_enrollment_timing(
+        correlation_id.as_deref(),
+        "authserver.enroll.service_total",
+        service_start,
+    );
+
+    let response = ApiResponse::ok(resp);
+    let serialization_start = Instant::now();
+    let _ = serde_json::to_vec(&response);
+    emit_enrollment_timing(
+        correlation_id.as_deref(),
+        "authserver.enroll.response_serialization",
+        serialization_start,
+    );
+    emit_enrollment_timing(
+        correlation_id.as_deref(),
+        "authserver.enroll.handler_total",
+        handler_start,
+    );
+    Ok(response)
 }
 
 /// `POST /auth/2fa/confirm` — verify the first TOTP code against the
@@ -362,13 +421,8 @@ pub(crate) async fn sensitive_reauth_access_end_handler(
     Json(body): Json<dto::SensitiveReauthAccessRequest>,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, session) = validate_bearer_session(&state, &headers).await?;
-    service::end_sensitive_reauth_access(
-        &state,
-        user_id,
-        session.id,
-        *body.challenge_id.expose(),
-    )
-    .await?;
+    service::end_sensitive_reauth_access(&state, user_id, session.id, *body.challenge_id.expose())
+        .await?;
     Ok(ApiResponse::empty())
 }
 
@@ -423,13 +477,8 @@ pub(crate) async fn sensitive_reauth_cancel_handler(
     Json(body): Json<dto::SensitiveReauthCancelRequest>,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, session) = validate_bearer_session(&state, &headers).await?;
-    service::cancel_sensitive_reauth(
-        &state,
-        user_id,
-        session.id,
-        *body.challenge_id.expose(),
-    )
-    .await?;
+    service::cancel_sensitive_reauth(&state, user_id, session.id, *body.challenge_id.expose())
+        .await?;
     Ok(ApiResponse::empty())
 }
 
@@ -586,13 +635,8 @@ pub(crate) async fn password_update_access_end_handler(
     Json(body): Json<dto::SensitiveReauthAccessRequest>,
 ) -> AppResult<ApiResponse<()>> {
     let (user_id, session) = validate_bearer_session(&state, &headers).await?;
-    service::end_password_update_access(
-        &state,
-        user_id,
-        session.id,
-        *body.challenge_id.expose(),
-    )
-    .await?;
+    service::end_password_update_access(&state, user_id, session.id, *body.challenge_id.expose())
+        .await?;
     Ok(ApiResponse::empty())
 }
 

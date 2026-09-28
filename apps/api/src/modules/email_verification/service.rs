@@ -167,12 +167,13 @@ pub async fn send_verification(
         return Err(AppError::AccountResendLimitReached);
     }
 
-    if repository::latest_unused_token_within_cooldown(&mut *tx, user_id).await? {
+    if repository::resend_cooldown_active(&mut *tx, user_id).await? {
         tx.commit().await?;
         return Err(AppError::ResendCooldown);
     }
 
-    let token_id = repository::insert_token(&mut *tx, user_id, &code_hash).await?;
+    let generation = repository::allocate_generation(&mut *tx, user_id).await?;
+    let token_id = repository::insert_token(&mut *tx, user_id, &code_hash, generation).await?;
     tx.commit().await?;
 
     // The transaction is committed BEFORE delivery — no database
@@ -211,7 +212,7 @@ pub async fn send_verification(
         ));
     }
 
-    repository::invalidate_other_tokens(&state.db, user_id, token_id).await?;
+    repository::finalize_token_delivery(&state.db, user_id, token_id).await?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -407,6 +408,40 @@ pub async fn verify_challenge(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<LoginResponse> {
+    verify_challenge_with_expected_token(state, challenge_id, code, ip_address, user_agent, None)
+        .await
+}
+
+/// Verifies the exact token generation proven by a registration continuation.
+/// A stale token fails rather than falling forward to a newer generation.
+pub async fn verify_challenge_exact_generation(
+    state: &AppState,
+    challenge_id: Uuid,
+    code: &str,
+    token_id: Uuid,
+    generation: i64,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+) -> AppResult<LoginResponse> {
+    verify_challenge_with_expected_token(
+        state,
+        challenge_id,
+        code,
+        ip_address,
+        user_agent,
+        Some((token_id, generation)),
+    )
+    .await
+}
+
+async fn verify_challenge_with_expected_token(
+    state: &AppState,
+    challenge_id: Uuid,
+    code: &str,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    expected_token: Option<(Uuid, i64)>,
+) -> AppResult<LoginResponse> {
     // ── All-attempt IP evidence (10/60, flow-scoped) ────────────────────────
     if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         let ip_key = RateLimitKey::Composite(Box::new([
@@ -494,7 +529,13 @@ pub async fn verify_challenge(
             AppError::Validation("challenge not found, expired, or already used".into())
         })?;
 
-    let token = repository::find_latest_active_for_update(&mut *tx, challenge.user_id).await?;
+    let token = match expected_token {
+        Some((token_id, generation)) => {
+            repository::find_active_for_update(&mut *tx, challenge.user_id, token_id, generation)
+                .await?
+        }
+        None => repository::find_latest_active_for_update(&mut *tx, challenge.user_id).await?,
+    };
     let Some(token) = token else {
         tx.commit().await?;
         return Err(invalid_code_error());
@@ -718,7 +759,7 @@ pub async fn resend_via_challenge(
         return Err(AppError::AccountResendLimitReached);
     }
 
-    if repository::latest_unused_token_within_cooldown(&mut *tx, challenge_user_id).await? {
+    if repository::resend_cooldown_active(&mut *tx, challenge_user_id).await? {
         tx.commit().await?;
         return Err(AppError::ResendCooldown);
     }
@@ -734,7 +775,9 @@ pub async fn resend_via_challenge(
         return Err(AppError::ResendLimitReached);
     }
 
-    let token_id = repository::insert_token(&mut *tx, challenge_user_id, &code_hash).await?;
+    let generation = repository::allocate_generation(&mut *tx, challenge_user_id).await?;
+    let token_id =
+        repository::insert_token(&mut *tx, challenge_user_id, &code_hash, generation).await?;
     tx.commit().await?;
 
     let display_name = identity::display_name(
@@ -766,7 +809,7 @@ pub async fn resend_via_challenge(
         ));
     }
 
-    repository::invalidate_other_tokens(&state.db, challenge_user_id, token_id).await?;
+    repository::finalize_token_delivery(&state.db, challenge_user_id, token_id).await?;
 
     let metadata = json!({
         "ip_address": ip_address,

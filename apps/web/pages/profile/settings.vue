@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { displayAuthIdentity } from '~/utils/auth-identity'
+import { displayAuthIdentity, shouldShowAuthIdentityLoadError } from '~/utils/auth-identity'
 import { normalizeRequiredNamePart } from '~/utils/name-validation'
 import type { AuthMeResponse } from '~/composables/useAuthMe'
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
@@ -83,6 +83,10 @@ const displayedEmail = computed(() => authMeData.value?.user?.email ?? user.valu
 const isGoogleManagedAccount = computed(() =>
   !authMePending.value && authMeData.value?.user?.has_password === false,
 )
+const canEditName = computed(() =>
+  !authMePending.value && authMeData.value?.user?.has_password === true,
+)
+const showNameLoadError = computed(() => shouldShowAuthIdentityLoadError(authMeData.value, authMeError.value))
 
 // AuthServer owns identity; opening the form never infers legacy name parts.
 const fullName = computed(() => displayAuthIdentity(authMeData.value?.user) ?? t('settings.fullName.empty'))
@@ -529,7 +533,11 @@ async function saveTimezone() {
 
         <!-- Authoritative full name -->
         <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
-          <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
+          <div
+            :class="canEditName
+              ? 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4'
+              : 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:items-center sm:gap-4'"
+          >
             <h2 class="text-sm font-medium text-default">{{ $t('settings.fullName.label') }}</h2>
             <USkeleton v-if="authMePending && !authMeData?.user" class="h-10 w-full rounded-lg" />
             <UInput
@@ -542,13 +550,13 @@ async function saveTimezone() {
               class="w-full"
             />
             <UButton
+              v-if="canEditName"
               class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
               size="xs"
-              :disabled="authMePending || !!authMeError || !authMeData?.user"
               @click="openNameModal"
             >{{ $t('settings.fullName.edit') }}</UButton>
           </div>
-          <p v-if="authMeError" role="alert" class="mt-2 text-sm text-error">{{ $t('settings.fullName.loadError') }}</p>
+          <p v-if="showNameLoadError" role="alert" class="mt-2 text-sm text-error">{{ $t('settings.fullName.loadError') }}</p>
         </UCard>
 
         <UModal

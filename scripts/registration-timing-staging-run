@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly TARGET="http://127.0.0.1:3121"
+readonly API_CONTAINER="atlas-registration-timing-staging-api"
+readonly WEB_CONTAINER="atlas-registration-timing-staging-web"
+readonly AUTH_DB_CONTAINER="atlas-registration-timing-staging-auth-db"
+readonly WEB_DB_CONTAINER="atlas-registration-timing-staging-web-db"
+readonly EXPECTED_NETWORK="atlas-registration-timing-staging-network"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly CLEANUP_SCRIPT="${SCRIPT_DIR}/registration-timing-staging-cleanup"
+readonly STATS_SCRIPT="${SCRIPT_DIR}/registration-timing-stats.awk"
+readonly EXISTING_EMAIL="${TIMING_TEST_EXISTING_EMAIL:-}"
+readonly NEW_EMAIL="${TIMING_TEST_NEW_EMAIL:-}"
+readonly INTERVAL_MS="${TIMING_TEST_INTERVAL_MS:-7000}"
+readonly SAMPLES_PER_GROUP=40
+readonly REQUEST_PATH="/api/bff/auth/register"
+readonly APPROVED_EXISTING_EMAIL="kores61382+atlas-existing@gmail.com"
+readonly APPROVED_NEW_EMAIL="kores61382+atlas-timing@gmail.com"
+
+if [[ "$TARGET" != "http://127.0.0.1:3121" ]]; then
+  echo "refusing any target other than the isolated staging Web endpoint" >&2
+  exit 2
+fi
+if [[ "$EXISTING_EMAIL" != "$APPROVED_EXISTING_EMAIL" || "$NEW_EMAIL" != "$APPROVED_NEW_EMAIL" ]]; then
+  echo "staging timing accepts only the two operator-approved aliases" >&2
+  exit 2
+fi
+if [[ ! "$INTERVAL_MS" =~ ^[0-9]+$ ]] || (( INTERVAL_MS < 6500 )); then
+  echo "TIMING_TEST_INTERVAL_MS must be an integer of at least 6500" >&2
+  exit 2
+fi
+
+require_scope() {
+  local container="$1"
+  local scope
+  scope="$(podman inspect "$container" --format '{{ index .Config.Labels "atlas.scope" }}')"
+  if [[ "$scope" != "registration-timing-staging" ]]; then
+    echo "refusing container outside the labelled timing staging project" >&2
+    exit 1
+  fi
+}
+
+require_network() {
+  local container="$1"
+  local networks
+  networks="$(podman inspect "$container" --format '{{range $name, $value := .NetworkSettings.Networks}}{{$name}} {{end}}')"
+  if [[ "$networks" != *"${EXPECTED_NETWORK}"* ]]; then
+    echo "refusing container outside the isolated registration-timing staging network" >&2
+    exit 1
+  fi
+}
+
+verify_runtime() {
+  require_scope "$AUTH_DB_CONTAINER"
+  require_scope "$WEB_DB_CONTAINER"
+  for container in "$API_CONTAINER" "$WEB_CONTAINER"; do require_network "$container"; done
+
+  local api_environment web_environment database_url web_database_url
+  api_environment="$(podman inspect "$API_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}')"
+  web_environment="$(podman inspect "$WEB_CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}')"
+  grep -Fxq 'APP_ENV=staging' <<< "$api_environment" || { echo "API is not in staging mode" >&2; exit 1; }
+  grep -Fxq 'APP_ENV=staging' <<< "$web_environment" || { echo "Web is not in staging mode" >&2; exit 1; }
+  grep -Fxq 'EMAIL_PROVIDER=smtp' <<< "$api_environment" || { echo "staging API is not configured for real SMTP" >&2; exit 1; }
+  grep -Fq 'SMTP_HOST=smtp.resend.com' <<< "$api_environment" || { echo "staging SMTP host differs from the approved real provider" >&2; exit 1; }
+  grep -Fxq 'SMTP_PORT=587' <<< "$api_environment" || { echo "staging SMTP port differs from the configured provider" >&2; exit 1; }
+  grep -Fxq 'SMTP_SECURE=false' <<< "$api_environment" || { echo "staging SMTP TLS mode differs from the configured provider" >&2; exit 1; }
+  local outbox_key totp_key
+  outbox_key="$(sed -n 's/^EMAIL_OUTBOX_ENCRYPTION_KEY=//p' <<< "$api_environment")"
+  totp_key="$(sed -n 's/^TOTP_ENCRYPTION_KEY=//p' <<< "$api_environment")"
+  if [[ ! "$outbox_key" =~ ^[0-9a-f]{64}$ || "$outbox_key" == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" || "$outbox_key" == "$totp_key" ]]; then
+    echo "staging API lacks a unique validated outbox encryption key" >&2
+    exit 1
+  fi
+  unset outbox_key totp_key
+  grep -Fxq 'NUXT_AUTH_SERVER_BASE_URL=http://timing-api:3000' <<< "$web_environment" || { echo "staging Web does not target the isolated timing API" >&2; exit 1; }
+
+  database_url="$(sed -n 's/^DATABASE_URL=//p' <<< "$api_environment")"
+  if [[ "$database_url" != postgresql://atlas_timing_staging:*@timing-auth-db:5432/atlas_registration_timing ]]; then
+    echo "refusing staging API database URL outside the isolated timing database" >&2
+    exit 1
+  fi
+  web_database_url="$(sed -n 's/^NUXT_WEB_DB_URL=//p' <<< "$web_environment")"
+  if [[ "$web_database_url" != postgresql://atlas_timing_web:*@timing-web-db:5432/atlas_registration_timing_web ]]; then
+    echo "refusing staging Web database URL outside the isolated timing database" >&2
+    exit 1
+  fi
+
+  local health_status
+  health_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$TARGET/api/health")"
+  if [[ "$health_status" != 200 ]]; then
+    echo "isolated staging Web health check failed" >&2
+    exit 1
+  fi
+}
+
+cleanup_exact() {
+  local email="$1"
+  local action="$2"
+  TIMING_TEST_CLEANUP_EMAIL="$email" \
+    TIMING_TEST_ALIAS_LOCAL_PREFIX='' \
+    TIMING_TEST_ALIAS_DOMAIN='' \
+    ATLAS_TIMING_CLEANUP_CONFIRM="$([[ "$action" == --apply ]] && echo staging-only || true)" \
+    "$CLEANUP_SCRIPT" "$action"
+}
+
+cleanup_continuation() {
+  local email="$1"
+  local hash="$2"
+  local action="$3"
+  TIMING_TEST_CLEANUP_EMAIL="$email" \
+    TIMING_TEST_CLEANUP_CONTINUATION_HASH="$hash" \
+    TIMING_TEST_ALIAS_LOCAL_PREFIX='' \
+    TIMING_TEST_ALIAS_DOMAIN='' \
+    ATLAS_TIMING_CLEANUP_CONFIRM="$([[ "$action" == --apply-continuation ]] && echo staging-only || true)" \
+    "$CLEANUP_SCRIPT" "$action"
+}
+
+clear_and_verify() {
+  cleanup_exact "$1" --apply >/dev/null
+  cleanup_exact "$1" --assert-empty >/dev/null
+}
+
+declare -a PENDING_CONTINUATION_EMAILS=()
+declare -a PENDING_CONTINUATION_HASHES=()
+
+remember_current_continuation() {
+  if [[ -n "${REQUEST_COOKIE_VALUE:-}" && "$REQUEST_COOKIE_VALUE" =~ ^[0-9a-f]{64}$ ]]; then
+    local hash
+    hash="$(printf '%s' "$REQUEST_COOKIE_VALUE" | sha256sum | awk '{print $1}')"
+    PENDING_CONTINUATION_EMAILS+=("$1")
+    PENDING_CONTINUATION_HASHES+=("$hash")
+  fi
+}
+
+clear_current_continuation() {
+  local email="$1"
+  local hash="$2"
+  cleanup_continuation "$email" "$hash" --apply-continuation >/dev/null
+  cleanup_continuation "$email" "$hash" --assert-continuation-empty >/dev/null
+}
+
+RUN_COMPLETED=false
+cleanup_on_exit() {
+  local original_status=$?
+  trap - EXIT
+  set +e
+  local index continuation_cleanup_failed=0
+  for ((index = 0; index < ${#PENDING_CONTINUATION_HASHES[@]}; index++)); do
+    cleanup_continuation "${PENDING_CONTINUATION_EMAILS[$index]}" "${PENDING_CONTINUATION_HASHES[$index]}" --apply-continuation >/dev/null 2>&1 || continuation_cleanup_failed=1
+    cleanup_continuation "${PENDING_CONTINUATION_EMAILS[$index]}" "${PENDING_CONTINUATION_HASHES[$index]}" --assert-continuation-empty >/dev/null 2>&1 || continuation_cleanup_failed=1
+  done
+  cleanup_exact "$NEW_EMAIL" --apply >/dev/null 2>&1
+  local new_cleanup=$?
+  cleanup_exact "$NEW_EMAIL" --assert-empty >/dev/null 2>&1
+  local new_empty=$?
+  local existing_cleanup existing_empty existing_state
+  if [[ "$RUN_COMPLETED" == true ]]; then
+    cleanup_exact "$EXISTING_EMAIL" --apply >/dev/null 2>&1
+    existing_cleanup=$?
+    cleanup_exact "$EXISTING_EMAIL" --assert-empty >/dev/null 2>&1
+    existing_empty=$?
+    existing_state="removed"
+  else
+    cleanup_exact "$EXISTING_EMAIL" --assert-present >/dev/null 2>&1
+    existing_cleanup=$?
+    existing_empty=0
+    existing_state="retained for safe resume"
+  fi
+  if (( new_cleanup == 0 && new_empty == 0 && existing_cleanup == 0 && existing_empty == 0 && continuation_cleanup_failed == 0 )); then
+    if [[ "$RUN_COMPLETED" == true ]]; then
+      echo '{"event":"final_cleanup_verified","testAliases":"absent; related auth and web records verified absent","baseMailbox":"untouched"}'
+    else
+      echo '{"event":"interrupted_run_cleanup_verified","newAlias":"absent; related auth and web records verified absent","existingAlias":"retained exactly once for safe resume","baseMailbox":"untouched"}'
+    fi
+  else
+    echo '{"event":"final_cleanup_failed","scope":"labelled registration-timing staging only"}' >&2
+    original_status=1
+  fi
+  exit "$original_status"
+}
+
+verify_runtime
+trap cleanup_on_exit EXIT
+
+clear_and_verify "$NEW_EMAIL"
+NEED_SEED=false
+if cleanup_exact "$EXISTING_EMAIL" --assert-present >/dev/null 2>&1; then
+  echo '{"event":"existing_alias_reused","presentExactlyOnce":true}'
+elif cleanup_exact "$EXISTING_EMAIL" --assert-empty >/dev/null 2>&1; then
+  NEED_SEED=true
+else
+  echo "existing alias is neither absent nor present exactly once in staging" >&2
+  exit 1
+fi
+
+sleep 5
+load_average_1m="$(awk '{print $1}' /proc/loadavg)"
+load_average_5m="$(awk '{print $2}' /proc/loadavg)"
+resource_window="$(vmstat 1 10 | awk 'NR > 2 { idle += $15; wait += $16; samples++ } END { if (samples < 5) exit 1; printf "%.1f %.1f", idle / samples, wait / samples }')"
+read -r mean_cpu_idle mean_io_wait <<< "$resource_window"
+if ! awk -v idle="$mean_cpu_idle" -v wait="$mean_io_wait" \
+  'BEGIN { exit (idle >= 50 && wait <= 10) ? 0 : 1 }'; then
+  echo "refusing timing run without short-window CPU/IO headroom (idle=${mean_cpu_idle}%, I/O wait=${mean_io_wait}%, load1m=${load_average_1m}, load5m=${load_average_5m})" >&2
+  exit 3
+fi
+
+random_password_suffix="$(openssl rand -hex 12)"
+TEST_PASSWORD="AtlasTiming-${random_password_suffix}Aa!"
+unset random_password_suffix
+
+echo "{\"event\":\"staging_preflight_passed\",\"target\":\"${TARGET}\",\"provider\":\"smtp\",\"smtpHost\":\"smtp.resend.com\",\"database\":\"atlas_registration_timing\",\"load1m\":${load_average_1m},\"load5m\":${load_average_5m},\"cpuIdleWindowPercent\":${mean_cpu_idle},\"ioWaitWindowPercent\":${mean_io_wait},\"minimumSpacingMs\":${INTERVAL_MS},\"samplesPerGroup\":${SAMPLES_PER_GROUP}}"
+echo '{"event":"preflight_cleanup_verified","newAlias":"absent","baseMailbox":"untouched"}'
+
+post_register() {
+  local email="$1"
+  local body metadata curl_status headers_file body_file set_cookie cookie_pair attributes cache_control content_type location content_length normalized_cookie
+  body="$(printf '{\"firstName\":\"Timing\",\"lastName\":\"Test\",\"email\":\"%s\",\"password\":\"%s\"}' "$email" "$TEST_PASSWORD")"
+  headers_file="$(mktemp)"
+  body_file="$(mktemp)"
+  set +e
+  metadata="$(printf '%s' "$body" | curl --silent --show-error \
+    --connect-timeout 10 --max-time 120 \
+    --dump-header "$headers_file" --output "$body_file" \
+    --header 'accept: application/json' \
+    --header 'content-type: application/json' \
+    --header "origin: ${TARGET}" \
+    --header 'cf-connecting-ip: 198.51.100.19' \
+    --header 'user-agent: Atlas registration timing staging measurement' \
+    --data-binary @- \
+    --write-out '%{http_code}\t%{time_total}' \
+    "${TARGET}${REQUEST_PATH}" 2>/dev/null)"
+  curl_status=$?
+  set -e
+
+  REQUEST_BODY="$(<"$body_file")"
+  REQUEST_STATUS=000
+  REQUEST_SECONDS=0
+  REQUEST_MS=0
+  REQUEST_COOKIE_VALUE=''
+  REQUEST_SHAPE=''
+  REQUEST_VALID=false
+  REQUEST_FAILURE=network_or_request_failure
+  if (( curl_status == 0 )) && [[ "$metadata" == *$'\t'* ]]; then
+    REQUEST_STATUS="${metadata%%$'\t'*}"
+    REQUEST_SECONDS="${metadata#*$'\t'}"
+    REQUEST_MS="$(awk -v seconds="$REQUEST_SECONDS" 'BEGIN { printf "%.3f", seconds * 1000 }')"
+    set_cookie="$(awk 'tolower($1) == "set-cookie:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print }' "$headers_file")"
+    local cookie_count
+    cookie_count="$(awk 'tolower($1) == "set-cookie:" { count++ } END { print count + 0 }' "$headers_file")"
+    cache_control="$(awk 'tolower($1) == "cache-control:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/\r/, ""); value=tolower(value $0) } END { print value }' "$headers_file")"
+    content_type="$(awk 'tolower($1) == "content-type:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/\r/, ""); value=tolower(value $0) } END { print value }' "$headers_file")"
+    location="$(awk 'tolower($1) == "location:" { found=1 } END { print found + 0 }' "$headers_file")"
+    content_length="$(awk 'tolower($1) == "content-length:" { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/\r/, ""); value=$0 } END { print value }' "$headers_file")"
+    if [[ "$cookie_count" == 1 ]]; then
+      cookie_pair="${set_cookie%%;*}"
+      if [[ "$cookie_pair" == __Host-atlas-registration-continuation=* ]]; then
+        REQUEST_COOKIE_VALUE="${cookie_pair#*=}"
+        attributes="$(awk -F';' '{ for (i=2; i<=NF; i++) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i); print tolower($i) } }' <<< "$set_cookie" | sort | paste -sd, -)"
+        if [[ "$attributes" == 'httponly,max-age=86400,path=/,samesite=lax,secure' && "$REQUEST_COOKIE_VALUE" =~ ^[0-9a-f]{64}$ ]]; then
+          normalized_cookie="__Host-atlas-registration-continuation=<opaque>;${attributes}"
+          REQUEST_SHAPE="${REQUEST_STATUS}|${REQUEST_BODY}|${content_type}|${cache_control}|${content_length}|${location}|${normalized_cookie}"
+        fi
+      fi
+    fi
+    if [[ "$REQUEST_STATUS" == 202 && "$REQUEST_BODY" == '{"status":"accepted"}' && "$location" == 0 && "$cache_control" == 'no-store' && "$content_type" == application/json* && -n "$REQUEST_COOKIE_VALUE" && -n "$REQUEST_SHAPE" ]]; then
+      if [[ -z "${EXPECTED_RESPONSE_SHAPE:-}" ]]; then
+        EXPECTED_RESPONSE_SHAPE="$REQUEST_SHAPE"
+      fi
+      if [[ "$REQUEST_SHAPE" == "$EXPECTED_RESPONSE_SHAPE" ]]; then
+        REQUEST_VALID=true
+        REQUEST_FAILURE=''
+      else
+        REQUEST_FAILURE=public_contract_difference
+      fi
+    else
+      REQUEST_FAILURE=unexpected_registration_response
+    fi
+  fi
+  rm -- "$headers_file" "$body_file"
+}
+
+wait_for_user_and_sent_email() {
+  local email="$1"
+  local count attempt
+  for ((attempt = 0; attempt < 180; attempt++)); do
+    count="$(podman exec "$AUTH_DB_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+      -U atlas_timing_staging -d atlas_registration_timing \
+      -c "SELECT count(*) FROM public.users u JOIN public.email_outbox o ON o.user_id = u.id WHERE lower(u.email) = lower('${email}') AND o.state = 'sent';")"
+    if [[ "$count" == 1 ]]; then
+      echo '{"event":"existing_alias_ready","accountCount":1,"verificationEmail":"smtp_accepted"}'
+      return 0
+    fi
+    sleep 1
+  done
+  echo "existing alias did not reach a sent outbox state before timeout" >&2
+  return 1
+}
+
+wait_for_registration_classification() {
+  local email="$1"
+  local hash="$2"
+  local expected="$3"
+  local query count attempt
+  if [[ "$expected" == existing ]]; then
+    query="SELECT count(*) FROM public.registration_work WHERE continuation_hash = '${hash}' AND kind = 'register' AND continuation_state = 'neutral' AND user_id IS NULL AND challenge_id IS NULL AND token_id IS NULL;"
+  else
+    query="SELECT count(*) FROM public.registration_work rw JOIN public.users u ON u.id = rw.user_id JOIN public.email_verification_tokens t ON t.id = rw.token_id JOIN public.auth_challenges c ON c.id = rw.challenge_id JOIN public.email_outbox o ON o.user_id = u.id AND o.token_id = t.id AND o.challenge_id = c.id WHERE rw.continuation_hash = '${hash}' AND rw.kind = 'register' AND rw.continuation_state = 'real' AND o.state = 'sent' AND lower(u.email) = lower('${email}');"
+  fi
+  local max_attempts=30
+  if [[ "$expected" == new ]]; then max_attempts=180; fi
+  for ((attempt = 0; attempt < max_attempts; attempt++)); do
+    count="$(podman exec "$AUTH_DB_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+      -U atlas_timing_staging -d atlas_registration_timing -c "$query")"
+    if [[ "$count" == 1 ]]; then
+      if [[ "$expected" == new ]]; then
+        echo '{"event":"outbox_sent_for_new_sample","state":"sent"}'
+      fi
+      return 0
+    fi
+    sleep 1
+  done
+  echo "registration worker did not classify the measured staging continuation as expected" >&2
+  return 1
+}
+
+setup_request() {
+  post_register "$EXISTING_EMAIL"
+  remember_current_continuation "$EXISTING_EMAIL"
+  echo "{\"event\":\"setup_request\",\"kind\":\"existing_alias_seed\",\"status\":\"${REQUEST_STATUS}\",\"responseValid\":${REQUEST_VALID},\"elapsedMs\":${REQUEST_MS}}"
+  if [[ "$REQUEST_VALID" != true ]]; then
+    echo "existing alias seed did not return the generic accepted contract" >&2
+    return 1
+  fi
+  wait_for_user_and_sent_email "$EXISTING_EMAIL"
+  sleep "$(awk -v ms="$INTERVAL_MS" 'BEGIN { printf "%.3f", ms / 1000 }')"
+}
+
+declare -a RAW_SAMPLES=()
+existing_count=0
+new_count=0
+phase_expand=0
+
+analyze_phase() {
+  local phase="$1"
+  local output
+  output="$(printf '%s\n' "${RAW_SAMPLES[@]}" | awk -f "$STATS_SCRIPT")"
+  local kind a b c d e f g h i j k
+  local existing_json new_json comparison_json
+  PHASE_EXPAND=0
+  while IFS=$'\t' read -r kind a b c d e f g h i j k; do
+    case "$kind" in
+      E)
+        existing_json="{\"n\":${a},\"minMs\":${b},\"medianMs\":${c},\"meanMs\":${d},\"p90Ms\":${e},\"p95Ms\":${f},\"maxMs\":${g},\"standardDeviationMs\":${h}}"
+        ;;
+      N)
+        new_json="{\"n\":${a},\"minMs\":${b},\"medianMs\":${c},\"meanMs\":${d},\"p90Ms\":${e},\"p95Ms\":${f},\"maxMs\":${g},\"standardDeviationMs\":${h}}"
+        ;;
+      C)
+        comparison_json="{\"signedMedianDifferenceMs\":${a},\"absoluteMedianDifferenceMs\":${b},\"relativeMedianDifferencePercent\":${c},\"central90OverlapPercent\":${d},\"fullRangeOverlapPercent\":${e},\"thresholdClassificationAccuracy\":${f},\"pairwiseOrderingAccuracy\":${g},\"bootstrap95MedianDifferenceCiMs\":[${h},${i}]}"
+        PHASE_EXPAND="$j"
+        ;;
+    esac
+  done <<< "$output"
+  echo "{\"event\":\"phase_summary\",\"phase\":\"${phase}\",\"existing\":${existing_json},\"new\":${new_json},\"comparison\":${comparison_json},\"expand\":${PHASE_EXPAND}}"
+}
+
+collect_phase() {
+  local phase="$1"
+  local count="$2"
+  local -a candidates=() order=()
+  for ((index = 0; index < count; index++)); do
+    candidates+=(existing new)
+  done
+  mapfile -t order < <(printf '%s\n' "${candidates[@]}" | shuf)
+
+  local order_index group group_index email
+  for ((order_index = 0; order_index < ${#order[@]}; order_index++)); do
+    group="${order[$order_index]}"
+    if [[ "$group" == existing ]]; then
+      ((existing_count += 1))
+      group_index="$existing_count"
+      email="$EXISTING_EMAIL"
+      cleanup_exact "$EXISTING_EMAIL" --assert-present >/dev/null
+    else
+      ((new_count += 1))
+      group_index="$new_count"
+      email="$NEW_EMAIL"
+      cleanup_exact "$NEW_EMAIL" --assert-empty >/dev/null
+    fi
+
+    post_register "$email"
+    remember_current_continuation "$email"
+    local valid="$REQUEST_VALID" status="$REQUEST_STATUS" elapsed="$REQUEST_MS" failure="$REQUEST_FAILURE"
+    local cookie_secret="$REQUEST_COOKIE_VALUE" cookie_hash=''
+    echo "{\"event\":\"sample_response\",\"phase\":\"${phase}\",\"order\":$((order_index + 1)),\"group\":\"${group}\",\"groupSample\":${group_index},\"elapsedMs\":${elapsed},\"status\":\"${status}\",\"responseValid\":${valid}}"
+    if [[ -n "$cookie_secret" && "$cookie_secret" =~ ^[0-9a-f]{64}$ ]]; then
+      cookie_hash="$(printf '%s' "$cookie_secret" | sha256sum | awk '{print $1}')"
+      if [[ "$valid" == true ]]; then
+        wait_for_registration_classification "$email" "$cookie_hash" "$group"
+      fi
+      clear_current_continuation "$email" "$cookie_hash"
+    fi
+    if [[ "$group" == new ]]; then
+      clear_and_verify "$NEW_EMAIL"
+    else
+      cleanup_exact "$EXISTING_EMAIL" --assert-present >/dev/null
+    fi
+
+    if [[ "$valid" != true ]]; then
+      echo "{\"event\":\"sample_failed\",\"phase\":\"${phase}\",\"order\":$((order_index + 1)),\"group\":\"${group}\",\"groupSample\":${group_index},\"status\":\"${status}\",\"failureKind\":\"${failure}\",\"elapsedMs\":${elapsed}}"
+      echo "registration sample failed; response and cookie contract did not match, no successful slow sample was discarded" >&2
+      return 1
+    fi
+
+    RAW_SAMPLES+=("${phase}"$'\t'"$((order_index + 1))"$'\t'"${group}"$'\t'"${group_index}"$'\t'"${elapsed}"$'\t'"${status}")
+    echo "{\"event\":\"sample\",\"phase\":\"${phase}\",\"order\":$((order_index + 1)),\"group\":\"${group}\",\"groupSample\":${group_index},\"elapsedMs\":${elapsed},\"status\":\"${status}\"}"
+    sleep "$(awk -v ms="$INTERVAL_MS" 'BEGIN { printf "%.3f", ms / 1000 }')"
+  done
+}
+
+if [[ "$NEED_SEED" == true ]]; then
+  setup_request
+else
+  echo '{"event":"setup_request","kind":"seed","skipped":"existing alias already prepared; account retained"}'
+fi
+collect_phase final_40_per_group "$SAMPLES_PER_GROUP"
+analyze_phase final_40_per_group
+expanded=true
+forty_per_group=true
+final_phase=final_40_per_group
+
+final_analysis="$(printf '%s\n' "${RAW_SAMPLES[@]}" | awk -f "$STATS_SCRIPT")"
+while IFS=$'\t' read -r kind a b c d e f g h i j k; do
+  if [[ "$kind" == C ]]; then
+    signed_difference="$a"
+    absolute_difference="$b"
+    central_overlap="$d"
+    threshold_accuracy="$f"
+    pairwise_accuracy="$g"
+    ci_lower="$h"
+    ci_upper="$i"
+  fi
+done <<< "$final_analysis"
+
+final_verdict="$(awk -v forty="$forty_per_group" -v diff="$absolute_difference" \
+  -v overlap="$central_overlap" -v accuracy="$threshold_accuracy" \
+  -v pairwise="$pairwise_accuracy" -v low="$ci_lower" -v high="$ci_upper" \
+  'BEGIN {
+    excludes_zero = low > 0 || high < 0
+    if (forty == "true" && excludes_zero && diff >= 100 && accuracy >= 0.80 && pairwise >= 0.85 && overlap < 80) {
+      print "TIMING SIDE CHANNEL CONFIRMED"
+    } else if (!excludes_zero && accuracy <= 0.65 && overlap >= 75) {
+      print "NO PRACTICAL TIMING SIDE CHANNEL"
+    } else {
+      print "INCONCLUSIVE — MORE SAMPLES REQUIRED"
+    }
+  }')"
+
+echo "{\"event\":\"final_result\",\"phase\":\"${final_phase}\",\"sampleCounts\":{\"existing\":${existing_count},\"new\":${new_count},\"documentedFailedSamples\":0},\"expandedToFortyPerGroup\":${expanded},\"signedMedianDifferenceMs\":${signed_difference},\"finalVerdict\":\"${final_verdict}\"}"
+RUN_COMPLETED=true

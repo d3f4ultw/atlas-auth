@@ -77,16 +77,27 @@ test.describe.serial('local essential auth profile', () => {
     await page.locator('#register-email').fill(email)
     await page.locator('#register-password').fill(password)
     await page.locator('button.btn-auth-blue').click()
-    await expect(page).toHaveURL(/\/login(?:\?|$)/)
-    await gotoHydratedAuthPage(page, '/login')
+    await expect(page).toHaveURL(/\/email-verification\/challenge/)
 
     const verificationCode = await readLocalEmailCode(email, 'email_verification')
-    await page.locator('#login-email').fill(email)
-    await page.locator('#login-password').fill(password)
-    await page.locator('button.btn-auth-blue').click()
-    await expect(page).toHaveURL(/\/email-verification\/challenge/)
     await fillVerificationCode(verificationCode)
     await expect(page).toHaveURL(/\/dashboard/)
+
+    // Regression probes: both protected pages must resolve their SSR-owned
+    // bootstrap data on the first direct load and on an immediate F5.
+    await page.goto('/profile/authentication', { waitUntil: 'networkidle' })
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /add|delete/i })).toBeVisible()
+    await page.reload({ waitUntil: 'networkidle' })
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /add|delete/i })).toBeVisible()
+
+    await page.goto('/profile/sessions', { waitUntil: 'networkidle' })
+    await expect(page.getByText(/current session/i).first()).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
+    await page.reload({ waitUntil: 'networkidle' })
+    await expect(page.getByText(/current session/i).first()).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveCount(0)
 
     const meAfterVerification = await requestJson(context, '/api/bff/auth/me')
     expect(meAfterVerification.status, meAfterVerification.text).toBe(200)
@@ -148,6 +159,93 @@ test.describe.serial('local essential auth profile', () => {
     expect(revokedSecondary.status, revokedSecondary.text).toBe(200)
     expect(revokedSecondary.body).toMatchObject({ authenticated: false })
     await loginWithPassword(context, password)
+  })
+
+  test('local Confirm Access renders idle and starts only from Continue', async () => {
+    const sensitiveRequests: Array<'start' | 'password'> = []
+    const captureSensitiveRequest = (request: { method(): string, url(): string }) => {
+      if (request.method() !== 'POST') return
+
+      const pathname = new URL(request.url()).pathname
+      if (pathname === '/api/bff/auth/2fa/sensitive/start') {
+        sensitiveRequests.push('start')
+      }
+      else if (pathname === '/api/bff/auth/2fa/sensitive/password') {
+        sensitiveRequests.push('password')
+      }
+    }
+
+    let releaseFirstStart!: () => void
+    const firstStartGate = new Promise<void>((resolve) => {
+      releaseFirstStart = resolve
+    })
+    let holdFirstStart = true
+
+    await page.route('**/api/bff/auth/2fa/sensitive/start', async (route) => {
+      if (route.request().method() === 'POST' && holdFirstStart) {
+        holdFirstStart = false
+        await firstStartGate
+      }
+      await route.continue()
+    })
+    page.on('request', captureSensitiveRequest)
+
+    await page.goto('/profile/authentication', { waitUntil: 'networkidle' })
+    await page.getByRole('button', { name: /^add$/i }).click()
+
+    const dialog = page.getByRole('dialog')
+    const passwordInput = dialog.locator('input[autocomplete="current-password"]')
+    const continueButton = dialog.getByRole('button', { name: /^continue$/i })
+    const loadingIcon = continueButton.locator('[data-slot="leadingIcon"].animate-spin')
+
+    await expect(passwordInput).toBeVisible()
+    await expect(continueButton).toBeVisible()
+    await expect(continueButton).toBeDisabled()
+    await expect(loadingIcon).toHaveCount(0)
+    await page.waitForTimeout(250)
+    expect(sensitiveRequests).toEqual([])
+
+    await passwordInput.fill('DefinitelyWrong-123!')
+    await expect(continueButton).toBeEnabled()
+    await expect(loadingIcon).toHaveCount(0)
+    expect(sensitiveRequests).toEqual([])
+
+    const wrongPasswordResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/bff/auth/2fa/sensitive/password'
+      && response.request().method() === 'POST',
+    )
+    await continueButton.click()
+    await expect.poll(() => sensitiveRequests).toEqual(['start'])
+    await expect(loadingIcon).toHaveCount(1)
+    releaseFirstStart()
+
+    const wrongPassword = await wrongPasswordResponse
+    expect(wrongPassword.ok()).toBe(false)
+    await expect.poll(() => sensitiveRequests).toEqual(['start', 'password'])
+    await expect(dialog.getByRole('alert')).toBeVisible()
+    await expect(loadingIcon).toHaveCount(0)
+
+    await passwordInput.fill(password)
+    await expect(continueButton).toBeEnabled()
+    await expect(loadingIcon).toHaveCount(0)
+
+    const correctPasswordResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/bff/auth/2fa/sensitive/password'
+      && response.request().method() === 'POST',
+    )
+    const managementPage = page.waitForURL(/\/profile\/authentication\/two-factor/)
+    await continueButton.click()
+
+    const correctPassword = await correctPasswordResponse
+    expect(correctPassword.ok()).toBe(true)
+    await managementPage
+    expect(sensitiveRequests).toEqual(['start', 'password', 'password'])
+
+    const endAccess = await post('/api/bff/auth/2fa/sensitive/access/end', {})
+    expect(endAccess.status, endAccess.text).toBe(200)
+
+    page.off('request', captureSensitiveRequest)
+    await page.unroute('**/api/bff/auth/2fa/sensitive/start')
   })
 
   test('TOTP enrollment, challenge, recovery-code use, and recovery-code replay denial', async () => {
@@ -249,6 +347,8 @@ test.describe.serial('local essential auth profile', () => {
     expect(authorizationUrl.searchParams.get('code_challenge')).toBeTruthy()
     expect(authorizationUrl.searchParams.get('nonce')).toBeTruthy()
     expect(authorizationUrl.searchParams.get('state')).toBeTruthy()
+    const requestedScopes = authorizationUrl.searchParams.get('scope')?.split(/\s+/) ?? []
+    expect(requestedScopes).toEqual(expect.arrayContaining(['openid', 'email', 'profile']))
     expect(authorizationUrl.searchParams.has('client_secret')).toBe(false)
 
     const oauthEnroll = await post('/api/bff/auth/2fa/enroll')

@@ -155,6 +155,7 @@ expected_api_tables() {
         _sqlx_migrations \
         auth_challenges \
         email_change_tokens \
+        email_outbox \
         email_verification_tokens \
         oauth_accounts \
         oauth_states \
@@ -163,7 +164,9 @@ expected_api_tables() {
         password_reset_tokens \
         recovery_codes \
         refresh_tokens \
+        registration_work \
         security_events \
+        sensitive_oidc_reauth_transactions \
         sensitive_reauth_challenges \
         sessions \
         two_factor_pending \
@@ -181,7 +184,9 @@ expected_api_indexes() {
         email_change_tokens_lookup_idx \
         email_change_tokens_token_hash_idx \
         email_change_tokens_user_id_idx \
+        email_outbox_claim_idx \
         email_verification_tokens_lookup_idx \
+        email_verification_tokens_user_generation_key \
         email_verification_tokens_user_id_idx \
         idx_reservations_user_id \
         oauth_states_state_hash_idx \
@@ -192,12 +197,19 @@ expected_api_indexes() {
         recovery_codes_user_id_idx \
         refresh_tokens_session_id_idx \
         refresh_tokens_token_family_id_idx \
+        registration_work_claim_idx \
+        registration_work_expiry_idx \
+        registration_work_parent_idx \
         security_events_created_at_idx \
         security_events_session_id_idx \
         security_events_user_id_idx \
+        sensitive_oidc_reauth_transactions_account_idx \
+        sensitive_oidc_reauth_transactions_active_idx \
+        sensitive_reauth_challenges_access_visit_generic_idx \
         sensitive_reauth_challenges_access_visit_idx \
         sensitive_reauth_challenges_active_idx \
         sensitive_reauth_challenges_password_update_idx \
+        sensitive_reauth_challenges_proof_source_generic_idx \
         sensitive_reauth_challenges_proof_source_idx \
         sensitive_reauth_challenges_session_idx \
         sessions_user_id_idx
@@ -586,10 +598,10 @@ assert_zero_application_rows() {
 assert_api_catalog() {
     assert_equal 'API pgcrypto extension count' 1 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
-    assert_equal 'API foreign-key constraint count' 17 \
+    assert_equal 'API foreign-key constraint count' 27 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
-    assert_equal 'API required name/OAuth column count' 5 \
-        "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'users' AND column_name IN ('name','first_name','last_name')) OR (table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted')))")"
+    assert_equal 'API required security/schema column count' 7 \
+        "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND (table_name = 'users' AND column_name IN ('name','first_name','last_name','email_verification_generation') OR table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted') OR table_name = 'email_verification_tokens' AND column_name = 'generation')")"
 }
 
 assert_web_catalog() {
@@ -621,7 +633,7 @@ assert_fresh_catalog() {
     local expected_tables history_table history_count
 
     if [[ "$kind" == api ]]; then
-        expected_tables=16
+        expected_tables=19
         history_table=_sqlx_migrations
     else
         expected_tables=3
@@ -649,7 +661,7 @@ assert_migrated_catalog() {
         assert_api_catalog
     else
         assert_equal 'Web API/Auth table count' 0 \
-            "$(psql_query web "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename IN ('users','sessions','refresh_tokens','oauth_accounts','security_events','password_reset_tokens','oauth_states','recovery_codes','auth_challenges','two_factor_pending','email_change_tokens','email_verification_tokens','password_reset_cycles','password_reset_delivery_reservations','_sqlx_migrations')")"
+            "$(psql_query web "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename IN ('users','sessions','refresh_tokens','oauth_accounts','security_events','password_reset_tokens','oauth_states','recovery_codes','auth_challenges','two_factor_pending','email_change_tokens','email_verification_tokens','password_reset_cycles','password_reset_delivery_reservations','email_outbox','registration_work','_sqlx_migrations')")"
         assert_web_catalog
     fi
 

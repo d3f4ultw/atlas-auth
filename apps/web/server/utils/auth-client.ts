@@ -14,12 +14,20 @@ export enum AuthErrorCode {
   CHALLENGE_INVALID = 'CHALLENGE_INVALID',
   TWO_FACTOR_VISIT_REQUIRED = 'TWO_FACTOR_VISIT_REQUIRED',
   PASSWORD_UPDATE_ACCESS_REQUIRED = 'PASSWORD_UPDATE_ACCESS_REQUIRED',
+  PROVIDER_REAUTH_REQUIRED = 'PROVIDER_REAUTH_REQUIRED',
+  PROVIDER_REAUTH_FAILED = 'PROVIDER_REAUTH_FAILED',
+  PROVIDER_IDENTITY_MISMATCH = 'PROVIDER_IDENTITY_MISMATCH',
+  SENSITIVE_TRANSACTION_EXPIRED = 'SENSITIVE_TRANSACTION_EXPIRED',
+  SENSITIVE_ACCESS_DENIED = 'SENSITIVE_ACCESS_DENIED',
   NETWORK_ERROR = 'NETWORK_ERROR',
   RATE_LIMITED = 'RATE_LIMITED',
   RESEND_COOLDOWN = 'RESEND_COOLDOWN',
   RESEND_LIMIT_REACHED = 'RESEND_LIMIT_REACHED',
   ACCOUNT_RESEND_LIMIT_REACHED = 'ACCOUNT_RESEND_LIMIT_REACHED',
-  SERVER_ERROR = 'SERVER_ERROR',
+  // Keep the internal AuthServer namespace distinct from BffErrorCode.SERVER_ERROR.
+  // Several routes intentionally pass through genuine BFF errors before mapping
+  // AuthServer failures; a shared wire value makes those two origins ambiguous.
+  SERVER_ERROR = 'AUTH_SERVER_ERROR',
 }
 
 export interface AuthServerResponse<T> {
@@ -76,6 +84,21 @@ export function extractErrorCode(response: AuthServerResponse<unknown> | null | 
   }
   if (message.includes('local password is required to confirm access')) {
     return AuthErrorCode.PASSWORD_REQUIRED
+  }
+  if (message.includes('provider reauthentication is required')) {
+    return AuthErrorCode.PROVIDER_REAUTH_REQUIRED
+  }
+  if (message.includes('provider reauthentication failed')) {
+    return AuthErrorCode.PROVIDER_REAUTH_FAILED
+  }
+  if (message.includes('provider identity mismatch')) {
+    return AuthErrorCode.PROVIDER_IDENTITY_MISMATCH
+  }
+  if (message.includes('sensitive reauthentication transaction expired')) {
+    return AuthErrorCode.SENSITIVE_TRANSACTION_EXPIRED
+  }
+  if (message.includes('sensitive access denied')) {
+    return AuthErrorCode.SENSITIVE_ACCESS_DENIED
   }
   if (message.includes('user not found')) {
     return AuthErrorCode.INVALID_CREDENTIALS

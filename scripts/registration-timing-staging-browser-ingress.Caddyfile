@@ -1,0 +1,18 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	log {
+		output discard
+	}
+
+	reverse_proxy timing-web:3001 {
+		header_up CF-Connecting-IP 198.51.100.19
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+		header_up -Forwarded
+		header_up -True-Client-IP
+	}
+}

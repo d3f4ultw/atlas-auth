@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+  echo "usage: $0 record <image-ref> <fingerprint> <label-key>" >&2
+  echo "       $0 verify <service> <container> <expected-image-id> <fingerprint> <label-key>" >&2
+}
+
+is_image_id() {
+  [[ "${1:-}" =~ ^([0-9a-f]{64}|sha256:[0-9a-f]{64})$ ]]
+}
+
+is_fingerprint() {
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]]
+}
+
+inspect_image_id() {
+  local image_ref="$1"
+  local image_id
+
+  if ! image_id="$(podman image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null)"; then
+    echo "Unable to inspect expected image: $image_ref" >&2
+    return 1
+  fi
+
+  if ! is_image_id "$image_id"; then
+    echo "Expected image has a missing or malformed immutable ID: $image_ref" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$image_id"
+}
+
+inspect_label() {
+  local image_ref="$1"
+  local label_key="$2"
+  local inspect_format
+
+  printf -v inspect_format '{{ index .Config.Labels "%s" }}' "$label_key"
+  podman image inspect --format "$inspect_format" "$image_ref" 2>/dev/null || true
+}
+
+record_expected_image() {
+  local image_ref="$1"
+  local fingerprint="$2"
+  local label_key="$3"
+  local image_id image_fingerprint
+
+  if ! is_fingerprint "$fingerprint"; then
+    echo "Expected source fingerprint is missing or malformed for $image_ref" >&2
+    return 1
+  fi
+
+  image_id="$(inspect_image_id "$image_ref")"
+  image_fingerprint="$(inspect_label "$image_ref" "$label_key")"
+
+  if [[ "$image_fingerprint" != "$fingerprint" ]]; then
+    echo "Built image fingerprint mismatch for $image_ref" >&2
+    echo "  expected source fingerprint: $fingerprint" >&2
+    echo "  image source fingerprint: ${image_fingerprint:-<missing>}" >&2
+    return 1
+  fi
+
+  printf '%s\n' "$image_id"
+}
+
+verify_runtime_image() {
+  local service="$1"
+  local container_name="$2"
+  local expected_image_id="$3"
+  local expected_fingerprint="$4"
+  local label_key="$5"
+  local running_image_id running_fingerprint
+
+  if ! is_image_id "$expected_image_id"; then
+    echo "Runtime parity cannot verify $service: expected image ID is malformed" >&2
+    echo "  expected image ID: ${expected_image_id:-<missing>}" >&2
+    echo "  running image ID: <not inspected>" >&2
+    return 1
+  fi
+
+  if ! is_fingerprint "$expected_fingerprint"; then
+    echo "Runtime parity cannot verify $service: expected source fingerprint is malformed" >&2
+    echo "  expected image ID: $expected_image_id" >&2
+    echo "  running image ID: <not inspected>" >&2
+    echo "  expected source fingerprint: ${expected_fingerprint:-<missing>}" >&2
+    return 1
+  fi
+
+  if ! running_image_id="$(podman container inspect --format '{{.Image}}' "$container_name" 2>/dev/null)"; then
+    echo "Runtime parity failed for $service: container inspection failed" >&2
+    echo "  expected image ID: $expected_image_id" >&2
+    echo "  running image ID: <not inspected>" >&2
+    return 1
+  fi
+
+  if ! is_image_id "$running_image_id"; then
+    echo "Runtime parity failed for $service: running image ID is malformed" >&2
+    echo "  expected image ID: $expected_image_id" >&2
+    echo "  running image ID: ${running_image_id:-<missing>}" >&2
+    return 1
+  fi
+
+  running_fingerprint="$(inspect_label "$running_image_id" "$label_key")"
+
+  if [[ "$running_image_id" != "$expected_image_id" || "$running_fingerprint" != "$expected_fingerprint" ]]; then
+    echo "Runtime parity failed for $service" >&2
+    echo "  expected image ID: $expected_image_id" >&2
+    echo "  running image ID: $running_image_id" >&2
+    echo "  expected source fingerprint: $expected_fingerprint" >&2
+    echo "  running source fingerprint: ${running_fingerprint:-<missing>}" >&2
+    return 1
+  fi
+
+  echo "Runtime parity verified for $service: image ID $running_image_id" >&2
+}
+
+case "${1:-}" in
+  record)
+    [[ "$#" -eq 4 ]] || { usage; exit 2; }
+    record_expected_image "$2" "$3" "$4"
+    ;;
+  verify)
+    [[ "$#" -eq 6 ]] || { usage; exit 2; }
+    verify_runtime_image "$2" "$3" "$4" "$5" "$6"
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

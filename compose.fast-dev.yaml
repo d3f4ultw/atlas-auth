@@ -1,0 +1,112 @@
+# Fast development services only. Production services are deliberately not
+# represented here. Both services use the approved production environment
+# files; the environment block contains only development process/topology
+# overrides.
+services:
+  atlas-auth-web-dev:
+    container_name: atlas-auth-web-dev
+    image: localhost/atlas-auth-web-dev:toolchain
+    build:
+      context: .
+      dockerfile: Containerfile.web.development
+    env_file:
+      - .env.web.production
+    working_dir: /workspace
+    command: ["pnpm", "--filter", "web", "dev", "--host", "0.0.0.0", "--port", "3001"]
+    environment:
+      NODE_ENV: development
+      HOST: 0.0.0.0
+      PORT: "3001"
+      NITRO_HOST: 0.0.0.0
+      NITRO_PORT: "3001"
+      NUXT_HOST: 0.0.0.0
+      NUXT_PORT: "3001"
+      NUXT_AUTH_SERVER_BASE_URL: http://api-dev:3000
+      NUXT_TRUSTED_INGRESS_CIDRS: 10.99.0.0/24
+      ATLAS_PUBLIC_DEV_HMR: "true"
+    ports:
+      - "127.0.0.1:3101:3001"
+    volumes:
+      - ".:/workspace:Z"
+      - atlas-auth-web-dev-pnpm-store:/pnpm/store
+      - atlas-auth-web-dev-node-modules:/workspace/node_modules
+      - atlas-auth-web-dev-app-node-modules:/workspace/apps/web/node_modules
+    depends_on:
+      atlas-auth-api-dev:
+        condition: service_healthy
+    networks:
+      atlas-auth-dev-network:
+        aliases:
+          - web-dev
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3001/api/health')
+          .then(r => process.exit(r.ok ? 0 : 1))
+          .catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  atlas-auth-api-dev:
+    container_name: atlas-auth-api-dev
+    image: localhost/atlas-auth-api-dev:toolchain
+    build:
+      context: .
+      dockerfile: Containerfile.api.development
+    env_file:
+      - .env.api.production
+    working_dir: /workspace/apps/api
+    command: ["cargo", "watch", "--poll", "-x", "run --bin api"]
+    environment:
+      APP_ENV: development
+      APP_HOST: 0.0.0.0
+      APP_PORT: "3000"
+      AUTH_TRUSTED_BFF_CIDRS: 10.99.0.0/24
+    expose:
+      - "3000"
+    volumes:
+      - ".:/workspace:Z"
+      - atlas-auth-api-dev-cargo-registry:/usr/local/cargo/registry
+      - atlas-auth-api-dev-cargo-git:/usr/local/cargo/git
+      - atlas-auth-api-dev-target:/workspace/apps/api/target
+    networks:
+      atlas-auth-dev-network:
+        aliases:
+          - api-dev
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl --fail --silent --show-error
+          http://127.0.0.1:3000/api/health >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 45s
+
+networks:
+  atlas-auth-dev-network:
+    name: atlas-auth-dev-network
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.99.0.0/24
+
+volumes:
+  atlas-auth-web-dev-pnpm-store:
+    name: atlas-auth-web-dev-pnpm-store
+  atlas-auth-web-dev-node-modules:
+    name: atlas-auth-web-dev-node-modules
+  atlas-auth-web-dev-app-node-modules:
+    name: atlas-auth-web-dev-app-node-modules
+  atlas-auth-api-dev-cargo-registry:
+    name: atlas-auth-api-dev-cargo-registry
+  atlas-auth-api-dev-cargo-git:
+    name: atlas-auth-api-dev-cargo-git
+  atlas-auth-api-dev-target:
+    name: atlas-auth-api-dev-target

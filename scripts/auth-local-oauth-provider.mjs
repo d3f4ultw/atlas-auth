@@ -120,6 +120,13 @@ const server = createServer(async (request, response) => {
       return
     }
 
+    const isSensitiveConfirmation = redirectUri.includes('/api/bff/auth/2fa/sensitive/google/callback')
+    if (isSensitiveConfirmation
+      && (url.searchParams.get('prompt') !== 'select_account' || url.searchParams.has('login_hint'))) {
+      jsonResponse(response, 400, { error: 'invalid_request' })
+      return
+    }
+
     const code = randomBytes(24).toString('base64url')
     authorizationCodes.set(code, {
       redirectUri,
@@ -192,6 +199,8 @@ const server = createServer(async (request, response) => {
       email: userEmail,
       verified_email: true,
       name: 'Atlas Local OAuth',
+      given_name: 'Atlas',
+      family_name: 'Local OAuth',
     })
     return
   }

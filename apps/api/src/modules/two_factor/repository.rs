@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::{Executor, PgPool};
+use sqlx::{Executor, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
@@ -55,6 +55,9 @@ pub struct SensitiveReauthChallengeRow {
     pub password_required: bool,
     pub password_verified_at: Option<DateTime<Utc>>,
     pub password_proof_source_challenge_id: Option<Uuid>,
+    pub proof_method: String,
+    pub proof_verified_at: Option<DateTime<Utc>>,
+    pub proof_source_challenge_id: Option<Uuid>,
     pub expires_at: DateTime<Utc>,
     pub visit_expires_at: Option<DateTime<Utc>>,
     pub access_granted_at: Option<DateTime<Utc>>,
@@ -241,10 +244,7 @@ where
 
 /// Delete every recovery code belonging to a user (used when TOTP is disabled
 /// or codes are regenerated).
-pub async fn delete_recovery_codes_for_user<'c, E>(
-    executor: E,
-    user_id: Uuid,
-) -> AppResult<()>
+pub async fn delete_recovery_codes_for_user<'c, E>(executor: E, user_id: Uuid) -> AppResult<()>
 where
     E: Executor<'c, Database = sqlx::Postgres>,
 {
@@ -446,6 +446,9 @@ pub async fn create_sensitive_reauth_challenge<'c, E>(
     password_required: bool,
     password_verified_at: Option<DateTime<Utc>>,
     password_proof_source_challenge_id: Option<Uuid>,
+    proof_method: &str,
+    proof_verified_at: Option<DateTime<Utc>>,
+    proof_source_challenge_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
 ) -> AppResult<Uuid>
 where
@@ -454,8 +457,9 @@ where
     sqlx::query_scalar(
         "INSERT INTO sensitive_reauth_challenges \
          (user_id, session_id, action, password_required, password_verified_at, \
-          password_proof_source_challenge_id, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+          password_proof_source_challenge_id, proof_method, proof_verified_at, \
+          proof_source_challenge_id, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
     )
     .bind(user_id)
     .bind(session_id)
@@ -463,8 +467,46 @@ where
     .bind(password_required)
     .bind(password_verified_at)
     .bind(password_proof_source_challenge_id)
+    .bind(proof_method)
+    .bind(proof_verified_at)
+    .bind(proof_source_challenge_id)
     .bind(expires_at)
     .fetch_one(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Create the active management visit after a successful sensitive Google
+/// OIDC proof. The action and proof method are fixed in this helper; callers
+/// cannot turn provider proof into another sensitive capability.
+pub async fn create_google_oidc_access_grant(
+    executor: &mut PgConnection,
+    user_id: Uuid,
+    session_id: Uuid,
+    proof_verified_at: DateTime<Utc>,
+    visit_expires_at: DateTime<Utc>,
+) -> AppResult<Uuid> {
+    invalidate_sensitive_reauth_challenges(
+        &mut *executor,
+        user_id,
+        session_id,
+        "access_two_factor_management",
+    )
+    .await?;
+
+    sqlx::query_scalar(
+        "INSERT INTO sensitive_reauth_challenges \
+         (user_id, session_id, action, password_required, password_verified_at, \
+          password_proof_source_challenge_id, proof_method, proof_verified_at, \
+          proof_source_challenge_id, expires_at, visit_expires_at) \
+         VALUES ($1, $2, 'access_two_factor_management', FALSE, NULL, NULL, \
+                 'google_oidc', $3, NULL, $4, $4) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(session_id)
+    .bind(proof_verified_at)
+    .bind(visit_expires_at)
+    .fetch_one(&mut *executor)
     .await
     .map_err(AppError::from)
 }
@@ -530,7 +572,8 @@ where
 {
     sqlx::query_as::<_, SensitiveReauthChallengeRow>(
         "SELECT id, user_id, session_id, action, password_required, \
-                password_verified_at, password_proof_source_challenge_id, expires_at, \
+                password_verified_at, password_proof_source_challenge_id, proof_method, \
+                proof_verified_at, proof_source_challenge_id, expires_at, \
                 visit_expires_at, access_granted_at, factor_recovery_code_id, used_at, \
                 failed_attempts, created_at \
          FROM sensitive_reauth_challenges \
@@ -561,7 +604,8 @@ where
 {
     sqlx::query_as::<_, SensitiveReauthChallengeRow>(
         "SELECT id, user_id, session_id, action, password_required, \
-                password_verified_at, password_proof_source_challenge_id, expires_at, \
+                password_verified_at, password_proof_source_challenge_id, proof_method, \
+                proof_verified_at, proof_source_challenge_id, expires_at, \
                 visit_expires_at, access_granted_at, factor_recovery_code_id, used_at, \
                 failed_attempts, created_at \
          FROM sensitive_reauth_challenges \
@@ -590,13 +634,15 @@ where
 {
     sqlx::query_as::<_, SensitiveReauthChallengeRow>(
         "SELECT id, user_id, session_id, action, password_required, \
-                password_verified_at, password_proof_source_challenge_id, expires_at, \
-                visit_expires_at, access_granted_at, factor_recovery_code_id, used_at, \
-                failed_attempts, created_at \
+                password_verified_at, password_proof_source_challenge_id, proof_method, \
+                proof_verified_at, proof_source_challenge_id, expires_at, \
+         visit_expires_at, access_granted_at, factor_recovery_code_id, used_at, \
+         failed_attempts, created_at \
          FROM sensitive_reauth_challenges \
          WHERE id = $1 AND user_id = $2 AND session_id = $3 \
            AND action = 'access_two_factor_management' \
-           AND password_required = TRUE AND password_verified_at IS NOT NULL \
+           AND proof_method IN ('local_password', 'google_oidc') \
+           AND proof_verified_at IS NOT NULL \
            AND visit_expires_at > NOW() AND used_at IS NULL \
          FOR UPDATE",
     )
@@ -609,7 +655,7 @@ where
 }
 
 /// Check whether the exact current user/session still owns an active,
-/// password-verified Two-Factor management visit. This is intentionally a
+/// proof-verified Two-Factor management visit. This is intentionally a
 /// read-only lookup: route access validation may run more than once during
 /// SSR, hydration, or reload without consuming the visit.
 pub async fn has_active_sensitive_reauth_visit(
@@ -623,8 +669,8 @@ pub async fn has_active_sensitive_reauth_visit(
             SELECT 1 FROM sensitive_reauth_challenges \
             WHERE id = $1 AND user_id = $2 AND session_id = $3 \
               AND action = 'access_two_factor_management' \
-              AND password_required = TRUE \
-              AND password_verified_at IS NOT NULL \
+              AND proof_method IN ('local_password', 'google_oidc') \
+              AND proof_verified_at IS NOT NULL \
               AND visit_expires_at > NOW() AND used_at IS NULL\
         )",
     )
@@ -686,7 +732,8 @@ where
 {
     sqlx::query_as::<_, SensitiveReauthChallengeRow>(
         "SELECT c.id, c.user_id, c.session_id, c.action, c.password_required, \
-                c.password_verified_at, c.password_proof_source_challenge_id, c.expires_at, \
+                c.password_verified_at, c.password_proof_source_challenge_id, c.proof_method, \
+                c.proof_verified_at, c.proof_source_challenge_id, c.expires_at, \
                 c.visit_expires_at, c.access_granted_at, c.factor_recovery_code_id, c.used_at, \
                 c.failed_attempts, c.created_at \
          FROM sensitive_reauth_challenges c \
@@ -802,12 +849,14 @@ where
     let result = sqlx::query(
         "UPDATE sensitive_reauth_challenges \
          SET password_verified_at = NOW(), \
+             proof_verified_at = NOW(), \
              visit_expires_at = CASE \
                  WHEN action = 'access_two_factor_management' THEN $2 \
                  ELSE visit_expires_at \
              END \
          WHERE id = $1 AND used_at IS NULL AND expires_at > NOW() \
-           AND password_required = TRUE AND password_verified_at IS NULL",
+           AND password_required = TRUE AND password_verified_at IS NULL \
+           AND proof_method = 'local_password' AND proof_verified_at IS NULL",
     )
     .bind(challenge_id)
     .bind(visit_expires_at)
@@ -866,10 +915,7 @@ where
     Ok(())
 }
 
-pub async fn mark_sensitive_reauth_used<'c, E>(
-    executor: E,
-    challenge_id: Uuid,
-) -> AppResult<bool>
+pub async fn mark_sensitive_reauth_used<'c, E>(executor: E, challenge_id: Uuid) -> AppResult<bool>
 where
     E: Executor<'c, Database = sqlx::Postgres>,
 {

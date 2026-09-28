@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# The VPS shell currently exports CONTAINER_HOST for an unavailable Podman
+# service socket. Compose invokes this wrapper for every subcommand so the
+# fast-dev stack consistently uses the local rootless engine instead.
+exec podman --remote=false "$@"

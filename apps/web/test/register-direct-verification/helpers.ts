@@ -16,8 +16,7 @@ export interface CookieCall {
 }
 
 interface RegisterResponseFixture {
-  readonly message: string
-  readonly challenge_token?: string
+  readonly continuation_secret: string
 }
 
 interface RegisterCallOptions {
@@ -25,7 +24,7 @@ interface RegisterCallOptions {
 }
 
 export interface RegisterRouteHarnessOptions {
-  readonly challengeCookieName: string
+  readonly registrationCookieName?: string
   readonly requestBody?: Readonly<Record<string, unknown>>
 }
 
@@ -41,6 +40,8 @@ export interface RegisterRouteHarness {
   readonly clearCookies: CookieCall[]
   readonly setCookieHeaders: string[]
   readonly clearCookieHeaders: string[]
+  readonly responseHeaders: Record<string, string>
+  readonly responseStatus: () => number | undefined
   readonly run: () => Promise<unknown>
 }
 
@@ -80,7 +81,7 @@ export function buildRegisterRouteHarness(
   cookieHeader?: string,
   options?: RegisterRouteHarnessOptions,
 ): RegisterRouteHarness {
-  const challengeCookieName = options?.challengeCookieName ?? 'test-product.challenge-token'
+  const registrationCookieName = options?.registrationCookieName ?? '__Host-atlas-registration-continuation'
   const snippet = transpileTs(
     extractFunctionBody(readWebSource('server/api/bff/auth/register.post.ts'), 'async (event) =>'),
   )
@@ -90,6 +91,8 @@ export function buildRegisterRouteHarness(
   const clearCookies: CookieCall[] = []
   const setCookieHeaders: string[] = []
   const clearCookieHeaders: string[] = []
+  const responseHeaders: Record<string, string> = {}
+  let responseStatus: number | undefined
 
   const handler = evaluateSnippet<(target: FakeH3Event) => Promise<unknown>>(snippet, {
     requireOrigin: () => {},
@@ -112,30 +115,20 @@ export function buildRegisterRouteHarness(
       }
       return response
     },
-    setChallengeCookie: (_target: FakeH3Event, token: string) => {
+    setRegistrationContinuationCookie: (_target: FakeH3Event, token: string) => {
       const options = {
         httpOnly: true,
         sameSite: 'lax',
         secure: true,
         path: '/',
-        maxAge: 900,
+        maxAge: 86400,
       } as const
-      const call = { name: challengeCookieName, value: token, options }
+      const call = { name: registrationCookieName, value: token, options }
       setCookies.push(call)
       setCookieHeaders.push(serializeCookie(call.name, call.value, call.options))
     },
-    clearChallengeCookie: (_target: FakeH3Event) => {
-      const options = {
-        httpOnly: true,
-        sameSite: 'lax',
-        secure: true,
-        path: '/',
-        maxAge: 0,
-      } as const
-      const call = { name: challengeCookieName, value: '', options }
-      clearCookies.push(call)
-      clearCookieHeaders.push(serializeCookie(call.name, call.value, call.options))
-    },
+    setResponseStatus: (_target: FakeH3Event, status: number) => { responseStatus = status },
+    setResponseHeader: (_target: FakeH3Event, name: string, value: string) => { responseHeaders[name] = value },
     isRegisterResponse,
     AuthErrorCode: {},
     BffErrorCode: {
@@ -154,6 +147,8 @@ export function buildRegisterRouteHarness(
     clearCookies,
     setCookieHeaders,
     clearCookieHeaders,
+    responseHeaders,
+    responseStatus: () => responseStatus,
     run: () => handler(event),
   }
 }

@@ -64,6 +64,13 @@ export function validateDeployment({
   if (!isRecord(api)) add('rendered Compose configuration must define the api service')
   if (!isRecord(web) || !isRecord(api)) return { errors }
 
+  // `podman-compose config` keeps env_file entries as references instead of
+  // expanding their values. Materialize the two operator-supplied service
+  // env files here, then apply explicit Compose environment entries last so
+  // the validator sees the same precedence as the running containers.
+  web.environment = mergeEffectiveEnvironment(web.environment, webEnvFile)
+  api.environment = mergeEffectiveEnvironment(api.environment, apiEnvFile)
+
   const expectedPort = String(expectedWebPort ?? '').trim()
   if (!/^\d+$/.test(expectedPort) || Number(expectedPort) < 1 || Number(expectedPort) > 65535) {
     add('the expected Web host port is invalid')
@@ -133,6 +140,15 @@ export function validateDeployment({
   }
   for (const key of ['NUXT_SECRET', 'NUXT_WEB_DB_URL', 'NUXT_AUTH_SERVER_BASE_URL', 'NUXT_PUBLIC_WEB_URL', 'AUTH_ORIGIN']) {
     requireValue('web', web, key, add)
+  }
+  requireCookieName('web', web, 'NUXT_AUTH_CHALLENGE_COOKIE_NAME', add)
+  requireCookieName('web', web, 'NUXT_SENSITIVE_REAUTH_COOKIE_NAME', add)
+  const challengeCookieName = textValue(environmentValue(web, 'NUXT_AUTH_CHALLENGE_COOKIE_NAME')).trim()
+  const sensitiveReauthCookieName = textValue(environmentValue(web, 'NUXT_SENSITIVE_REAUTH_COOKIE_NAME')).trim()
+  if (!isUnset(challengeCookieName)
+    && !isUnset(sensitiveReauthCookieName)
+    && challengeCookieName === sensitiveReauthCookieName) {
+    add('web.NUXT_SENSITIVE_REAUTH_COOKIE_NAME must differ from NUXT_AUTH_CHALLENGE_COOKIE_NAME')
   }
 
   const emailProvider = textValue(environmentValue(api, 'EMAIL_PROVIDER'))
@@ -212,6 +228,17 @@ function validateGoogle(api, web, add) {
       add('api.GOOGLE_OAUTH_REDIRECT_URL must exactly match the public Web BFF callback')
     }
   }
+
+  const sensitiveRedirectValue = environmentValue(api, 'GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL')
+  const sensitiveRedirect = parseUrl(sensitiveRedirectValue)
+  if (!sensitiveRedirect || sensitiveRedirect.protocol !== 'https:' || isDevelopmentHostname(sensitiveRedirect.hostname)) {
+    add('api.GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL must be an HTTPS production URL')
+  } else if (webUrl) {
+    const expected = `${webUrl.origin}/api/bff/auth/2fa/sensitive/google/callback`
+    if (sensitiveRedirect.href !== expected) {
+      add('api.GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL must exactly match the public Web BFF callback')
+    }
+  }
 }
 
 function validateTurnstile(api, add) {
@@ -229,6 +256,77 @@ function validateCutover(api, add) {
   if (!value || Number.isNaN(Date.parse(value)) || !/(?:Z|[+-]00:00)$/.test(value)) {
     add('api.EMAIL_VERIFICATION_HEX_CUTOVER_AT must be an RFC3339 UTC timestamp')
   }
+}
+
+function requireCookieName(name, service, key, add) {
+  const value = textValue(environmentValue(service, key)).trim()
+  if (isUnset(value)) {
+    add(`${name}.${key} is required in the effective production environment`)
+    return
+  }
+  if (value.length > 256 || !/^[A-Za-z0-9!#$%&'*+.^_\x60|~-]+$/.test(value)) {
+    add(`${name}.${key} must be a valid HTTP cookie token name`)
+  }
+}
+
+function mergeEffectiveEnvironment(composeEnvironment, envFile) {
+  const fromFile = envFile && fs.existsSync(envFile) ? parseEnvFile(envFile) : {}
+  const explicit = environmentRecord(composeEnvironment)
+  return { ...fromFile, ...explicit }
+}
+
+function environmentRecord(environment) {
+  if (isRecord(environment)) return { ...environment }
+  if (!Array.isArray(environment)) return {}
+
+  const values = {}
+  for (const item of environment) {
+    const text = textValue(item)
+    const separator = text.indexOf('=')
+    if (separator > 0) values[text.slice(0, separator)] = text.slice(separator + 1)
+  }
+  return values
+}
+
+function parseEnvFile(filePath) {
+  const values = {}
+  let source
+  try {
+    source = fs.readFileSync(filePath, 'utf8')
+  }
+  catch {
+    return values
+  }
+
+  for (const rawLine of source.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    if (line.startsWith('export ')) line = line.slice(7).trimStart()
+
+    const separator = line.indexOf('=')
+    if (separator <= 0) continue
+    const key = line.slice(0, separator).trim()
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+
+    let value = line.slice(separator + 1).trim()
+    if (value.startsWith('"') && value.endsWith('"')) {
+      try {
+        value = JSON.parse(value)
+      }
+      catch {
+        value = value.slice(1, -1)
+      }
+    }
+    else if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1).replaceAll("''", "'")
+    }
+    else {
+      value = value.replace(/\s+#.*$/, '').trim()
+    }
+    values[key] = value
+  }
+
+  return values
 }
 
 function requireValue(name, service, key, add) {
@@ -511,8 +609,12 @@ function assignYamlEntry(target, entry, lines, nextIndex, parentIndent) {
     return nextIndex
   }
 
-  if (nextIndex < lines.length && lines[nextIndex].indent > parentIndent) {
-    const [child, index] = parseYamlBlock(lines, nextIndex, lines[nextIndex].indent)
+  const nextLine = lines[nextIndex]
+  const hasIndentlessSequence = nextLine
+    && nextLine.indent === parentIndent
+    && nextLine.content.startsWith('-')
+  if (nextLine && (nextLine.indent > parentIndent || hasIndentlessSequence)) {
+    const [child, index] = parseYamlBlock(lines, nextIndex, hasIndentlessSequence ? parentIndent : nextLine.indent)
     target[entry.key] = child
     return index
   }

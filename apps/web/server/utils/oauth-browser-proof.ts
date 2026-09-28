@@ -20,7 +20,7 @@ export function generateOAuthBrowserProof(): string {
   return randomBytes(32).toString('base64url')
 }
 
-function secureCookieForRequest(event: H3Event): boolean {
+export function secureCookieForRequest(event: H3Event): boolean {
   const config = useRuntimeConfig(event)
   const appEnv = typeof config.appEnv === 'string'
     ? config.appEnv.trim().toLowerCase()
@@ -56,7 +56,7 @@ function secureCookieForRequest(event: H3Event): boolean {
   })
 }
 
-function secureCookieForDeletion(event: H3Event): boolean {
+export function secureCookieForDeletion(event: H3Event): boolean {
   try {
     return secureCookieForRequest(event)
   } catch {

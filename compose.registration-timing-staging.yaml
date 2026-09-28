@@ -1,0 +1,148 @@
+services:
+  timing-auth-db:
+    container_name: atlas-registration-timing-staging-auth-db
+    image: docker.io/library/postgres:16-bookworm
+    labels:
+      atlas.scope: registration-timing-staging
+    environment:
+      POSTGRES_DB: "${TIMING_AUTH_POSTGRES_DB:-atlas_registration_timing}"
+      POSTGRES_USER: "${TIMING_AUTH_POSTGRES_USER:-atlas_timing_staging}"
+      POSTGRES_PASSWORD: "${TIMING_AUTH_POSTGRES_PASSWORD:?Set TIMING_AUTH_POSTGRES_PASSWORD}"
+    volumes:
+      - timing_auth_postgres_data:/var/lib/postgresql/data
+    networks:
+      - timing
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  timing-web-db:
+    container_name: atlas-registration-timing-staging-web-db
+    image: docker.io/library/postgres:16-bookworm
+    labels:
+      atlas.scope: registration-timing-staging
+    environment:
+      POSTGRES_DB: "${TIMING_WEB_POSTGRES_DB:-atlas_registration_timing_web}"
+      POSTGRES_USER: "${TIMING_WEB_POSTGRES_USER:-atlas_timing_web}"
+      POSTGRES_PASSWORD: "${TIMING_WEB_POSTGRES_PASSWORD:?Set TIMING_WEB_POSTGRES_PASSWORD}"
+    volumes:
+      - timing_web_postgres_data:/var/lib/postgresql/data
+      - "./schemas/web/schema.sql:/docker-entrypoint-initdb.d/10-web-schema.sql:ro"
+    networks:
+      - timing
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  timing-api:
+    container_name: atlas-registration-timing-staging-api
+    image: atlas-registration-timing-staging-api:local
+    build:
+      context: .
+      dockerfile: Containerfile.api
+      args:
+        API_SOURCE_FINGERPRINT: "${TIMING_API_SOURCE_FINGERPRINT:?Set TIMING_API_SOURCE_FINGERPRINT}"
+    env_file:
+      - .env.api.production
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "3000"
+      APP_ENV: staging
+      API_SOURCE_FINGERPRINT: "${TIMING_API_SOURCE_FINGERPRINT:?Set TIMING_API_SOURCE_FINGERPRINT}"
+      DATABASE_URL: "postgresql://${TIMING_AUTH_POSTGRES_USER:-atlas_timing_staging}:${TIMING_AUTH_POSTGRES_PASSWORD:?Set TIMING_AUTH_POSTGRES_PASSWORD}@timing-auth-db:5432/${TIMING_AUTH_POSTGRES_DB:-atlas_registration_timing}"
+      CORS_ALLOWED_ORIGINS: "${TIMING_STAGING_WEB_ORIGIN:-http://127.0.0.1:3121}"
+      AUTH_CLIENT_IP_MODE: trusted-header
+      AUTH_TRUSTED_BFF_CIDRS: 10.89.3.0/24
+      GOOGLE_OAUTH_ENABLED: "false"
+      GOOGLE_CLIENT_ID: ""
+      GOOGLE_CLIENT_SECRET: ""
+      GOOGLE_OAUTH_REDIRECT_URL: ""
+      GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL: ""
+      REDIS_ENABLED: "false"
+      TURNSTILE_ENABLED: "false"
+      OPENAPI_ENABLED: "false"
+      OPENAPI_SWAGGER_UI_ENABLED: "false"
+      EMAIL_PROVIDER: smtp
+      EMAIL_OUTBOX_ENCRYPTION_KEY: "${TIMING_EMAIL_OUTBOX_ENCRYPTION_KEY:?Set TIMING_EMAIL_OUTBOX_ENCRYPTION_KEY to a unique 64-character hex key}"
+    expose:
+      - "3000"
+    depends_on:
+      timing-auth-db:
+        condition: service_healthy
+    networks:
+      - timing
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl --fail --silent --show-error http://127.0.0.1:3000/api/health >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  timing-web:
+    container_name: atlas-registration-timing-staging-web
+    image: atlas-registration-timing-staging-web:local
+    build:
+      context: .
+      dockerfile: Containerfile.web
+      args:
+        WEB_SOURCE_FINGERPRINT: "${TIMING_WEB_SOURCE_FINGERPRINT:?Set TIMING_WEB_SOURCE_FINGERPRINT}"
+    env_file:
+      - .env.web.production
+    environment:
+      APP_ENV: staging
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3001"
+      NITRO_HOST: 0.0.0.0
+      NITRO_PORT: "3001"
+      AUTH_ORIGIN: "${TIMING_STAGING_WEB_ORIGIN:-http://127.0.0.1:3121}/api/auth"
+      NUXT_PUBLIC_WEB_URL: "${TIMING_STAGING_WEB_ORIGIN:-http://127.0.0.1:3121}"
+      NUXT_AUTH_SERVER_BASE_URL: http://timing-api:3000
+      NUXT_WEB_DB_URL: "postgresql://${TIMING_WEB_POSTGRES_USER:-atlas_timing_web}:${TIMING_WEB_POSTGRES_PASSWORD:?Set TIMING_WEB_POSTGRES_PASSWORD}@timing-web-db:5432/${TIMING_WEB_POSTGRES_DB:-atlas_registration_timing_web}"
+      NUXT_SECRET: "${TIMING_STAGING_NUXT_SECRET:?Set TIMING_STAGING_NUXT_SECRET}"
+      NUXT_CLIENT_IP_MODE: trusted-header
+      NUXT_TRUSTED_INGRESS_CIDRS: 10.89.3.0/24
+      NUXT_PUBLIC_TURNSTILE_SITE_KEY: ""
+      NUXT_AUTH_CHALLENGE_COOKIE_NAME: atlas-registration-timing.challenge-token
+    ports:
+      - "127.0.0.1:${TIMING_STAGING_WEB_PORT:-3121}:3001"
+    depends_on:
+      timing-api:
+        condition: service_healthy
+      timing-web-db:
+        condition: service_healthy
+    networks:
+      - timing
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:3001/api/health')
+          .then(r => process.exit(r.ok ? 0 : 1))
+          .catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+networks:
+  timing:
+    name: atlas-registration-timing-staging-network
+
+volumes:
+  timing_auth_postgres_data:
+    name: atlas-registration-timing-staging-auth-postgres-data
+  timing_web_postgres_data:
+    name: atlas-registration-timing-staging-web-postgres-data

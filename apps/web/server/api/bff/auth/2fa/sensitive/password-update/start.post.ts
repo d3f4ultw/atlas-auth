@@ -55,11 +55,12 @@ export default defineEventHandler(async (event) => {
       }),
     )
 
-    if (data.step !== 'factor') {
+    const challengeId = data.challenge_id
+    if (data.step !== 'factor' || !challengeId) {
       return sendBffError(event, BffErrorCode.SERVER_ERROR, 503)
     }
 
-    setPasswordUpdateAccessCookie(event, data.challenge_id, 'pending')
+    setPasswordUpdateAccessCookie(event, challengeId, 'pending')
     return { step: data.step }
   } catch (error) {
     const statusMessage = getH3ErrorMessage(error)

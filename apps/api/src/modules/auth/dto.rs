@@ -155,11 +155,9 @@ pub struct LogoutOthersResponse {
     pub revoked_count: usize,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct RegisterResponse {
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub challenge_token: Option<Uuid>,
+    pub continuation_secret: String,
 }
 
 #[cfg(test)]
@@ -167,21 +165,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_response_omits_absent_challenge_token() {
+    fn register_response_contains_only_the_fixed_format_internal_secret() {
         let response = RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated."
-                .to_string(),
-            challenge_token: None,
+            continuation_secret: "a".repeat(64),
         };
-
         let json = serde_json::to_value(response).unwrap();
-
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "message": "If this email can be registered, the next steps have been initiated."
-            })
-        );
+        assert_eq!(json.as_object().unwrap().len(), 1);
+        assert_eq!(json["continuation_secret"].as_str().unwrap().len(), 64);
     }
 
     #[test]

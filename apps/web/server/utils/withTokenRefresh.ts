@@ -1,6 +1,5 @@
 import { createError, type H3Event } from 'h3'
-import { AuthErrorCode } from './auth-client'
-import { callAuthServer } from './auth-client'
+import { AuthErrorCode, callAuthServer } from './auth-client'
 import { clearBffSession, type AuthJwtUser, type AuthSession } from './authserver'
 import { finalizeBffSession } from './bff-session-finalization'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
@@ -34,6 +33,7 @@ export async function withTokenRefresh<T>(
   event: H3Event,
   session: AuthSession,
   operation: (token: string) => Promise<T>,
+  options: TokenRefreshOptions = {},
 ): Promise<T> {
   try {
     return await operation(session.accessToken)
@@ -51,12 +51,17 @@ export async function withTokenRefresh<T>(
 
     // Access token expired — attempt a silent refresh.
     if (statusMessage === AuthErrorCode.ACCESS_TOKEN_EXPIRED) {
+      options.onRefresh?.()
       return refreshAndRetry(event, session, operation)
     }
 
     // Other errors (network, server, validation) — rethrow without clearing.
     throw err
   }
+}
+
+export interface TokenRefreshOptions {
+  readonly onRefresh?: () => void
 }
 
 async function refreshAndRetry<T>(
@@ -75,7 +80,6 @@ async function refreshAndRetry<T>(
 
   // Refresh failed — classify the error to decide whether to clear the cookie.
   const statusMessage = getH3ErrorMessage(refreshError)
-
   if (
     statusMessage === AuthErrorCode.REFRESH_TOKEN_EXPIRED ||
     statusMessage === AuthErrorCode.REFRESH_REUSE_DETECTED ||

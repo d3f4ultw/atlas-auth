@@ -237,6 +237,21 @@ export function extractBffErrorCodes(): Record<string, string> {
   return entries
 }
 
+/** Parses the real AuthErrorCode enum values out of auth-client.ts. */
+export function extractAuthErrorCodes(): Record<string, string> {
+  const source = readWebSource('server/utils/auth-client.ts')
+  const enumMatch = /export enum AuthErrorCode\s*\{([\s\S]*?)\}/.exec(source)
+  const body = enumMatch?.[1]
+  if (!body) throw new Error('AuthErrorCode enum not found in auth-client.ts')
+  const entries: Record<string, string> = {}
+  for (const match of body.matchAll(/(\w+)\s*=\s*'([^']+)'/g)) {
+    const key = match[1]
+    const value = match[2]
+    if (key && value) entries[key] = value
+  }
+  return entries
+}
+
 function getH3ErrorMessageStub(err: unknown): string | undefined {
   if (typeof err === 'object' && err !== null && 'statusMessage' in err) {
     return typeof err.statusMessage === 'string' ? err.statusMessage : undefined
@@ -251,9 +266,21 @@ function getH3ErrorMessageStub(err: unknown): string | undefined {
  */
 export function buildLogoutHandler(stubs: LogoutHandlerStubs): (event: FakeH3Event) => Promise<unknown> {
   const snippet = transpileTs(extractFunctionBody(readWebSource('server/api/bff/auth/logout.post.ts'), 'async (event) =>'))
+  const bffErrorCodes = extractBffErrorCodes()
+  const authErrorCodes = extractAuthErrorCodes()
   return evaluateSnippet<(event: FakeH3Event) => Promise<unknown>>(snippet, {
     ...stubs,
     getH3ErrorMessage: getH3ErrorMessageStub,
-    BffErrorCode: extractBffErrorCodes(),
+    AuthErrorCode: authErrorCodes,
+    BffErrorCode: bffErrorCodes,
+    mapAuthErrorToBff: (code: string) => {
+      if (code === authErrorCodes.SERVER_ERROR) {
+        return { bffCode: bffErrorCodes.UPSTREAM_AUTH_ERROR, status: 503 }
+      }
+      return { bffCode: bffErrorCodes.SERVER_ERROR, status: 500 }
+    },
+    sendBffError: (_target: FakeH3Event, code: string, status = 400): never => {
+      throw Object.assign(new Error(code), { statusCode: status, statusMessage: code })
+    },
   })
 }

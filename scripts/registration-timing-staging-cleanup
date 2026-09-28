@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Staging-only cleanup for registration timing accounts. Database targets are
+# fixed and must carry the dedicated staging scope label.
+readonly AUTH_CONTAINER="atlas-registration-timing-staging-auth-db"
+readonly WEB_CONTAINER="atlas-registration-timing-staging-web-db"
+readonly AUTH_DB="${TIMING_AUTH_POSTGRES_DB:-atlas_registration_timing}"
+readonly AUTH_USER="${TIMING_AUTH_POSTGRES_USER:-atlas_timing_staging}"
+readonly WEB_DB="${TIMING_WEB_POSTGRES_DB:-atlas_registration_timing_web}"
+readonly WEB_USER="${TIMING_WEB_POSTGRES_USER:-atlas_timing_web}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  TIMING_TEST_ALIAS_LOCAL_PREFIX=atlas-timing+ \
+  TIMING_TEST_ALIAS_DOMAIN=approved.example \
+  scripts/registration-timing-staging-cleanup [--apply]
+
+  TIMING_TEST_CLEANUP_EMAIL=kores61382+atlas-existing@gmail.com \
+  scripts/registration-timing-staging-cleanup [--apply|--assert-empty|--assert-present]
+
+  TIMING_TEST_CLEANUP_EMAIL=kores61382+atlas-timing@gmail.com \
+  TIMING_TEST_CLEANUP_CONTINUATION_HASH=<64 lowercase hex chars> \
+  scripts/registration-timing-staging-cleanup [--apply-continuation|--assert-continuation-empty]
+
+Exact-email mode accepts only the three operator-approved staging addresses.
+Continuation mode accepts only the two approved aliases, and deletes only rows
+matching the supplied opaque continuation hash (plus its resend work rows).
+Deletion requires --apply and ATLAS_TIMING_CLEANUP_CONFIRM=staging-only.
+EOF
+}
+
+apply=false
+assert_empty=false
+assert_present=false
+apply_continuation=false
+assert_continuation_empty=false
+case "${1:-}" in
+  "") ;;
+  --apply) apply=true ;;
+  --assert-empty) assert_empty=true ;;
+  --assert-present) assert_present=true ;;
+  --apply-continuation) apply_continuation=true ;;
+  --assert-continuation-empty) assert_continuation_empty=true ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+prefix="${TIMING_TEST_ALIAS_LOCAL_PREFIX:-}"
+domain="${TIMING_TEST_ALIAS_DOMAIN:-}"
+exact_email="${TIMING_TEST_CLEANUP_EMAIL:-}"
+continuation_hash="${TIMING_TEST_CLEANUP_CONTINUATION_HASH:-}"
+
+if [[ "$apply_continuation" == true || "$assert_continuation_empty" == true ]]; then
+  case "$exact_email" in
+    kores61382+atlas-existing@gmail.com|kores61382+atlas-timing@gmail.com) ;;
+    *) echo "continuation cleanup requires an exact approved test alias" >&2; exit 2 ;;
+  esac
+  if [[ ! "$continuation_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "continuation cleanup requires a 64-character lowercase SHA-256 hash" >&2
+    exit 2
+  fi
+  if [[ -n "$prefix" || -n "$domain" ]]; then
+    echo "continuation cleanup does not accept alias-prefix mode" >&2
+    exit 2
+  fi
+fi
+
+if [[ -n "$exact_email" ]]; then
+  case "$exact_email" in
+    kores61382@gmail.com|kores61382+atlas-existing@gmail.com|kores61382+atlas-timing@gmail.com) ;;
+    *) echo "exact cleanup email is not in the approved staging allowlist" >&2; exit 2 ;;
+  esac
+  if [[ -n "$prefix" || -n "$domain" ]]; then
+    echo "use exact-email mode or alias-prefix mode, not both" >&2
+    exit 2
+  fi
+  MATCH_SQL="lower(email) = lower('${exact_email}')"
+else
+  if [[ -z "$prefix" || -z "$domain" ]]; then
+    echo "set the approved exact email or both alias-prefix variables" >&2
+    exit 2
+  fi
+  if [[ "$prefix" != atlas-timing+* || "$prefix" =~ [^A-Za-z0-9+._-] ]]; then
+    echo "alias prefix must start with atlas-timing+ and contain no SQL/wildcard characters" >&2
+    exit 2
+  fi
+  if [[ ! "$domain" =~ ^[a-z0-9.-]+$ ]]; then
+    echo "alias domain must contain only lowercase DNS characters" >&2
+    exit 2
+  fi
+  MATCH_SQL="split_part(lower(email), '@', 1) LIKE lower('${prefix}') || '%' AND split_part(lower(email), '@', 2) = lower('${domain}')"
+fi
+
+if [[ ( "$assert_empty" == true || "$assert_present" == true ) && -z "$exact_email" ]]; then
+  echo "assertion modes are available only for an exact allowlisted email" >&2
+  exit 2
+fi
+if [[ "$assert_empty" == true && "$assert_present" == true ]]; then
+  echo "select only one exact-email assertion mode" >&2
+  exit 2
+fi
+
+require_staging_container() {
+  local container="$1"
+  local scope
+  scope="$(podman inspect "$container" --format '{{ index .Config.Labels "atlas.scope" }}' 2>/dev/null || true)"
+  if [[ "$scope" != "registration-timing-staging" ]]; then
+    echo "refusing container without the registration-timing-staging label: $container" >&2
+    exit 1
+  fi
+}
+
+require_staging_container "$AUTH_CONTAINER"
+require_staging_container "$WEB_CONTAINER"
+
+if [[ "$assert_continuation_empty" == true ]]; then
+  matching_work="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "SELECT count(*) FROM public.registration_work WHERE continuation_hash = '${continuation_hash}' OR parent_continuation_hash = '${continuation_hash}';")"
+  if [[ "$matching_work" != 0 ]]; then
+    echo "expected no staging continuation work for the supplied hash; found ${matching_work}" >&2
+    exit 1
+  fi
+  echo "Verified no registration or resend work remains for the supplied staging continuation."
+  exit 0
+fi
+
+if [[ "$apply_continuation" == true ]]; then
+  if [[ "${ATLAS_TIMING_CLEANUP_CONFIRM:-}" != "staging-only" ]]; then
+    echo "ATLAS_TIMING_CLEANUP_CONFIRM=staging-only is required for --apply-continuation" >&2
+    exit 2
+  fi
+  podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "DELETE FROM public.registration_work WHERE continuation_hash = '${continuation_hash}' OR parent_continuation_hash = '${continuation_hash}';" >/dev/null
+  echo "Removed only matching registration/resend work from the labelled timing staging database."
+  exit 0
+fi
+
+if [[ "$assert_empty" == true ]]; then
+  matching_users="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "SELECT count(*) FROM public.users WHERE ${MATCH_SQL};")"
+  matching_work=0
+  has_registration_work="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "SELECT to_regclass('public.registration_work') IS NOT NULL;")"
+  if [[ "$has_registration_work" == t ]]; then
+    matching_work="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+      -U "$AUTH_USER" -d "$AUTH_DB" \
+      -c "SELECT count(*) FROM public.registration_work WHERE ${MATCH_SQL};")"
+  fi
+  if [[ "$matching_users" != 0 || "$matching_work" != 0 ]]; then
+    echo "expected no matching user or queued registration payload; found users=${matching_users}, work=${matching_work}" >&2
+    exit 1
+  fi
+  echo "Verified no matching user or queued registration payload in the labelled timing staging database."
+  exit 0
+fi
+
+if [[ "$assert_present" == true ]]; then
+  matching_users="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "SELECT count(*) FROM public.users WHERE ${MATCH_SQL};")"
+  if [[ "$matching_users" != 1 ]]; then
+    echo "expected exactly one matching staging user; found ${matching_users}" >&2
+    exit 1
+  fi
+  echo "Verified exactly one matching user in the labelled registration-timing staging database."
+  exit 0
+fi
+
+if [[ -n "$exact_email" ]]; then
+  echo "Staging cleanup preview for exact approved address"
+else
+  echo "Staging cleanup preview for ${prefix}*@${domain}"
+fi
+podman exec -i "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -P pager=off \
+  -U "$AUTH_USER" -d "$AUTH_DB" \
+  -c "SELECT id, email, name, status FROM public.users WHERE ${MATCH_SQL} ORDER BY created_at;"
+
+if [[ "$apply" != true ]]; then
+  echo "Dry run only. Re-run with --apply and ATLAS_TIMING_CLEANUP_CONFIRM=staging-only to delete."
+  exit 0
+fi
+
+if [[ "${ATLAS_TIMING_CLEANUP_CONFIRM:-}" != "staging-only" ]]; then
+  echo "ATLAS_TIMING_CLEANUP_CONFIRM=staging-only is required for --apply" >&2
+  exit 2
+fi
+
+has_registration_work="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+  -U "$AUTH_USER" -d "$AUTH_DB" \
+  -c "SELECT to_regclass('public.registration_work') IS NOT NULL;")"
+if [[ "$has_registration_work" == t ]]; then
+  podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+    -U "$AUTH_USER" -d "$AUTH_DB" \
+    -c "DELETE FROM public.registration_work WHERE kind = 'register' AND ${MATCH_SQL};" >/dev/null
+fi
+
+user_ids="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+  -U "$AUTH_USER" -d "$AUTH_DB" \
+  -c "SELECT id FROM public.users WHERE ${MATCH_SQL} ORDER BY created_at;")"
+
+if [[ -z "$user_ids" ]]; then
+  echo "No matching staging users found."
+  exit 0
+fi
+
+user_id_list=""
+separator=""
+while IFS= read -r user_id; do
+  [[ "$user_id" =~ ^[0-9a-fA-F-]{36}$ ]] || {
+    echo "unexpected user id from labelled staging database" >&2
+    exit 1
+  }
+  user_id_list+="${separator}'${user_id}'"
+  separator=","
+done <<< "$user_ids"
+
+session_ids="$(podman exec "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+  -U "$AUTH_USER" -d "$AUTH_DB" \
+  -c "SELECT id FROM public.sessions WHERE user_id IN (${user_id_list}) ORDER BY id;")"
+session_id_list="NULL"
+if [[ -n "$session_ids" ]]; then
+  session_id_list=""
+  separator=""
+  while IFS= read -r session_id; do
+    [[ "$session_id" =~ ^[0-9a-fA-F-]{36}$ ]] || {
+      echo "unexpected session id from labelled staging database" >&2
+      exit 1
+    }
+    session_id_list+="${separator}'${session_id}'"
+    separator=","
+  done <<< "$session_ids"
+fi
+
+while IFS= read -r user_id; do
+  podman exec "$WEB_CONTAINER" psql -X -v ON_ERROR_STOP=1 -P pager=off \
+    -U "$WEB_USER" -d "$WEB_DB" \
+    -c "DELETE FROM public.app_user_profiles WHERE auth_user_id = '${user_id}'; DELETE FROM public.user_preferences WHERE auth_user_id = '${user_id}';"
+done <<< "$user_ids"
+
+podman exec -i "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -P pager=off \
+  -U "$AUTH_USER" -d "$AUTH_DB" \
+  <<SQL
+BEGIN;
+CREATE TEMP TABLE timing_cleanup_users ON COMMIT DROP AS
+SELECT id FROM public.users WHERE ${MATCH_SQL};
+DELETE FROM public.security_events WHERE user_id IN (SELECT id FROM timing_cleanup_users);
+DELETE FROM public.users
+WHERE id IN (SELECT id FROM timing_cleanup_users)
+RETURNING id, email;
+COMMIT;
+SQL
+
+remaining_auth="$(podman exec -i "$AUTH_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+  -U "$AUTH_USER" -d "$AUTH_DB" <<SQL
+SELECT 'users', count(*) FROM public.users WHERE id IN (${user_id_list})
+UNION ALL SELECT 'auth_challenges', count(*) FROM public.auth_challenges WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'email_verification_tokens', count(*) FROM public.email_verification_tokens WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'registration_work', count(*) FROM public.registration_work WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'email_outbox', count(*) FROM public.email_outbox WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'email_change_tokens', count(*) FROM public.email_change_tokens WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'password_reset_tokens', count(*) FROM public.password_reset_tokens WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'sessions', count(*) FROM public.sessions WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'refresh_tokens', count(*) FROM public.refresh_tokens WHERE session_id IN (${session_id_list})
+UNION ALL SELECT 'security_events', count(*) FROM public.security_events WHERE user_id IN (${user_id_list}) OR session_id IN (${session_id_list})
+UNION ALL SELECT 'two_factor_pending', count(*) FROM public.two_factor_pending WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'recovery_codes', count(*) FROM public.recovery_codes WHERE user_id IN (${user_id_list})
+UNION ALL SELECT 'sensitive_reauth_challenges', count(*) FROM public.sensitive_reauth_challenges WHERE user_id IN (${user_id_list}) OR session_id IN (${session_id_list});
+SQL
+)"
+remaining_web="$(podman exec "$WEB_CONTAINER" psql -X -v ON_ERROR_STOP=1 -At \
+  -U "$WEB_USER" -d "$WEB_DB" \
+  -c "SELECT 'app_user_profiles', count(*) FROM public.app_user_profiles WHERE auth_user_id IN (${user_id_list}) UNION ALL SELECT 'user_preferences', count(*) FROM public.user_preferences WHERE auth_user_id IN (${user_id_list});")"
+
+if printf '%s\n%s\n' "$remaining_auth" "$remaining_web" \
+  | awk -F'|' 'NF == 2 && $2 ~ /^[0-9]+$/ && ($2 + 0) > 0 { found=1 } END { exit found ? 0 : 1 }'; then
+  echo "cleanup verification failed: related staging records remain" >&2
+  printf '%s\n%s\n' "$remaining_auth" "$remaining_web" >&2
+  exit 1
+fi
+
+echo "Staging cleanup complete; user, challenge, verification-token, session, refresh-token, and web-profile references verified absent."

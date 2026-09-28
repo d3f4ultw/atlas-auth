@@ -8,18 +8,18 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::AppState;
 use crate::common::authz;
 use crate::common::crypto;
-use crate::common::email::OutgoingEmail;
 use crate::common::email::template::{
-    PasswordResetContext, render_password_reset_email, resolve_app_name,
+    render_password_reset_email, resolve_app_name, PasswordResetContext,
 };
+use crate::common::email::OutgoingEmail;
 use crate::common::errors::{AppError, AppResult};
 use crate::common::identity;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::validation;
 use crate::modules::{refresh_tokens, security_events, sessions, users};
+use crate::AppState;
 
 use super::dto::{
     PasswordResetConfirmRequest, PasswordResetMessageResponse, PasswordResetRequestRequest,

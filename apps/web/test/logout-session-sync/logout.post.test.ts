@@ -19,6 +19,7 @@ import {
   cookieHeaderFor,
   createClearBffSessionHarness,
   expectedNextAuthCookies,
+  extractAuthErrorCodes,
   extractBffErrorCodes,
   makeFakeEvent,
   type AuthSessionLike,
@@ -104,6 +105,64 @@ test('logout clears cookies and returns ok even when the AuthServer revoke call 
   // Then: the failure is logged-and-proceed — local cleanup happens and the route returns ok.
   assert.deepEqual(result, { status: 'ok' })
   assert.equal(clearCalls, 1)
+})
+
+test('logout maps AuthServer SERVER_ERROR to UPSTREAM_AUTH_ERROR and still clears local cookies', async () => {
+  // Given: the typed AuthServer failure produced by callAuthServer for an
+  // internal upstream/database error.
+  const authServerError = extractAuthErrorCodes().SERVER_ERROR ?? 'AUTH_SERVER_ERROR'
+  const upstreamCode = extractBffErrorCodes().UPSTREAM_AUTH_ERROR ?? 'UPSTREAM_AUTH_ERROR'
+  let clearCalls = 0
+  const handler = buildLogoutHandler({
+    requireOrigin: () => {},
+    requireSession: () => Promise.resolve(SESSION),
+    callAuthServer: () => Promise.reject(Object.assign(new Error('database detail must stay server-side'), {
+      statusMessage: authServerError,
+      authMessage: 'internal database detail',
+    })),
+    clearBffSession: () => {
+      clearCalls++
+    },
+  })
+
+  // When/Then: the typed upstream error is mapped, cleanup is preserved, and
+  // the browser-facing error contains neither internal message.
+  await assert.rejects(handler(makeFakeEvent()), (err: unknown) => {
+    assert.ok(typeof err === 'object' && err !== null)
+    const h3Error = err as { statusCode?: unknown, statusMessage?: unknown }
+    assert.equal(h3Error.statusCode, 503)
+    assert.equal(h3Error.statusMessage, upstreamCode)
+    assert.equal(JSON.stringify(err).includes('database'), false)
+    return true
+  })
+  assert.equal(clearCalls, 1)
+})
+
+test('logout preserves a genuine BFF SERVER_ERROR and skips cleanup', async () => {
+  // Given: an error already created by the BFF itself, not by AuthServer.
+  const bffServerError = extractBffErrorCodes().SERVER_ERROR ?? 'SERVER_ERROR'
+  let clearCalls = 0
+  const handler = buildLogoutHandler({
+    requireOrigin: () => {},
+    requireSession: () => Promise.resolve(SESSION),
+    callAuthServer: () => Promise.reject(Object.assign(new Error('BFF failure'), {
+      statusMessage: bffServerError,
+      statusCode: 500,
+    })),
+    clearBffSession: () => {
+      clearCalls++
+    },
+  })
+
+  // When/Then: the BFF-owned failure remains untouched.
+  await assert.rejects(handler(makeFakeEvent()), (err: unknown) => {
+    assert.ok(typeof err === 'object' && err !== null)
+    const h3Error = err as { statusCode?: unknown, statusMessage?: unknown }
+    assert.equal(h3Error.statusCode, 500)
+    assert.equal(h3Error.statusMessage, bffServerError)
+    return true
+  })
+  assert.equal(clearCalls, 0)
 })
 
 test('logout rethrows pre-mapped BFF errors without clearing cookies', async () => {

@@ -4,6 +4,8 @@ const UNSAFE_CLIENT_IP_HEADERS = [
   'X-Real-IP',
   'Forwarded',
   'X-Auth-Client-IP',
+  'X-Atlas-Internal-Client-IP',
+  'X-Atlas-Internal-Client-IP-Proof',
 ] as const
 
 export type AuthServerHeaderInput = {

@@ -61,6 +61,7 @@ services:
       GOOGLE_CLIENT_ID: "${DEV_GOOGLE_CLIENT_ID:-}"
       GOOGLE_CLIENT_SECRET: "${DEV_GOOGLE_CLIENT_SECRET:-}"
       GOOGLE_OAUTH_REDIRECT_URL: "${DEV_OAUTH_REDIRECT_URL:-http://localhost:3101/api/bff/auth/oauth/google/callback}"
+      GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL: "${DEV_SENSITIVE_OAUTH_REDIRECT_URL:-http://localhost:3101/api/bff/auth/2fa/sensitive/google/callback}"
       GOOGLE_OIDC_DISCOVERY_URL: "${DEV_GOOGLE_OIDC_DISCOVERY_URL:-http://local-oauth-provider:3900/.well-known/openid-configuration}"
       GOOGLE_OAUTH_USERINFO_URL: "${DEV_GOOGLE_OAUTH_USERINFO_URL:-http://local-oauth-provider:3900/userinfo}"
     ports:

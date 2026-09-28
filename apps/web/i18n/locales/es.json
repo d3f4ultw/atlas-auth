@@ -349,7 +349,9 @@
         },
         "confirmAccess": {
           "title": "Confirma el acceso",
+          "identityTitle": "Confirma tu identidad",
           "description": "Introduce tu contraseña para continuar.",
+          "googleDescription": "Selecciona la cuenta de Google vinculada a Atlas para continuar administrando la autenticación de dos factores.",
           "passwordLabel": "Contraseña",
           "passwordPlaceholder": "La contraseña de tu cuenta",
           "cancel": "Cancelar",
@@ -357,6 +359,11 @@
           "errorTitle": "No se pudo confirmar el acceso",
           "invalidPassword": "La contraseña no es correcta. Inténtalo de nuevo.",
           "passwordRequired": "Se necesita una contraseña local para confirmar el acceso.",
+          "continueWithGoogle": "Continuar con Google",
+          "providerRequired": "Confirma la cuenta de Google vinculada a Atlas para continuar.",
+          "providerFailed": "No se pudo confirmar la cuenta de Google. Inténtalo de nuevo.",
+          "identityMismatch": "La cuenta de Google seleccionada no coincide con esta cuenta de Atlas.",
+          "transactionExpired": "Esta confirmación de identidad expiró. Inténtalo de nuevo.",
           "startFailed": "No se pudo iniciar la confirmación de acceso. Inténtalo de nuevo.",
           "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde."
         },
@@ -364,7 +371,7 @@
           "copy": "Copiar",
           "verify": "Verificar",
           "cancel": "Cancelar",
-          "cancelEnrollment": "Cancelar configuración",
+          "cancelEnrollment": "Cancelar",
           "useBackupCode": "Usar un código de respaldo",
           "useAuthenticatorCode": "Usar un código de autenticación"
         },

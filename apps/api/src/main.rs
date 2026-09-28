@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use api::{
-    AppState, build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db,
+    build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
 };
 
 async fn shutdown_signal() {
@@ -120,6 +120,12 @@ async fn main() -> anyhow::Result<()> {
                  Set GOOGLE_OAUTH_REDIRECT_URL in your environment."
             );
         }
+        if config.google_sensitive_reauth_redirect_url.is_empty() {
+            anyhow::bail!(
+                "GOOGLE_OAUTH_ENABLED=true but GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL is empty. \
+                 Set GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL in your environment."
+            );
+        }
         tracing::info!("Google OAuth is enabled");
     } else {
         tracing::info!(
@@ -128,10 +134,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let google_oidc = if config.google_oauth_enabled {
-        let provider = api::modules::oauth::GoogleOidcProvider::discover_with_endpoints(
+        let provider = api::modules::oauth::GoogleOidcProvider::discover_with_endpoints_and_sensitive_redirect(
             config.google_client_id.clone(),
             config.google_client_secret.clone(),
             config.google_oauth_redirect_url.clone(),
+            config.google_sensitive_reauth_redirect_url.clone(),
             config.google_oidc_discovery_url.clone(),
             config.google_oauth_userinfo_url.clone(),
         )
@@ -145,15 +152,12 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Email provider boot validation ───────────────────────────
     //
-    // `EMAIL_PROVIDER=log` writes verification codes to the tracing
-    // output — acceptable in development, never in production.
+    // `EMAIL_PROVIDER=log` records only non-secret delivery metadata.
     // Misconfigured `log`/`smtp` providers fail fast here (via
     // `DynEmailSender::from_config`) rather than on the first send.
     if config.email_provider == "log" && config.app_env == "production" {
         anyhow::bail!(
-            "EMAIL_PROVIDER=log is not allowed when APP_ENV=production — \
-             verification codes would be written to logs. \
-             Use EMAIL_PROVIDER=smtp (or disabled)."
+            "EMAIL_PROVIDER=log is not allowed when APP_ENV=production. Use EMAIL_PROVIDER=smtp (or disabled)."
         );
     }
     let email_sender = DynEmailSender::from_config(&config).map_err(|err| {
@@ -221,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
         email_sender,
         google_oidc,
     );
+    tokio::spawn(api::modules::registration::worker_loop(state.clone()));
     let app = build_app(state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)

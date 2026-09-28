@@ -1,4 +1,6 @@
+import { appendResponseHeader } from 'h3'
 import type { Ref } from 'vue'
+import { visibleAsyncError } from '~/utils/async-state'
 
 export interface SessionListItem {
   id: string
@@ -24,9 +26,17 @@ export interface LogoutOthersResponse {
 }
 
 export function useSessions(now: Readonly<Ref<Date>>) {
-  const { data, refresh, pending, error } = useFetch<SessionsResponse>('/api/bff/sessions', {
+  const event = useRequestEvent()
+  const sessionsAsyncData = useFetch<SessionsResponse>('/api/bff/sessions', {
     key: 'profile-sessions',
+    onResponse({ response }) {
+      if (!event) return
+      for (const cookie of response.headers.getSetCookie?.() ?? []) {
+        appendResponseHeader(event, 'set-cookie', cookie)
+      }
+    },
   })
+  const { data, refresh, pending, error: rawError } = sessionsAsyncData
 
   async function revokeSession(id: string): Promise<RevokeSessionResponse> {
     const result = await $fetch<RevokeSessionResponse>(`/api/bff/sessions/${id}`, {
@@ -77,8 +87,9 @@ export function useSessions(now: Readonly<Ref<Date>>) {
     activeSessions,
     hasLoaded,
     pending,
-    error,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
     refresh,
+    ready: sessionsAsyncData.then(() => undefined),
     revokeSession,
     logoutOthers,
   }
