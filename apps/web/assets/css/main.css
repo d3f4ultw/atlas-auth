@@ -1,6 +1,14 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
 
+@font-face {
+  font-family: "Inter";
+  src: url("../fonts/InterVariable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 /* ===========================================================
    Design tokens — the application-owned semantic color contract.
    Theme activation is owned by html.light/html.dark from
@@ -8,6 +16,8 @@
    than on literal colors or Nuxt UI's generated palette values.
    =========================================================== */
 @theme {
+  --font-sans: "Inter", sans-serif;
+
   /* Desktop navigation starts at 1200px across the application. */
   --breakpoint-desktop: 75rem;
 
@@ -114,6 +124,10 @@
 
   /* ─── Motion ──────────────────────────────────────── */
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html {
+  font-family: "Inter", sans-serif;
 }
 
 /* ────────────────────────────────────────────────────────
