@@ -20,6 +20,7 @@ COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/w
 COPY apps/web/i18n ./apps/web/i18n
 COPY apps/web/server/client-ip-cidr.ts apps/web/server/client-ip-parser.ts ./apps/web/server/
 COPY apps/web/server/utils/client-ip.ts apps/web/server/utils/client-ip-request.ts apps/web/server/utils/server-secret.ts ./apps/web/server/utils/
+COPY apps/web/server/utils/dev-ingress-peer-proof.ts ./apps/web/server/utils/
 COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
 
 # Install the workspace with the frozen lockfile.
