@@ -52,7 +52,7 @@ scripts/database-schema-bootstrap check-drift --native --all --dump-container po
 ```
 
 The checks retain the complete global API/Web gate. API has 21 application
-tables plus `_sqlx_migrations`, `pgcrypto`, 29 foreign keys and exactly 28
+tables plus `_sqlx_migrations`, `pgcrypto`, 29 foreign keys and exactly 29
 successful canonical migration rows. Web has exactly three tables, two empty
 application tables, and six canonical migration versions `000` through `005`.
 Both snapshot-only paths must contain zero migration rows and application rows.

@@ -255,6 +255,21 @@ async fn invoke(
         .fetch_one(&mut **tx)
         .await
 }
+async fn transaction_backend_pid(tx: &mut Transaction<'_, Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}
+async fn set_transaction_isolation(tx: &mut Transaction<'_, Postgres>, isolation: &str) {
+    let statement = match isolation {
+        "READ COMMITTED" => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        "REPEATABLE READ" => "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SERIALIZABLE" => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        _ => panic!("unsupported test transaction isolation"),
+    };
+    sqlx::query(statement).execute(&mut **tx).await.unwrap();
+}
 fn assert_code(error: &sqlx::Error, allowed: &[&str]) {
     let code = error.as_database_error().and_then(|e| e.code());
     assert!(
@@ -290,15 +305,20 @@ async fn abort_provisioning_task(task: &mut tokio::task::JoinHandle<Result<Uuid,
 async fn wait_for_lock_or_abort(
     db: &Database,
     pid: i32,
+    blocker_pid: i32,
     task: &mut tokio::task::JoinHandle<Result<Uuid, sqlx::Error>>,
     timeout_message: &'static str,
 ) {
     let observation = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting = match sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE pid=$1 AND NOT granted)",
+                "SELECT $2 = ANY(pg_catalog.pg_blocking_pids($1)) \
+                 AND EXISTS (SELECT FROM pg_catalog.pg_locks \
+                             WHERE pid=$1 AND locktype='transactionid' \
+                               AND mode='ShareLock' AND NOT granted)",
             )
             .bind(pid)
+            .bind(blocker_pid)
             .fetch_one(&db.setup)
             .await
             {
@@ -306,14 +326,24 @@ async fn wait_for_lock_or_abort(
                 Err(error) => return Err(error),
             };
             if waiting {
-                return Ok(());
+                return Ok(true);
+            }
+            if task.is_finished() {
+                return Ok(false);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
     match observation {
-        Ok(Ok(())) => {}
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            abort_provisioning_task(task).await;
+            panic!(
+                "{}: contender finished without waiting on the expected blocker",
+                timeout_message
+            );
+        }
         Ok(Err(error)) => {
             abort_provisioning_task(task).await;
             panic!("{}: lock observation failed: {}", timeout_message, error);
@@ -959,12 +989,16 @@ async fn privileges(db: &Database) {
     assert_ne!(owner, provisioner);
     assert_ne!(owner, migrator);
     assert_ne!(migrator, provisioner);
-    for role in [&owner, &migrator, &provisioner] {
-        assert!(
-            role.starts_with("aa_rbac_")
-                && role.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        );
-    }
+    let task_scoped_identities = [&owner, &migrator, &provisioner].iter().all(|role| {
+        role.starts_with("aa_rbac_") && role.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    });
+    let canonical_identities = owner == "atlas_auth_owner"
+        && migrator == "atlas_auth_migrator"
+        && provisioner == "atlas_auth_provisioner";
+    assert!(
+        task_scoped_identities || canonical_identities,
+        "isolated roles must use task-scoped names or the complete canonical tuple"
+    );
     let secure: bool = sqlx::query_scalar(
         r#"
         WITH routines AS (
@@ -1192,6 +1226,7 @@ async fn status_change_race(db: &Database, user: Uuid) {
         .await
         .unwrap();
     assert_eq!(updated.rows_affected(), 1);
+    let blocker_pid = transaction_backend_pid(&mut change).await;
     let mut connection = db.provisioner.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *connection)
@@ -1207,6 +1242,7 @@ async fn status_change_race(db: &Database, user: Uuid) {
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut task,
         "provisioning did not reach database lock",
     )
@@ -1235,6 +1271,7 @@ async fn role_change_race(db: &Database, user: Uuid) {
         .await
         .unwrap();
     assert_eq!(updated.rows_affected(), 1);
+    let blocker_pid = transaction_backend_pid(&mut change).await;
     let mut connection = db.provisioner.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *connection)
@@ -1250,6 +1287,7 @@ async fn role_change_race(db: &Database, user: Uuid) {
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut task,
         "provisioning did not wait for the candidate role lock",
     )
@@ -1282,6 +1320,7 @@ async fn password_change_race(db: &Database, user: Uuid, replacement_hash: &str)
     .await
     .unwrap();
     assert_eq!(updated.rows_affected(), 1);
+    let blocker_pid = transaction_backend_pid(&mut change).await;
     let mut connection = db.provisioner.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *connection)
@@ -1297,6 +1336,7 @@ async fn password_change_race(db: &Database, user: Uuid, replacement_hash: &str)
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut task,
         "provisioning did not wait for the password credential lock",
     )
@@ -1332,6 +1372,7 @@ async fn google_link_addition_race(db: &Database, user: Uuid) {
     .await
     .unwrap();
     assert_eq!(inserted.rows_affected(), 1);
+    let blocker_pid = transaction_backend_pid(&mut change).await;
     let mut connection = db.provisioner.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *connection)
@@ -1347,6 +1388,7 @@ async fn google_link_addition_race(db: &Database, user: Uuid) {
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut task,
         "provisioning did not wait for the concurrent Google link insert",
     )
@@ -1383,6 +1425,7 @@ async fn totp_disable_race(db: &Database, user: Uuid) {
     .execute(&mut *change)
     .await
     .unwrap();
+    let blocker_pid = transaction_backend_pid(&mut change).await;
     let mut connection = db.provisioner.acquire().await.unwrap();
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *connection)
@@ -1399,6 +1442,7 @@ async fn totp_disable_race(db: &Database, user: Uuid) {
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut task,
         "provisioning did not wait for the candidate TOTP lock",
     )
@@ -1423,6 +1467,8 @@ async fn totp_disable_race(db: &Database, user: Uuid) {
 }
 async fn committed_race(db: &Database, users: [Uuid; 2]) {
     let mut winner = db.provisioner.begin().await.unwrap();
+    set_transaction_isolation(&mut winner, "READ COMMITTED").await;
+    let blocker_pid = transaction_backend_pid(&mut winner).await;
     let corr = Uuid::new_v4();
     let event = invoke(&mut winner, users[0], corr).await.unwrap();
     let mut connection = db.provisioner.acquire().await.unwrap();
@@ -1441,6 +1487,7 @@ async fn committed_race(db: &Database, users: [Uuid; 2]) {
     wait_for_lock_or_abort(
         db,
         pid,
+        blocker_pid,
         &mut loser,
         "competing provisioner did not wait for the first transaction",
     )
@@ -1498,6 +1545,431 @@ async fn committed_race(db: &Database, users: [Uuid; 2]) {
     assert_code(&error, &["55000"]);
     down.rollback().await.unwrap();
     assert_eq!(counts(&db.setup).await, (1, 1));
+}
+
+async fn assert_private_owner_cli_rejection(
+    prefix: &str,
+    user: Uuid,
+    correlation: Uuid,
+    exit_code: i32,
+    message: &str,
+) {
+    let provisioner_url = env::var(format!("RBAC_TEST_OWNER_{prefix}_PROVISIONER_DATABASE_URL"))
+        .expect("isolated private provisioner URL required");
+    let output = run_private_owner_cli(user, correlation, &provisioner_url, false).await;
+    assert_eq!(output.status.code(), Some(exit_code));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("{message}; correlation {correlation}\n")
+    );
+}
+
+async fn assert_owner_cli_replay_classification(
+    prefix: &str,
+    owner: Uuid,
+    other_candidate: Uuid,
+    correlation: Uuid,
+) {
+    for candidate in [owner, other_candidate] {
+        assert_private_owner_cli_rejection(
+            prefix,
+            candidate,
+            correlation,
+            6,
+            "Correlation has already been used",
+        )
+        .await;
+        assert_private_owner_cli_rejection(
+            prefix,
+            candidate,
+            Uuid::new_v4(),
+            5,
+            "An owner has already been provisioned",
+        )
+        .await;
+    }
+}
+
+async fn concurrent_operation_outcome_case(
+    db: &Database,
+    prefix: &str,
+    users: [Uuid; 2],
+    same_candidate: bool,
+    same_correlation: bool,
+    winner_commits: bool,
+) {
+    let before = [
+        sensitive_state_snapshot(&db.setup, users[0]).await,
+        sensitive_state_snapshot(&db.setup, users[1]).await,
+    ];
+    let winner_correlation = Uuid::new_v4();
+    let contender_correlation = if same_correlation {
+        winner_correlation
+    } else {
+        Uuid::new_v4()
+    };
+    let contender_user = if same_candidate { users[0] } else { users[1] };
+
+    let mut winner = db.provisioner.begin().await.unwrap();
+    set_transaction_isolation(&mut winner, "READ COMMITTED").await;
+    let winner_pid = transaction_backend_pid(&mut winner).await;
+    let winner_event = invoke(&mut winner, users[0], winner_correlation)
+        .await
+        .unwrap();
+    assert!(!winner_event.is_nil());
+    assert_eq!(counts(&db.setup).await, (0, 0));
+
+    let mut connection = db.provisioner.acquire().await.unwrap();
+    let contender_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    let mut contender = tokio::spawn(async move {
+        use sqlx::Acquire;
+        let mut transaction = connection.begin().await.unwrap();
+        set_transaction_isolation(&mut transaction, "READ COMMITTED").await;
+        let result = invoke(&mut transaction, contender_user, contender_correlation).await;
+        match result {
+            Ok(event) => {
+                transaction.commit().await.unwrap();
+                Ok(event)
+            }
+            Err(error) => {
+                transaction.rollback().await.unwrap();
+                Err(error)
+            }
+        }
+    });
+    wait_for_lock_or_abort(
+        db,
+        contender_pid,
+        winner_pid,
+        &mut contender,
+        "contender did not wait on the Owner winner transaction",
+    )
+    .await;
+
+    let contender_event = if winner_commits {
+        winner.commit().await.unwrap();
+        let error = bounded_provisioning_result(
+            contender,
+            "contender did not finish after the Owner winner committed",
+        )
+        .await
+        .unwrap_err();
+        assert_code(&error, &[if same_correlation { "P1003" } else { "P1002" }]);
+        None
+    } else {
+        winner.rollback().await.unwrap();
+        let event = bounded_provisioning_result(
+            contender,
+            "contender did not finish after the Owner winner rolled back",
+        )
+        .await
+        .unwrap();
+        assert!(!event.is_nil());
+        Some(event)
+    };
+
+    let expected_owner = if winner_commits {
+        users[0]
+    } else {
+        contender_user
+    };
+    let expected_correlation = if winner_commits {
+        winner_correlation
+    } else {
+        contender_correlation
+    };
+    let expected_event = if winner_commits {
+        winner_event
+    } else {
+        contender_event.expect("the contender must commit after winner rollback")
+    };
+    assert_eq!(counts(&db.setup).await, (1, 1));
+    let assignment = committed_owner_provisioning(&db.setup).await;
+    assert_eq!(
+        (
+            assignment.0,
+            assignment.1,
+            assignment.2,
+            assignment.4.as_str(),
+            assignment.5.as_str(),
+            assignment.6.as_str(),
+            assignment.7.as_str(),
+            assignment.8.as_str(),
+        ),
+        (
+            expected_owner,
+            expected_event,
+            expected_correlation,
+            "private_provisioner",
+            "owner_provisioned",
+            "success",
+            "user",
+            "owner",
+        )
+    );
+    let audit_shape: (i64, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT count(*), \
+                COALESCE(bool_and(audit.target_user_id = assignment.user_id), FALSE), \
+                COALESCE(bool_and(audit.actor_user_id IS NULL), FALSE), \
+                COALESCE(bool_and(audit.actor_session_id IS NULL), FALSE), \
+                COALESCE(bool_and(audit.reason = 'owner_provisioning'), FALSE) \
+         FROM public.owner_assignment assignment \
+         JOIN public.administrative_audit_events audit \
+           ON audit.event_id = assignment.audit_event_id \
+         WHERE audit.action = 'owner_provisioned' AND audit.outcome = 'success'",
+    )
+    .fetch_one(&db.setup)
+    .await
+    .unwrap();
+    assert_eq!(audit_shape, (1, true, true, true, true));
+    let provisioner: String = sqlx::query_scalar("SELECT session_user::text")
+        .fetch_one(&db.provisioner)
+        .await
+        .unwrap();
+    assert_eq!(assignment.3, provisioner);
+
+    let winner_event_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(winner_event)
+    .fetch_one(&db.setup)
+    .await
+    .unwrap();
+    assert_eq!(winner_event_count, if winner_commits { 1 } else { 0 });
+    let contender_correlation_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events \
+         WHERE correlation_id=$1 AND action='owner_provisioned' AND outcome='success'",
+    )
+    .bind(contender_correlation)
+    .fetch_one(&db.setup)
+    .await
+    .unwrap();
+    assert_eq!(
+        contender_correlation_count,
+        if expected_correlation == contender_correlation {
+            1
+        } else {
+            0
+        }
+    );
+    let status: Option<(Uuid, Uuid)> =
+        sqlx::query_as("SELECT target_user_id,event_id FROM public.owner_provisioning_status($1)")
+            .bind(winner_correlation)
+            .fetch_optional(&db.provisioner)
+            .await
+            .unwrap();
+    let expected_winner_status = if winner_commits {
+        Some((users[0], winner_event))
+    } else if contender_correlation == winner_correlation {
+        Some((contender_user, expected_event))
+    } else {
+        None
+    };
+    assert_eq!(status, expected_winner_status);
+
+    for user in users {
+        let role: String = sqlx::query_scalar("SELECT role::text FROM public.users WHERE id=$1")
+            .bind(user)
+            .fetch_one(&db.setup)
+            .await
+            .unwrap();
+        assert_eq!(role, "user");
+    }
+    let after = [
+        sensitive_state_snapshot(&db.setup, users[0]).await,
+        sensitive_state_snapshot(&db.setup, users[1]).await,
+    ];
+    for (before, after) in before.iter().zip(after.iter()) {
+        assert_sensitive_state_unchanged(before, after);
+    }
+
+    let other_candidate = if expected_owner == users[0] {
+        users[1]
+    } else {
+        users[0]
+    };
+    assert_owner_cli_replay_classification(
+        prefix,
+        expected_owner,
+        other_candidate,
+        expected_correlation,
+    )
+    .await;
+    assert_eq!(counts(&db.setup).await, (1, 1));
+}
+
+async fn fixed_snapshot_owner_conflict(
+    db: &Database,
+    password_hash: &str,
+    isolation: &'static str,
+) {
+    let winner_user = eligible_fixture(&db.setup, password_hash).await;
+    let contender_user = eligible_fixture(&db.setup, password_hash).await;
+    let winner_correlation = Uuid::new_v4();
+    let contender_correlation = Uuid::new_v4();
+    let mut winner = db.provisioner.begin().await.unwrap();
+    set_transaction_isolation(&mut winner, "READ COMMITTED").await;
+    let winner_pid = transaction_backend_pid(&mut winner).await;
+    let winner_event = invoke(&mut winner, winner_user, winner_correlation)
+        .await
+        .unwrap();
+
+    let mut connection = db.provisioner.acquire().await.unwrap();
+    let contender_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    let mut contender = tokio::spawn(async move {
+        use sqlx::Acquire;
+        let mut transaction = connection.begin().await.unwrap();
+        set_transaction_isolation(&mut transaction, isolation).await;
+        let visible_status: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.owner_provisioning_status($1)")
+                .bind(winner_correlation)
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        assert_eq!(visible_status, 0);
+        let result = invoke(&mut transaction, contender_user, contender_correlation).await;
+        transaction.rollback().await.unwrap();
+        result
+    });
+    wait_for_lock_or_abort(
+        db,
+        contender_pid,
+        winner_pid,
+        &mut contender,
+        "fixed-snapshot contender did not wait on the Owner winner transaction",
+    )
+    .await;
+    winner.commit().await.unwrap();
+    let error = bounded_provisioning_result(
+        contender,
+        "fixed-snapshot contender did not finish after the Owner winner committed",
+    )
+    .await
+    .unwrap_err();
+    assert_code(&error, &["40001"]);
+    assert_eq!(counts(&db.setup).await, (1, 1));
+    let assignment = committed_owner_provisioning(&db.setup).await;
+    assert_eq!(assignment.0, winner_user);
+    assert_eq!(assignment.1, winner_event);
+    assert_eq!(assignment.2, winner_correlation);
+    let losing_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE correlation_id=$1",
+    )
+    .bind(contender_correlation)
+    .fetch_one(&db.setup)
+    .await
+    .unwrap();
+    assert_eq!(losing_audits, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL 19 databases and identities"]
+async fn real_owner_provisioning_concurrent_operation_outcomes() {
+    let password_hash = hash_password("synthetic-owner-concurrency-password").unwrap();
+    let matrix = [
+        (true, true, true),
+        (true, true, false),
+        (true, false, true),
+        (true, false, false),
+        (false, true, true),
+        (false, true, false),
+        (false, false, true),
+        (false, false, false),
+    ];
+    for (index, (same_candidate, same_correlation, winner_commits)) in
+        matrix.into_iter().enumerate()
+    {
+        let prefix = format!("CONCURRENT_{:02}", index + 1);
+        let db = Database::connect(&prefix).await;
+        let users = [
+            eligible_fixture(&db.setup, &password_hash).await,
+            eligible_fixture(&db.setup, &password_hash).await,
+        ];
+        concurrent_operation_outcome_case(
+            &db,
+            &prefix,
+            users,
+            same_candidate,
+            same_correlation,
+            winner_commits,
+        )
+        .await;
+    }
+
+    for (prefix, isolation) in [
+        ("FIXED_RR", "REPEATABLE READ"),
+        ("FIXED_SERIALIZABLE", "SERIALIZABLE"),
+    ] {
+        let db = Database::connect(prefix).await;
+        fixed_snapshot_owner_conflict(&db, &password_hash, isolation).await;
+    }
+
+    let db = Database::connect("OUTCOME_INELIGIBLE").await;
+    let candidate = fixture(&db.setup, Some(&password_hash)).await;
+    let before = sensitive_state_snapshot(&db.setup, candidate).await;
+    let correlation = Uuid::new_v4();
+    assert_private_owner_cli_rejection(
+        "OUTCOME_INELIGIBLE",
+        candidate,
+        correlation,
+        4,
+        "Candidate is not eligible for owner provisioning",
+    )
+    .await;
+    assert_eq!(counts(&db.setup).await, (0, 0));
+    let after = sensitive_state_snapshot(&db.setup, candidate).await;
+    assert_sensitive_state_unchanged(&before, &after);
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL 19 databases and identities"]
+async fn real_private_owner_cli_rejects_sessions_and_maintain_access() {
+    let cases = [
+        (
+            "CLI_SESSIONS",
+            "SELECT",
+            "GRANT SELECT ON public.sessions TO atlas_auth_provisioner",
+        ),
+        (
+            "CLI_MAINTAIN",
+            "MAINTAIN",
+            "GRANT MAINTAIN ON TABLE public.sessions TO atlas_auth_provisioner",
+        ),
+    ];
+    for (prefix, privilege, grant) in cases {
+        let db = Database::connect(prefix).await;
+        sqlx::raw_sql(grant).execute(&db.setup).await.unwrap();
+        let present: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege('atlas_auth_provisioner', 'public.sessions', $1)",
+        )
+        .bind(privilege)
+        .fetch_one(&db.setup)
+        .await
+        .unwrap();
+        assert!(present);
+
+        let candidate = fixture(&db.setup, None).await;
+        let before = sensitive_state_snapshot(&db.setup, candidate).await;
+        let correlation = Uuid::new_v4();
+        assert_private_owner_cli_rejection(
+            prefix,
+            candidate,
+            correlation,
+            9,
+            "Provisioner authorization is unavailable",
+        )
+        .await;
+        assert_eq!(counts(&db.setup).await, (0, 0));
+        let after = sensitive_state_snapshot(&db.setup, candidate).await;
+        assert_sensitive_state_unchanged(&before, &after);
+    }
 }
 
 #[tokio::test]

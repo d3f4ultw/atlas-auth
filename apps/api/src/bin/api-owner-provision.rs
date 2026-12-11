@@ -306,9 +306,9 @@ async fn has_restricted_identity(connection: &mut PgConnection) -> bool {
                 WHERE n.nspname = 'public' AND p.proowner = r.oid
             )
             AND NOT EXISTS (
-                SELECT FROM (VALUES ('public.users'), ('public.oauth_accounts'),
+                SELECT FROM (VALUES ('public.users'), ('public.sessions'), ('public.oauth_accounts'),
                                     ('public.owner_assignment'), ('public.administrative_audit_events')) AS t(name)
-                WHERE has_table_privilege(current_user, t.name, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+                WHERE has_table_privilege(current_user, t.name, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
                    OR has_any_column_privilege(current_user, t.name, 'SELECT,INSERT,UPDATE,REFERENCES')
             )
             AND has_function_privilege(current_user, 'public.provision_owner(uuid,uuid)', 'EXECUTE')
@@ -410,6 +410,14 @@ async fn provision_with_control(
     let Ok(Ok(mut transaction)) = timeout(OPERATION_TIMEOUT, connection.begin()).await else {
         return Outcome::DatabaseFailure;
     };
+    let isolation = timeout(
+        OPERATION_TIMEOUT,
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").execute(&mut *transaction),
+    )
+    .await;
+    if !matches!(isolation, Ok(Ok(_))) {
+        return Outcome::DatabaseFailure;
+    }
     let operation = sqlx::query_scalar::<_, Uuid>("SELECT public.provision_owner($1, $2)")
         .bind(args.user_id)
         .bind(args.correlation_id)
@@ -630,5 +638,22 @@ mod tests {
             reconciled_status(Some((user, event)), user, Some(event)),
             Outcome::Committed
         );
+    }
+
+    #[test]
+    fn exit_codes_preserve_the_private_owner_cli_contract() {
+        for (outcome, expected) in [
+            (Outcome::Committed, 0),
+            (Outcome::InvalidInput, 2),
+            (Outcome::InvalidConfiguration, 3),
+            (Outcome::Ineligible, 4),
+            (Outcome::AlreadyProvisioned, 5),
+            (Outcome::CorrelationUsed, 6),
+            (Outcome::DatabaseFailure, 7),
+            (Outcome::Indeterminate, 8),
+            (Outcome::AuthorizationUnavailable, 9),
+        ] {
+            assert_eq!(outcome.exit_code_value(), expected);
+        }
     }
 }
