@@ -1,17 +1,58 @@
 //! PostgreSQL upgrade coverage for administrative session assurance
 
 use reqwest::Url;
+use sha2::{Digest, Sha384};
 use sqlx::{
-    migrate::Migrator,
+    migrate::{MigrateError, Migration, MigrationType, Migrator},
     postgres::{PgConnectOptions, PgPoolOptions},
-    PgPool, Postgres, Transaction,
+    Acquire, PgPool, Postgres, Transaction,
 };
-use std::{borrow::Cow, env, str::FromStr, time::Duration};
+use std::{borrow::Cow, env, future::Future, str::FromStr, time::Duration};
 use uuid::Uuid;
 
 const ASSURANCE_VERSION: i64 = 20261203000002;
+const ASSURANCE_ROLLBACK_TARGET: i64 = 20261203000001;
 const DOWN: &str =
     include_str!("../migrations/20261203000002_administrative_session_assurance.down.sql");
+const ORIGINAL_DOWN: &str = r#"-- Do not discard security state that has been used after this migration
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.users WHERE administrative_security_epoch <> 0)
+       OR EXISTS (
+           SELECT 1 FROM public.sessions
+           WHERE primary_authentication_method IS NOT NULL
+              OR primary_authentication_verified_at IS NOT NULL
+              OR second_factor_type IS NOT NULL
+              OR second_factor_verified_at IS NOT NULL
+              OR administrative_security_epoch IS NOT NULL
+       )
+       OR EXISTS (
+           SELECT 1 FROM public.auth_challenges
+           WHERE primary_authentication_method IS NOT NULL
+              OR primary_authentication_verified_at IS NOT NULL
+              OR administrative_security_epoch IS NOT NULL
+       ) THEN
+        RAISE EXCEPTION 'administrative security state cannot be discarded';
+    END IF;
+END;
+$$;
+
+ALTER TABLE public.auth_challenges
+    DROP COLUMN administrative_security_epoch,
+    DROP COLUMN primary_authentication_verified_at,
+    DROP COLUMN primary_authentication_method;
+
+ALTER TABLE public.sessions
+    DROP COLUMN administrative_security_epoch,
+    DROP COLUMN second_factor_verified_at,
+    DROP COLUMN second_factor_type,
+    DROP COLUMN primary_authentication_verified_at,
+    DROP COLUMN primary_authentication_method;
+
+ALTER TABLE public.users
+    DROP COLUMN administrative_security_epoch;
+"#;
+const ORIGINAL_DOWN_SHA384: &str = "f89d02dd1e77bf56747465b7de7f36dbc9ea86be4654c3afb47666857b6b442210f61d0e7618f2443a99ce201396382b";
 const TRANSACTIONAL_VERSION: i64 = 20261203000003;
 const TRANSACTIONAL_DOWN: &str = include_str!(
     "../migrations/20261203000003_transactional_administrative_authorization.down.sql"
@@ -99,7 +140,7 @@ async fn upgrade_pool() -> PgPool {
     assert_eq!(options.get_username(), setup_role);
     let selected_owner = owner_role.clone();
     let pool = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(8)
         .acquire_timeout(Duration::from_secs(5))
         .after_connect(move |connection, _| {
             let selected_owner = selected_owner.clone();
@@ -147,6 +188,231 @@ async fn upgrade_pool() -> PgPool {
     .expect("inspect empty upgrade database");
     assert_eq!(objects, (0, 0, 0), "upgrade database must be empty");
     pool
+}
+
+fn undo_migrator_with_assurance_down(down_sql: &'static str) -> Migrator {
+    let mut migrator: Migrator = sqlx::migrate!("./migrations");
+    let mut migrations = migrator.iter().cloned().collect::<Vec<_>>();
+    let down = migrations
+        .iter_mut()
+        .find(|migration| {
+            migration.version == ASSURANCE_VERSION && migration.migration_type.is_down_migration()
+        })
+        .expect("canonical assurance down migration");
+    *down = Migration::new(
+        down.version,
+        down.description.clone(),
+        MigrationType::ReversibleDown,
+        Cow::Borrowed(down_sql),
+        false,
+    );
+    migrator.migrations = Cow::Owned(migrations);
+    migrator
+}
+
+async fn install_assurance_prefix(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    let mut prefix: Migrator = sqlx::migrate!("./migrations");
+    prefix.migrations = Cow::Owned(
+        prefix
+            .iter()
+            .filter(|migration| migration.version <= ASSURANCE_VERSION)
+            .cloned()
+            .collect(),
+    );
+    prefix
+        .run(pool)
+        .await
+        .expect("install independent 25-migration assurance prefix");
+
+    let history: (i64, i64, bool) = sqlx::query_as(
+        "SELECT count(*), max(version), bool_and(success) FROM public._sqlx_migrations",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect independent assurance prefix");
+    assert_eq!(history, (25, ASSURANCE_VERSION, true));
+
+    let user = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.users (id,email,password_hash,status,email_verified_at,role) \
+         VALUES ($1,$2,'synthetic-preserved-hash','active',clock_timestamp(),'user')",
+    )
+    .bind(user)
+    .bind(format!("{user}@example.test"))
+    .execute(pool)
+    .await
+    .expect("insert isolated rollback user");
+
+    let session = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.sessions (id,user_id,expires_at) \
+         VALUES ($1,$2,clock_timestamp() + INTERVAL '1 hour')",
+    )
+    .bind(session)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("insert isolated rollback session");
+
+    let challenge = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.auth_challenges (id,user_id,challenge_type,expires_at) \
+         VALUES ($1,$2,'totp',clock_timestamp() + INTERVAL '10 minutes')",
+    )
+    .bind(challenge)
+    .bind(user)
+    .execute(pool)
+    .await
+    .expect("insert isolated rollback challenge");
+
+    (user, session, challenge)
+}
+
+async fn assurance_column_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND \
+           ((table_name = 'users' AND column_name = 'administrative_security_epoch') OR \
+            (table_name = 'sessions' AND column_name IN ( \
+                'primary_authentication_method', 'primary_authentication_verified_at', \
+                'second_factor_type', 'second_factor_verified_at', 'administrative_security_epoch')) OR \
+            (table_name = 'auth_challenges' AND column_name IN ( \
+                'primary_authentication_method', 'primary_authentication_verified_at', \
+                'administrative_security_epoch'))) ",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect assurance column set")
+}
+
+async fn assurance_history(pool: &PgPool) -> (i64, Option<i64>, bool) {
+    sqlx::query_as("SELECT count(*), max(version), bool_and(success) FROM public._sqlx_migrations")
+        .fetch_one(pool)
+        .await
+        .expect("inspect assurance migration history")
+}
+
+fn migration_sqlstate(error: &MigrateError) -> Option<String> {
+    let database_error = match error {
+        MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _) => {
+            error.as_database_error()
+        }
+        _ => None,
+    }?;
+    database_error.code().map(|code| code.into_owned())
+}
+
+async fn wait_for_relation_blocker(
+    pool: &PgPool,
+    waiting_pid: i32,
+    blocking_pid: i32,
+    relation: &str,
+    lock_mode: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM pg_catalog.pg_locks AS waiting \
+               JOIN pg_catalog.pg_stat_activity AS activity USING (pid) \
+               WHERE waiting.pid = $1 AND activity.datname = current_database() \
+                 AND waiting.locktype = 'relation' \
+                 AND waiting.relation = pg_catalog.to_regclass($3) \
+                 AND waiting.mode = $4 AND NOT waiting.granted \
+                 AND $2 = ANY(pg_catalog.pg_blocking_pids(waiting.pid)) \
+             )",
+        )
+        .bind(waiting_pid)
+        .bind(blocking_pid)
+        .bind(relation)
+        .bind(lock_mode)
+        .fetch_one(pool)
+        .await
+        .expect("observe rollback lock wait");
+        if observed {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "backend {waiting_pid} did not wait for backend {blocking_pid} on {relation} in {lock_mode}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_lock_cycle(pool: &PgPool, first_pid: i32, second_pid: i32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let observed: bool = sqlx::query_scalar(
+            "SELECT \
+               $2 = ANY(pg_catalog.pg_blocking_pids($1)) \
+               AND $1 = ANY(pg_catalog.pg_blocking_pids($2)) \
+               AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                           WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.sessions') \
+                             AND mode = 'AccessExclusiveLock' AND NOT granted) \
+               AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                           WHERE pid = $2 AND relation = pg_catalog.to_regclass('public.users') \
+                             AND mode = 'RowExclusiveLock' AND NOT granted)",
+        )
+        .bind(first_pid)
+        .bind(second_pid)
+        .fetch_one(pool)
+        .await
+        .expect("observe controlled rollback deadlock");
+        if observed {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "backends {first_pid} and {second_pid} did not form the expected lock cycle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn backend_pid(connection: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .expect("read isolated backend identity")
+}
+
+fn assert_frozen_original_down() {
+    assert_eq!(
+        hex::encode(Sha384::digest(ORIGINAL_DOWN.as_bytes())),
+        ORIGINAL_DOWN_SHA384,
+        "negative control must use the frozen original down bytes"
+    );
+}
+
+fn run_assurance_undo<'a, 'c, A>(
+    connection: A,
+    down_sql: Option<&'static str>,
+) -> impl Future<Output = Result<(), MigrateError>> + Send + 'a
+where
+    A: Acquire<'c, Database = Postgres> + Send + 'a,
+{
+    async move {
+        let migrator = match down_sql {
+            Some(down_sql) => undo_migrator_with_assurance_down(down_sql),
+            None => sqlx::migrate!("./migrations"),
+        };
+        migrator.undo(connection, ASSURANCE_ROLLBACK_TARGET).await
+    }
+}
+
+async fn undo_and_close_failed_session(
+    mut connection: sqlx::pool::PoolConnection<Postgres>,
+    down_sql: Option<&'static str>,
+) -> Result<(), MigrateError> {
+    let result = run_assurance_undo(&mut connection, down_sql).await;
+    if result.is_err() {
+        connection
+            .close()
+            .await
+            .expect("close failed SQLx undo session and release its advisory lock");
+    }
+    result
 }
 
 async fn preserved(pool: &PgPool) -> Vec<String> {
@@ -766,5 +1032,677 @@ async fn populated_25_to_26_preserves_audit_and_personal_oidc_history() {
         .rollback()
         .await
         .expect("end isolated audit down check");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_original_race_negative_control() {
+    assert_frozen_original_down();
+    let pool = upgrade_pool().await;
+    let (user, _, _) = install_assurance_prefix(&pool).await;
+
+    let mut writer = pool.begin().await.expect("begin evidence writer");
+    let writer_pid = backend_pid(&mut *writer).await;
+    sqlx::query("LOCK TABLE public.users IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("hold the assurance evidence table without writing evidence");
+
+    let mut undo_connection = pool.acquire().await.expect("acquire undo connection");
+    let undo_pid = backend_pid(&mut *undo_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(
+        undo_connection,
+        Some(ORIGINAL_DOWN),
+    ));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        writer_pid,
+        "public.users",
+        "AccessExclusiveLock",
+    )
+    .await;
+
+    let committed_epoch: i64 = sqlx::query_scalar(
+        "UPDATE public.users SET administrative_security_epoch = 1 WHERE id = $1 \
+         RETURNING administrative_security_epoch",
+    )
+    .bind(user)
+    .fetch_one(&mut *writer)
+    .await
+    .expect("commit assurance evidence while original down waits");
+    assert_eq!(committed_epoch, 1);
+    writer
+        .commit()
+        .await
+        .expect("commit original negative-control evidence");
+
+    let undo_result = tokio::time::timeout(Duration::from_secs(10), undo)
+        .await
+        .expect("original SQLx undo completes after the writer releases users")
+        .expect("original SQLx undo task does not panic");
+    assert!(
+        undo_result.is_ok(),
+        "the frozen original down must reproduce the race by dropping the committed evidence"
+    );
+    assert_eq!(assurance_column_count(&pool).await, 0);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (24, Some(ASSURANCE_ROLLBACK_TARGET), true)
+    );
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM public.users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .expect("verify original down preserved the user row");
+    assert_eq!(users, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_concurrent_evidence_is_preserved() {
+    let pool = upgrade_pool().await;
+    let (user, _, _) = install_assurance_prefix(&pool).await;
+    let before = preserved(&pool).await;
+
+    let mut writer = pool.begin().await.expect("begin evidence writer");
+    let writer_pid = backend_pid(&mut *writer).await;
+    sqlx::query("LOCK TABLE public.users IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("hold the assurance evidence table without writing evidence");
+
+    let undo_connection = pool.acquire().await.expect("acquire undo connection");
+    let mut undo_connection = undo_connection;
+    let undo_pid = backend_pid(&mut *undo_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(undo_connection, None));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        writer_pid,
+        "public.users",
+        "AccessExclusiveLock",
+    )
+    .await;
+
+    sqlx::query("UPDATE public.users SET administrative_security_epoch = 1 WHERE id = $1")
+        .bind(user)
+        .execute(&mut *writer)
+        .await
+        .expect("stage assurance evidence while corrected down waits");
+    writer
+        .commit()
+        .await
+        .expect("commit assurance evidence before corrected guard");
+
+    let undo_result = tokio::time::timeout(Duration::from_secs(10), undo)
+        .await
+        .expect("corrected SQLx undo completes after the writer releases users")
+        .expect("corrected SQLx undo task does not panic");
+    let error = undo_result.expect_err("committed evidence must reject rollback");
+    assert_eq!(migration_sqlstate(&error).as_deref(), Some("P0001"));
+    assert_eq!(assurance_column_count(&pool).await, 9);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (25, Some(ASSURANCE_VERSION), true)
+    );
+    assert_eq!(preserved(&pool).await, before);
+    let epoch: i64 =
+        sqlx::query_scalar("SELECT administrative_security_epoch FROM public.users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .expect("verify committed evidence survived rejected rollback");
+    assert_eq!(epoch, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_concurrent_abort_allows_25_to_24() {
+    let pool = upgrade_pool().await;
+    let (user, _, _) = install_assurance_prefix(&pool).await;
+    let before = preserved(&pool).await;
+
+    let mut writer = pool.begin().await.expect("begin aborting evidence writer");
+    let writer_pid = backend_pid(&mut *writer).await;
+    sqlx::query("LOCK TABLE public.users IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("hold the assurance evidence table without writing evidence");
+
+    let mut undo_connection = pool.acquire().await.expect("acquire undo connection");
+    let undo_pid = backend_pid(&mut *undo_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(undo_connection, None));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        writer_pid,
+        "public.users",
+        "AccessExclusiveLock",
+    )
+    .await;
+
+    writer
+        .rollback()
+        .await
+        .expect("abort writer without leaving assurance evidence");
+    undo.await
+        .expect("aborting-writer SQLx undo task does not panic")
+        .expect("evidence-free rollback succeeds after the writer aborts");
+
+    assert_eq!(assurance_column_count(&pool).await, 0);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (24, Some(ASSURANCE_ROLLBACK_TARGET), true)
+    );
+    assert_eq!(preserved(&pool).await, before);
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM public.users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .expect("verify evidence-free rollback preserved the user row");
+    assert_eq!(users, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_evidence_predicate_rejects_each_field() {
+    let pool = upgrade_pool().await;
+    let (user, session, challenge) = install_assurance_prefix(&pool).await;
+    let cases = [
+        (
+            "users.administrative_security_epoch",
+            format!(
+                "UPDATE public.users SET administrative_security_epoch = 1 WHERE id = '{user}'"
+            ),
+        ),
+        (
+            "sessions.primary_authentication_method",
+            format!(
+                "UPDATE public.sessions SET primary_authentication_method = 'password' WHERE id = '{session}'"
+            ),
+        ),
+        (
+            "sessions.primary_authentication_verified_at",
+            format!(
+                "UPDATE public.sessions SET primary_authentication_verified_at = clock_timestamp() WHERE id = '{session}'"
+            ),
+        ),
+        (
+            "sessions.second_factor_type",
+            format!(
+                "UPDATE public.sessions SET second_factor_type = 'totp' WHERE id = '{session}'"
+            ),
+        ),
+        (
+            "sessions.second_factor_verified_at",
+            format!(
+                "UPDATE public.sessions SET second_factor_verified_at = clock_timestamp() WHERE id = '{session}'"
+            ),
+        ),
+        (
+            "sessions.administrative_security_epoch",
+            format!(
+                "UPDATE public.sessions SET administrative_security_epoch = 0 WHERE id = '{session}'"
+            ),
+        ),
+        (
+            "auth_challenges.primary_authentication_method",
+            format!(
+                "UPDATE public.auth_challenges SET primary_authentication_method = 'password' WHERE id = '{challenge}'"
+            ),
+        ),
+        (
+            "auth_challenges.primary_authentication_verified_at",
+            format!(
+                "UPDATE public.auth_challenges SET primary_authentication_verified_at = clock_timestamp() WHERE id = '{challenge}'"
+            ),
+        ),
+        (
+            "auth_challenges.administrative_security_epoch",
+            format!(
+                "UPDATE public.auth_challenges SET administrative_security_epoch = 0 WHERE id = '{challenge}'"
+            ),
+        ),
+    ];
+
+    let mut transaction = pool.begin().await.expect("begin rollback evidence matrix");
+    for (index, (field, update)) in cases.iter().enumerate() {
+        let savepoint = format!("assurance_evidence_{index}");
+        sqlx::query(&format!("SAVEPOINT {savepoint}"))
+            .execute(&mut *transaction)
+            .await
+            .expect("create evidence-family savepoint");
+        sqlx::raw_sql(update)
+            .execute(&mut *transaction)
+            .await
+            .unwrap_or_else(|_| panic!("seed valid evidence for {field}"));
+        let error = sqlx::raw_sql(DOWN)
+            .execute(&mut *transaction)
+            .await
+            .expect_err("each non-NULL evidence field must reject rollback");
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("P0001"),
+            "rollback rejection for {field}"
+        );
+        sqlx::query(&format!("ROLLBACK TO SAVEPOINT {savepoint}"))
+            .execute(&mut *transaction)
+            .await
+            .expect("restore clean fixture after evidence rejection");
+
+        let columns: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND \
+               ((table_name = 'users' AND column_name = 'administrative_security_epoch') OR \
+                (table_name = 'sessions' AND column_name IN ( \
+                    'primary_authentication_method', 'primary_authentication_verified_at', \
+                    'second_factor_type', 'second_factor_verified_at', 'administrative_security_epoch')) OR \
+                (table_name = 'auth_challenges' AND column_name IN ( \
+                    'primary_authentication_method', 'primary_authentication_verified_at', \
+                    'administrative_security_epoch'))) ",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("inspect columns after evidence rejection");
+        let history: (i64, Option<i64>, bool) = sqlx::query_as(
+            "SELECT count(*), max(version), bool_and(success) FROM public._sqlx_migrations",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("inspect migration ledger after evidence rejection");
+        assert_eq!(columns, 9, "rejection for {field} preserves all columns");
+        assert_eq!(
+            history,
+            (25, Some(ASSURANCE_VERSION), true),
+            "rejection for {field} preserves the assurance ledger record"
+        );
+    }
+    transaction
+        .rollback()
+        .await
+        .expect("remove evidence-family fixtures");
+
+    sqlx::query("UPDATE public.users SET administrative_security_epoch = 1 WHERE id = $1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .expect("commit evidence for raw full-file rejection");
+    let error = sqlx::raw_sql(DOWN)
+        .execute(&pool)
+        .await
+        .expect_err("raw full-file execution must reject committed evidence atomically");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("P0001")
+    );
+    assert_eq!(assurance_column_count(&pool).await, 9);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (25, Some(ASSURANCE_VERSION), true)
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_empty_prefix_uses_sqlx_undo_atomically() {
+    let pool = upgrade_pool().await;
+    install_assurance_prefix(&pool).await;
+    let before = preserved(&pool).await;
+
+    let mut rehearsal = pool.begin().await.expect("begin raw down rehearsal");
+    sqlx::raw_sql(DOWN)
+        .execute(&mut *rehearsal)
+        .await
+        .expect("complete full-file DO rollback as one SQL statement");
+    let rehearsal_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns \
+         WHERE table_schema = 'public' AND \
+           ((table_name = 'users' AND column_name = 'administrative_security_epoch') OR \
+            (table_name = 'sessions' AND column_name IN ( \
+                'primary_authentication_method', 'primary_authentication_verified_at', \
+                'second_factor_type', 'second_factor_verified_at', 'administrative_security_epoch')) OR \
+            (table_name = 'auth_challenges' AND column_name IN ( \
+                'primary_authentication_method', 'primary_authentication_verified_at', \
+                'administrative_security_epoch'))) ",
+    )
+    .fetch_one(&mut *rehearsal)
+    .await
+    .expect("inspect raw full-file rollback");
+    let rehearsal_ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations")
+        .fetch_one(&mut *rehearsal)
+        .await
+        .expect("inspect ledger before SQLx undo");
+    assert_eq!(rehearsal_columns, 0);
+    assert_eq!(rehearsal_ledger, 25);
+    rehearsal
+        .rollback()
+        .await
+        .expect("restore state after raw rollback rehearsal");
+    assert_eq!(assurance_column_count(&pool).await, 9);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (25, Some(ASSURANCE_VERSION), true)
+    );
+
+    let mut connection = pool.acquire().await.expect("acquire undo connection");
+    sqlx::query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
+        .execute(&mut *connection)
+        .await
+        .expect("select PostgreSQL-equivalent READ UNCOMMITTED default");
+    undo_and_close_failed_session(connection, None)
+        .await
+        .expect("SQLx undo removes the evidence-free assurance migration");
+
+    assert_eq!(assurance_column_count(&pool).await, 0);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (24, Some(ASSURANCE_ROLLBACK_TARGET), true)
+    );
+    assert_eq!(preserved(&pool).await, before);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_timeouts_and_isolation_fail_closed() {
+    let pool = upgrade_pool().await;
+    install_assurance_prefix(&pool).await;
+
+    for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+        let mut isolation_connection = pool
+            .acquire()
+            .await
+            .expect("acquire stronger-isolation undo connection");
+        sqlx::query(&format!(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {isolation}"
+        ))
+        .execute(&mut *isolation_connection)
+        .await
+        .expect("select stronger isolation for rollback rejection");
+        let error = undo_and_close_failed_session(isolation_connection, None)
+            .await
+            .expect_err("stronger-isolation rollback must fail before schema changes");
+        assert_eq!(
+            migration_sqlstate(&error).as_deref(),
+            Some("25001"),
+            "reject {isolation} before destructive DDL"
+        );
+        assert_eq!(assurance_column_count(&pool).await, 9);
+        assert_eq!(
+            assurance_history(&pool).await,
+            (25, Some(ASSURANCE_VERSION), true)
+        );
+    }
+
+    let mut stale = pool.begin().await.expect("begin stale-snapshot down check");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *stale)
+        .await
+        .expect("select repeatable-read isolation for raw down check");
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM public.users")
+        .fetch_one(&mut *stale)
+        .await
+        .expect("establish the stronger-isolation snapshot before rollback");
+    let stale_error = sqlx::raw_sql(DOWN)
+        .execute(&mut *stale)
+        .await
+        .expect_err("raw rollback must reject the established repeatable-read snapshot");
+    assert_eq!(
+        stale_error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("25001")
+    );
+    stale
+        .rollback()
+        .await
+        .expect("end stale-snapshot rollback check");
+    assert_eq!(assurance_column_count(&pool).await, 9);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (25, Some(ASSURANCE_VERSION), true)
+    );
+
+    let mut writer = pool.begin().await.expect("begin lock-timeout writer");
+    let writer_pid = backend_pid(&mut *writer).await;
+    sqlx::query("LOCK TABLE public.users IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("hold users for the bounded rollback lock timeout");
+    let mut timeout_connection = pool
+        .acquire()
+        .await
+        .expect("acquire timeout undo connection");
+    sqlx::query("SET lock_timeout = '250ms'")
+        .execute(&mut *timeout_connection)
+        .await
+        .expect("set bounded rollback lock timeout");
+    let undo_pid = backend_pid(&mut *timeout_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(timeout_connection, None));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        writer_pid,
+        "public.users",
+        "AccessExclusiveLock",
+    )
+    .await;
+    let error = tokio::time::timeout(Duration::from_secs(5), undo)
+        .await
+        .expect("bounded SQLx undo lock timeout completes")
+        .expect("lock-timeout undo task does not panic")
+        .expect_err("lock timeout must reject the assurance rollback");
+    assert_eq!(migration_sqlstate(&error).as_deref(), Some("55P03"));
+    writer
+        .rollback()
+        .await
+        .expect("release lock-timeout writer without evidence");
+    assert_eq!(assurance_column_count(&pool).await, 9);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (25, Some(ASSURANCE_VERSION), true)
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_deadlock_preserves_consistency() {
+    let pool = upgrade_pool().await;
+    install_assurance_prefix(&pool).await;
+    let before = preserved(&pool).await;
+
+    let mut writer = pool.begin().await.expect("begin deadlock writer");
+    let writer_pid = backend_pid(&mut *writer).await;
+    sqlx::query("LOCK TABLE public.sessions IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("hold sessions before the assurance rollback lock order");
+
+    let mut undo_connection = pool
+        .acquire()
+        .await
+        .expect("acquire deadlock undo connection");
+    let undo_pid = backend_pid(&mut *undo_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(undo_connection, None));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        writer_pid,
+        "public.sessions",
+        "AccessExclusiveLock",
+    )
+    .await;
+
+    let writer_task = tokio::spawn(async move {
+        match sqlx::query("LOCK TABLE public.users IN ROW EXCLUSIVE MODE")
+            .execute(&mut *writer)
+            .await
+        {
+            Ok(_) => {
+                writer
+                    .commit()
+                    .await
+                    .expect("commit deadlock writer after its lock is granted");
+                Ok(())
+            }
+            Err(error) => {
+                let code = error
+                    .as_database_error()
+                    .and_then(|error| error.code())
+                    .map(|code| code.into_owned());
+                writer
+                    .rollback()
+                    .await
+                    .expect("roll back the deadlock victim transaction");
+                Err(code)
+            }
+        }
+    });
+    wait_for_lock_cycle(&pool, undo_pid, writer_pid).await;
+
+    let (undo_join, writer_join) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(undo, writer_task)
+    })
+    .await
+    .expect("PostgreSQL resolves the observed lock cycle within the test deadline");
+    let undo_result = undo_join.expect("deadlock SQLx undo task does not panic");
+    let writer_result = writer_join.expect("deadlock writer task does not panic");
+    let undo_code = undo_result.as_ref().err().and_then(migration_sqlstate);
+    let writer_code = writer_result.as_ref().err().and_then(Option::as_deref);
+    assert_eq!(
+        usize::from(undo_code.as_deref() == Some("40P01"))
+            + usize::from(writer_code == Some("40P01")),
+        1,
+        "exactly one participant must receive PostgreSQL deadlock SQLSTATE 40P01"
+    );
+
+    if undo_result.is_ok() {
+        assert_eq!(writer_code, Some("40P01"));
+        assert_eq!(assurance_column_count(&pool).await, 0);
+        assert_eq!(
+            assurance_history(&pool).await,
+            (24, Some(ASSURANCE_ROLLBACK_TARGET), true)
+        );
+    } else {
+        assert_eq!(undo_code.as_deref(), Some("40P01"));
+        assert!(writer_result.is_ok());
+        assert_eq!(assurance_column_count(&pool).await, 9);
+        assert_eq!(
+            assurance_history(&pool).await,
+            (25, Some(ASSURANCE_VERSION), true)
+        );
+    }
+    assert_eq!(preserved(&pool).await, before);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized PostgreSQL 19 rollback database"]
+async fn assurance_rollback_locks_tables_in_deterministic_order() {
+    let pool = upgrade_pool().await;
+    install_assurance_prefix(&pool).await;
+    let before = preserved(&pool).await;
+
+    let mut sessions_writer = pool.begin().await.expect("begin sessions lock holder");
+    let sessions_writer_pid = backend_pid(&mut *sessions_writer).await;
+    sqlx::query("LOCK TABLE public.sessions IN ROW EXCLUSIVE MODE")
+        .execute(&mut *sessions_writer)
+        .await
+        .expect("hold sessions for lock-order observation");
+
+    let mut challenges_writer = pool.begin().await.expect("begin challenges lock holder");
+    let challenges_writer_pid = backend_pid(&mut *challenges_writer).await;
+    sqlx::query("LOCK TABLE public.auth_challenges IN ROW EXCLUSIVE MODE")
+        .execute(&mut *challenges_writer)
+        .await
+        .expect("hold auth challenges for lock-order observation");
+
+    let mut undo_connection = pool
+        .acquire()
+        .await
+        .expect("acquire ordered undo connection");
+    let undo_pid = backend_pid(&mut *undo_connection).await;
+    let undo = tokio::spawn(undo_and_close_failed_session(undo_connection, None));
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        sessions_writer_pid,
+        "public.sessions",
+        "AccessExclusiveLock",
+    )
+    .await;
+    let first_stage: (bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                   WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.users') \
+                     AND mode = 'AccessExclusiveLock' AND granted), \
+           NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                       WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.auth_challenges') \
+                         AND mode = 'AccessExclusiveLock')",
+    )
+    .bind(undo_pid)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect first rollback lock stage");
+    assert_eq!(first_stage, (true, true));
+
+    sessions_writer
+        .rollback()
+        .await
+        .expect("release sessions lock holder");
+    wait_for_relation_blocker(
+        &pool,
+        undo_pid,
+        challenges_writer_pid,
+        "public.auth_challenges",
+        "AccessExclusiveLock",
+    )
+    .await;
+    let second_stage: (bool, bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                   WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.users') \
+                     AND mode = 'AccessExclusiveLock' AND granted), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                   WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.sessions') \
+                     AND mode = 'AccessExclusiveLock' AND granted), \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_locks \
+                   WHERE pid = $1 AND relation = pg_catalog.to_regclass('public.auth_challenges') \
+                     AND mode = 'AccessExclusiveLock' AND NOT granted)",
+    )
+    .bind(undo_pid)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect second rollback lock stage");
+    assert_eq!(second_stage, (true, true, true));
+
+    challenges_writer
+        .rollback()
+        .await
+        .expect("release auth challenges lock holder");
+    undo.await
+        .expect("ordered SQLx undo task does not panic")
+        .expect("evidence-free undo completes after ordered locks are released");
+
+    assert_eq!(assurance_column_count(&pool).await, 0);
+    assert_eq!(
+        assurance_history(&pool).await,
+        (24, Some(ASSURANCE_ROLLBACK_TARGET), true)
+    );
+    assert_eq!(preserved(&pool).await, before);
     pool.close().await;
 }

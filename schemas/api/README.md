@@ -89,15 +89,16 @@ raw credential-bearing diagnostics are suppressed before collection. Private
 schema/catalog temporary files are removed at exit. The operator owns target
 creation/reset/cleanup and any separately authorized native HTTP health checks.
 
-The API migration chain and generated snapshot cover 28 migrations and 22 public
+The API migration source chain contains 29 migrations and defines 22 public
 tables: 21 application tables plus `_sqlx_migrations`, with `pgcrypto` and 29
-foreign keys. Regenerate the snapshot through the PostgreSQL 19 workflow whenever
-the authoritative migration chain changes; do not change its metadata manually.
+foreign keys. The regenerated PostgreSQL 19 snapshot records all 29 source
+migration versions through `20261211000001`. Do not edit its DDL or metadata
+manually.
 
 Snapshot-only state has no application or migration-history rows. A canonical
-database migrated from an empty isolated validation target has 28 successful
-migration rows and zero application rows. Never restore the final API snapshot
-and then replay the canonical API chain; those are independent bootstrap paths.
+database migrated from an empty isolated validation target must have 29
+successful migration rows and zero application rows. Never restore the final API
+snapshot and then replay the canonical API chain; those are independent bootstrap paths.
 Normal AuthServer startup uses the canonical migration release procedure.
 
 Schema equivalence does not establish effective ACLs, runtime privileges,

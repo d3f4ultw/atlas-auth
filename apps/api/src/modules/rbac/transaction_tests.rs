@@ -469,7 +469,16 @@ async fn wait_for_direct_lock_edge(inspector: &PgPool, waiter_role: &str, blocke
                  FROM pg_catalog.pg_stat_activity activity \
                  WHERE activity.datname = current_database() \
                    AND activity.usename = $1 \
-                   AND $2::integer = ANY(pg_catalog.pg_blocking_pids(activity.pid))",
+                   AND activity.wait_event_type = 'Lock' \
+                   AND activity.wait_event = 'transactionid' \
+                   AND $2::integer = ANY(pg_catalog.pg_blocking_pids(activity.pid)) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM pg_catalog.pg_locks waiting_lock \
+                       WHERE waiting_lock.pid = activity.pid \
+                         AND waiting_lock.locktype = 'transactionid' \
+                         AND waiting_lock.mode = 'ShareLock' \
+                         AND NOT waiting_lock.granted \
+                   )",
             )
             .bind(waiter_role)
             .bind(blocker_pid)
@@ -486,7 +495,7 @@ async fn wait_for_direct_lock_edge(inspector: &PgPool, waiter_role: &str, blocke
         }
     })
     .await
-    .expect("expected a directly observed PostgreSQL lock edge before its bounded timeout");
+    .expect("expected one waiter with a transactionid ShareLock row and the exact blocker PID before timeout");
     assert_ne!(edge, blocker_pid, "a backend cannot wait on itself");
     edge
 }
