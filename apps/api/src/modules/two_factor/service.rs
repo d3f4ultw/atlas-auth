@@ -25,7 +25,10 @@ use crate::common::errors::{AppError, AppResult};
 use crate::common::rate_limit::key::MfaOperation;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 
-use crate::modules::auth::dto::LoginResponse;
+use crate::modules::auth::{
+    dto::LoginResponse,
+    service::{VerifiedAuthentication, VerifiedPrimaryAuthentication, VerifiedSecondFactor},
+};
 use crate::modules::{oauth_accounts, security_events, sessions, users};
 use crate::AppState;
 
@@ -144,12 +147,16 @@ pub fn build_totp(secret_bytes: &[u8], issuer: &str, account_name: &str) -> AppR
 /// Common helper: look up a user's enabled TOTP secret, decrypt it, and build
 /// a [`TOTP`] verifier.  Returns `AppError::NotFound` when 2FA is not
 /// enabled.
-async fn resolve_totp_verifier(
+async fn resolve_totp_verifier<'c, E>(
     state: &AppState,
+    executor: E,
     user_id: Uuid,
     user_email: &str,
-) -> AppResult<TOTP> {
-    let (encrypted_secret, _enabled_at) = repository::get_user_totp_status(&state.db, user_id)
+) -> AppResult<TOTP>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
+{
+    let (encrypted_secret, _enabled_at) = repository::get_user_totp_status(executor, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("TOTP is not enabled for this user".into()))?;
 
@@ -159,8 +166,8 @@ async fn resolve_totp_verifier(
     build_totp(&secret_bytes, &state.config.totp_issuer, user_email)
 }
 
-/// Try to consume a recovery code for the given user.  Returns `true` if a
-/// matching unused code was found and marked used.
+/// Try to consume a recovery code for the given user
+/// Returns true only when this call consumes a matching unused code
 pub async fn try_consume_recovery_code(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -174,8 +181,7 @@ pub async fn try_consume_recovery_code(
         return Ok(false);
     };
 
-    repository::mark_recovery_code_used(pool, recovery_row.id, ip.unwrap_or("0.0.0.0")).await?;
-    Ok(true)
+    repository::consume_recovery_code(pool, recovery_row.id, ip.unwrap_or("0.0.0.0")).await
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +699,10 @@ pub async fn finalize_password_update_access(
         return Err(invalid_sensitive_challenge());
     }
 
+    // Keep best-effort event failures from aborting the grant transaction
+    sqlx::query("SAVEPOINT password_update_access_granted_event")
+        .execute(&mut *tx)
+        .await?;
     if let Err(_e) = security_events::repository::create_security_event(
         &mut *tx,
         Some(user_id),
@@ -706,8 +716,14 @@ pub async fn finalize_password_update_access(
     )
     .await
     {
+        sqlx::query("ROLLBACK TO SAVEPOINT password_update_access_granted_event")
+            .execute(&mut *tx)
+            .await?;
         tracing::warn!("failed to write password-update access grant event");
     }
+    sqlx::query("RELEASE SAVEPOINT password_update_access_granted_event")
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
     state.rate_limiter.clear_key(&factor_key);
@@ -1336,8 +1352,41 @@ pub async fn verify_totp_or_recovery_code(
     }
 }
 
-/// Disable TOTP for a user.  Requires a valid TOTP code (or recovery code)
-/// and, when the user has a password hash, the current password.
+async fn invalid_disable_factor_error(
+    state: &AppState,
+    user_id: Uuid,
+    ip: Option<&str>,
+    ua: Option<&str>,
+    failure_key: &RateLimitKey,
+) -> AppError {
+    if let Err(_e) = security_events::repository::create_security_event(
+        &state.db,
+        Some(user_id),
+        None,
+        "auth.2fa.confirm_failed",
+        ip,
+        ua,
+        json!({ "ip_address": ip, "user_agent": ua, "reason": "invalid_code" }),
+    )
+    .await
+    {
+        tracing::warn!("failed to write security event (auth.2fa.confirm_failed)");
+    }
+
+    let decision = state.rate_limiter.check_and_increment(
+        failure_key,
+        &RateLimitPolicy::five_per_sixty(),
+        Instant::now(),
+    );
+    if !decision.is_allowed() {
+        AppError::RateLimited
+    } else {
+        AppError::Validation("invalid TOTP or recovery code".into())
+    }
+}
+
+/// Disable TOTP for a user. Requires valid factor evidence and the current
+/// password when the account has one
 pub async fn disable(
     state: &AppState,
     user_id: Uuid,
@@ -1365,43 +1414,56 @@ pub async fn disable(
         RateLimitKey::MfaOperation(MfaOperation::Password),
     ]));
 
-    let recovery_used = match verify_totp_or_recovery_code(state, user_id, code, ip, ua).await {
-        Ok(recovery_used) => recovery_used,
-        Err(AppError::Validation(msg)) => {
-            // Only the exact invalid-proof outcome (both TOTP and recovery
-            // failed) increments the recovery identity bucket.  All other
-            // errors — "TOTP not enabled", missing user, crypto/config
-            // failures, DB errors — pass through without any increment.
-            if msg == "invalid TOTP or recovery code" {
-                let decision = state.rate_limiter.check_and_increment(
-                    &disable_recovery_key,
-                    &RateLimitPolicy::five_per_sixty(),
-                    Instant::now(),
-                );
-                if !decision.is_allowed() {
-                    return Err(AppError::RateLimited);
-                }
-            }
-            return Err(AppError::Validation(msg));
-        }
-        Err(e) => return Err(e),
+    let mut tx = state.db.begin().await?;
+    if repository::get_user_totp_status(&mut *tx, user_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::Validation(
+            "TOTP is not enabled for this user".into(),
+        ));
+    }
+
+    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
+        .await?
+        .ok_or_else(invalid_authenticated_session)?;
+    authz::require_active(&locked_user, invalid_authenticated_session())?;
+    let (encrypted_secret, _enabled_at) = repository::get_user_totp_status(&mut *tx, user_id)
+        .await?
+        .ok_or_else(|| AppError::Validation("TOTP is not enabled for this user".into()))?;
+
+    let key = resolve_encryption_key(&state.config.totp_encryption_key)?;
+    let secret_bytes = crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
+    let totp = build_totp(&secret_bytes, &state.config.totp_issuer, &locked_user.email)?;
+    let totp_valid = totp
+        .check_current(code)
+        .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
+    let recovery_row = if totp_valid {
+        None
+    } else {
+        let code_hash = hash_recovery_code(code);
+        repository::find_usable_recovery_code(&mut *tx, user_id, &code_hash).await?
     };
 
-    let user = users::repository::find_user_by_id(&state.db, user_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-    authz::require_active(&user, invalid_authenticated_session())?;
+    if !totp_valid && recovery_row.is_none() {
+        tx.rollback().await?;
+        return Err(
+            invalid_disable_factor_error(state, user_id, ip, ua, &disable_recovery_key).await,
+        );
+    }
 
-    // Password gate — required when the user has a local password.
-    // OAuth-only users (no password_hash) skip this check.
-    if let Some(password_hash) = user.password_hash.as_deref() {
-        let pw = password
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| AppError::Validation("password is required to disable 2FA".into()))?;
-        let pw_valid = crypto::verify_password(pw, password_hash)
+    // OAuth-only users without a local password retain the existing path
+    if let Some(password_hash) = locked_user.password_hash.as_deref() {
+        let Some(password) = password.filter(|value| !value.is_empty()) else {
+            tx.rollback().await?;
+            return Err(AppError::Validation(
+                "password is required to disable 2FA".into(),
+            ));
+        };
+        let password_valid = crypto::verify_password(password, password_hash)
             .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
-        if !pw_valid {
-            // ── Invalid proof: password gate failure ────────────────
+        if !password_valid {
+            tx.rollback().await?;
             let decision = state.rate_limiter.check_and_increment(
                 &disable_password_key,
                 &RateLimitPolicy::five_per_sixty(),
@@ -1414,18 +1476,33 @@ pub async fn disable(
         }
     }
 
-    // Recheck the status under the final account lock before changing the
-    // factor state. The preceding proof may have taken time to complete.
-    let mut tx = state.db.begin().await?;
-    let locked_user = users::repository::find_user_by_id_for_update(&mut *tx, user_id)
-        .await?
-        .ok_or_else(invalid_authenticated_session)?;
-    authz::require_active(&locked_user, invalid_authenticated_session())?;
+    let recovery_used = if let Some(recovery_row) = recovery_row {
+        if !repository::consume_recovery_code(&mut *tx, recovery_row.id, ip.unwrap_or("0.0.0.0"))
+            .await?
+        {
+            tx.rollback().await?;
+            return Err(invalid_disable_factor_error(
+                state,
+                user_id,
+                ip,
+                ua,
+                &disable_recovery_key,
+            )
+            .await);
+        }
+        true
+    } else {
+        false
+    };
 
     // Remove TOTP secret and all recovery codes.
     repository::clear_user_totp(&mut *tx, user_id).await?;
     repository::delete_recovery_codes_for_user(&mut *tx, user_id).await?;
 
+    // Keep a best-effort event failure from aborting the factor change transaction
+    sqlx::query("SAVEPOINT disable_security_event")
+        .execute(&mut *tx)
+        .await?;
     if let Err(_e) = security_events::repository::create_security_event(
         &mut *tx,
         Some(user_id),
@@ -1441,10 +1518,32 @@ pub async fn disable(
     )
     .await
     {
+        sqlx::query("ROLLBACK TO SAVEPOINT disable_security_event")
+            .execute(&mut *tx)
+            .await?;
         tracing::warn!("failed to write security event (auth.2fa.disabled)");
     }
+    sqlx::query("RELEASE SAVEPOINT disable_security_event")
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
+
+    if recovery_used {
+        if let Err(_e) = security_events::repository::create_security_event(
+            &state.db,
+            Some(user_id),
+            None,
+            "auth.2fa.recovery_code_used",
+            ip,
+            ua,
+            json!({ "ip_address": ip, "user_agent": ua }),
+        )
+        .await
+        {
+            tracing::warn!("failed to write security event (auth.2fa.recovery_code_used)");
+        }
+    }
 
     // ── Successful proof clears matching identity failure state ──────────
     state.rate_limiter.clear_key(&disable_recovery_key);
@@ -1575,6 +1674,26 @@ pub async fn verify_challenge(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<LoginResponse> {
+    let (user, authentication) =
+        verify_login_challenge_proof(state, challenge_id, code, ip, ua).await?;
+    crate::modules::auth::service::issue_session_and_tokens(
+        state,
+        &user,
+        Some(authentication),
+        ip,
+        ua,
+    )
+    .await
+}
+
+/// Verify and consume one login challenge before issuing its new session
+pub(crate) async fn verify_login_challenge_proof(
+    state: &AppState,
+    challenge_id: Uuid,
+    code: &str,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<(users::repository::UserRow, VerifiedAuthentication)> {
     // Cheap pre-check without locking: reject expired, used, or already-locked
     // challenges immediately so we avoid starting a transaction for obvious cases.
     let challenge = repository::find_valid_challenge(&state.db, challenge_id)
@@ -1583,7 +1702,7 @@ pub async fn verify_challenge(
             AppError::Validation("challenge not found, expired, or already used".into())
         })?;
 
-    if challenge.failed_attempts >= MAX_FAILED_ATTEMPTS {
+    if challenge.challenge_type != "totp" || challenge.failed_attempts >= MAX_FAILED_ATTEMPTS {
         return Err(AppError::Validation(
             "challenge locked due to too many failed attempts".into(),
         ));
@@ -1598,17 +1717,6 @@ pub async fn verify_challenge(
         RateLimitKey::UserId(challenge.user_id),
         RateLimitKey::MfaOperation(MfaOperation::ChallengeAttempt),
     ]));
-
-    let user = users::repository::find_user_by_id(&state.db, challenge.user_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-    authz::require_active(&user, invalid_sensitive_challenge())?;
-
-    let totp_verifier = resolve_totp_verifier(state, challenge.user_id, &user.email).await?;
-
-    let totp_valid = totp_verifier
-        .check_current(code)
-        .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
 
     // Serialize all mutating operations on the challenge row.  This prevents
     // the races where (a) a valid TOTP and a fifth failed attempt both pass
@@ -1625,10 +1733,12 @@ pub async fn verify_challenge(
         "SELECT id, user_id, challenge_type, failed_attempts, \
                 expires_at, used_at, created_at \
          FROM auth_challenges \
-         WHERE id = $1 AND expires_at > NOW() AND used_at IS NULL \
+         WHERE id = $1 AND user_id = $2 AND challenge_type = 'totp' \
+           AND expires_at > NOW() AND used_at IS NULL \
          FOR UPDATE",
     )
     .bind(challenge_id)
+    .bind(challenge.user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::Validation("challenge locked or already used".into()))?;
@@ -1639,6 +1749,39 @@ pub async fn verify_challenge(
         ));
     }
 
+    // NOW() is fixed at transaction start, which can precede a lock wait
+    let unexpired: bool = sqlx::query_scalar(
+        "SELECT expires_at > clock_timestamp() FROM auth_challenges WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !unexpired {
+        return Err(AppError::Validation(
+            "challenge not found, expired, or already used".into(),
+        ));
+    }
+
+    let primary =
+        repository::challenge_primary_authentication(&mut *tx, challenge_id, locked_user.id)
+            .await?
+            .and_then(|(method, verified_at, security_epoch)| {
+                VerifiedPrimaryAuthentication::from_persisted(
+                    locked_user.id,
+                    method,
+                    verified_at,
+                    security_epoch,
+                )
+            });
+
+    // Verify the secret under the same user lock that protects factor changes
+    let totp_verifier =
+        resolve_totp_verifier(state, &mut *tx, locked_user.id, &locked_user.email).await?;
+    let totp_valid = totp_verifier
+        .check_current(code)
+        .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
+    let totp_verified_at = totp_valid.then(Utc::now);
+
     let recovery_used = if totp_valid {
         false
     } else {
@@ -1646,7 +1789,14 @@ pub async fn verify_challenge(
         let row =
             repository::find_usable_recovery_code(&mut *tx, challenge.user_id, &code_hash).await?;
 
-        let Some(recovery_row) = row else {
+        let recovery_consumed = if let Some(recovery_row) = row {
+            repository::consume_recovery_code(&mut *tx, recovery_row.id, ip.unwrap_or("0.0.0.0"))
+                .await?
+        } else {
+            false
+        };
+
+        if !recovery_consumed {
             // ── Volatile cross-challenge guard: check/increment before ──
             // any persistent counter mutation. Exhaustion aborts the
             // transaction without consuming the challenge or incrementing
@@ -1682,17 +1832,28 @@ pub async fn verify_challenge(
                 tracing::warn!("failed to write security event (auth.2fa.challenge_failed)");
             }
             return Err(AppError::Validation("invalid TOTP or recovery code".into()));
-        };
+        }
 
         repository::mark_challenge_used(&mut *tx, challenge_id).await?;
-        repository::mark_recovery_code_used(&mut *tx, recovery_row.id, ip.unwrap_or("0.0.0.0"))
-            .await?;
         true
     };
 
     if !recovery_used {
         repository::mark_challenge_used(&mut *tx, challenge_id).await?;
     }
+
+    let factor = if recovery_used {
+        VerifiedSecondFactor::RecoveryCode
+    } else {
+        VerifiedSecondFactor::Totp
+    };
+    let authentication = VerifiedAuthentication::factor(
+        locked_user.id,
+        primary,
+        factor,
+        totp_verified_at.unwrap_or_else(Utc::now),
+        locked_user.administrative_security_epoch,
+    );
 
     tx.commit().await?;
 
@@ -1737,17 +1898,35 @@ pub async fn verify_challenge(
     // ── Successful proof clears volatile challenge-attempt state ────────
     state.rate_limiter.clear_key(&challenge_attempt_key);
 
-    crate::modules::auth::service::issue_session_and_tokens(state, &user, ip, ua).await
+    Ok((locked_user, authentication))
 }
 
-/// Create a new step-up TOTP challenge for a user who has just authenticated
-/// with their primary method.  Returns the challenge UUID (to send to the
-/// client) and the challenge type (`"totp"`).
+/// Create a login challenge with unknown primary authentication evidence
 ///
-/// Called by the auth login flow in Task 8.
+/// Callers that have verified a primary proof use the internal helper instead
 pub async fn create_login_challenge(
     state: &AppState,
     user_id: Uuid,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<(Uuid, String)> {
+    create_login_challenge_with_primary(state, user_id, LoginChallengeMethod::Unknown, None, ip, ua)
+        .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Verified login route retained even when no primary proof can be persisted
+pub(crate) enum LoginChallengeMethod {
+    Unknown,
+    Password,
+    Google,
+}
+
+pub(crate) async fn create_login_challenge_with_primary(
+    state: &AppState,
+    user_id: Uuid,
+    method: LoginChallengeMethod,
+    primary: Option<&VerifiedPrimaryAuthentication>,
     _ip: Option<&str>,
     _ua: Option<&str>,
 ) -> AppResult<(Uuid, String)> {
@@ -1757,8 +1936,43 @@ pub async fn create_login_challenge(
         .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
     authz::require_authentication_eligibility(&user)?;
 
+    if primary.is_some_and(|proof| match method {
+        LoginChallengeMethod::Password => {
+            proof.method != crate::modules::auth::service::PrimaryAuthenticationMethod::Password
+        }
+        LoginChallengeMethod::Google => {
+            proof.method != crate::modules::auth::service::PrimaryAuthenticationMethod::Google
+        }
+        LoginChallengeMethod::Unknown => true,
+    }) {
+        return Err(AppError::Internal(
+            "login challenge method does not match its primary proof".into(),
+        ));
+    }
+
+    if method == LoginChallengeMethod::Google {
+        let effective_role =
+            crate::modules::rbac::repository::find_effective_role(&mut *tx, user_id).await?;
+        if effective_role != Some(crate::modules::rbac::policy::EffectiveRole::User) {
+            return Err(AppError::Authentication("invalid credentials".into()));
+        }
+    }
+
     let expires_at = Utc::now() + Duration::seconds(state.config.totp_challenge_ttl_seconds);
     let challenge = repository::create_challenge(&mut *tx, user_id, "totp", expires_at).await?;
+    if let Some(primary) = primary.filter(|proof| {
+        proof.user_id == user_id && proof.security_epoch == user.administrative_security_epoch
+    }) {
+        repository::record_challenge_primary_authentication(
+            &mut *tx,
+            challenge.id,
+            primary.user_id,
+            primary.method.as_str(),
+            primary.verified_at,
+            primary.security_epoch,
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok((challenge.id, "totp".to_string()))
 }
@@ -1917,6 +2131,17 @@ mod tests {
             crypto::totp::decrypt_totp_secret(&key, &encrypted).expect("decrypt should succeed");
 
         assert_eq!(decrypted, plain, "round-trip must preserve plaintext");
+    }
+
+    #[test]
+    fn authenticated_but_unusable_totp_secret_is_rejected() {
+        let key: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, b"short")
+            .expect("encrypt synthetic malformed TOTP seed");
+        let decrypted = crypto::totp::decrypt_totp_secret(&key, &encrypted)
+            .expect("authenticate synthetic ciphertext");
+
+        assert!(build_totp(&decrypted, "TestApp", "test@example.com").is_err());
     }
 
     // ── TOTP code verification ────────────────────────────────────

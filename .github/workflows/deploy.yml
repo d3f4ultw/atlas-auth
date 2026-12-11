@@ -17,17 +17,61 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
           tags: tag:ci
           ping: ${{ secrets.VPS_HOST }}
-      - name: Configure SSH
+      - name: Configure SSH and deploy
         shell: bash
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
         run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "${{ secrets.VPS_SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
-      - name: Deploy
-        shell: bash
-        run: |
+          set +x
+          set -Eeuo pipefail
+          umask 077
+
+          ssh_key_file=""
+          cleanup_ssh_key() {
+            local exit_status=$?
+            trap - EXIT INT TERM HUP
+            unset VPS_SSH_PRIVATE_KEY
+            if [[ -n "$ssh_key_file" ]] && ! rm -f -- "$ssh_key_file"; then
+              echo "Failed to remove the temporary SSH key file" >&2
+              exit_status=1
+            fi
+            exit "$exit_status"
+          }
+          trap cleanup_ssh_key EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap 'exit 129' HUP
+
+          if [[ -z "${VPS_SSH_PRIVATE_KEY:-}" || -z "${VPS_HOST:-}" || -z "${VPS_USER:-}" ]]; then
+            echo "Required deployment secrets are unavailable" >&2
+            exit 1
+          fi
+          if [[ ! "$VPS_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+            echo "VPS_HOST must be an IPv4 address or DNS hostname" >&2
+            exit 1
+          fi
+          if [[ ! "$VPS_USER" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+            echo "VPS_USER has an invalid SSH account name" >&2
+            exit 1
+          fi
+
+          install -m 700 -d "$HOME/.ssh"
+          ssh_key_file="$(mktemp "$HOME/.ssh/deploy_key.XXXXXXXX")"
+          chmod 600 "$ssh_key_file"
+          if ! printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > "$ssh_key_file"; then
+            echo "Unable to prepare the temporary SSH key file" >&2
+            exit 1
+          fi
+          unset VPS_SSH_PRIVATE_KEY
+          ssh-keyscan -H "$VPS_HOST" >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
           ssh \
-            -i ~/.ssh/deploy_key \
-            "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -i "$ssh_key_file" \
+            "$VPS_USER@$VPS_HOST" \
             "sudo -u fenrique /usr/local/bin/deploy-atlas-auth"

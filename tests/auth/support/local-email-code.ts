@@ -16,8 +16,6 @@ export async function readLocalEmailCode(
       cwd: process.cwd(),
       env: {
         ...process.env,
-        AUTH_TEST_PROFILE: 'local',
-        AUTH_TEST_LOCAL_EMAIL_PROVIDER: 'log',
       },
       timeout: 20000,
       maxBuffer: 4096,

@@ -2,6 +2,7 @@ import { createHash, createPublicKey, createSign, generateKeyPairSync, randomByt
 import { createServer } from 'node:http'
 
 const port = Number(process.env.AUTH_TEST_LOCAL_PROVIDER_PORT || process.argv[2] || 3900)
+const bindAddress = process.env.AUTH_TEST_LOCAL_PROVIDER_BIND_ADDRESS || '0.0.0.0'
 const browserOrigin = process.env.AUTH_TEST_LOCAL_PROVIDER_BROWSER_ORIGIN || 'http://localhost:' + port
 const apiOrigin = process.env.AUTH_TEST_LOCAL_PROVIDER_API_ORIGIN || browserOrigin
 const issuer = process.env.AUTH_TEST_LOCAL_PROVIDER_ISSUER || apiOrigin
@@ -213,8 +214,8 @@ server.on('error', error => {
   process.exitCode = 1
 })
 
-server.listen(port, '0.0.0.0', () => {
-  console.log('local OAuth provider ready on port ' + port)
+server.listen(port, bindAddress, () => {
+  console.log('local OAuth provider ready on ' + bindAddress + ':' + port)
 })
 
 function shutdown() {

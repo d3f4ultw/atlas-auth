@@ -1,48 +1,105 @@
 # API/Auth schema snapshot
 
-`apps/api/migrations/*.up.sql` are the authoritative API/Auth schema
-definition. The SQLx migration runner embeds those migration files and owns
-the forward schema history in `_sqlx_migrations`.
+`apps/api/migrations/*.up.sql` are the authoritative API/Auth definitions. The
+native SQLx migrator embeds those bytes and records the forward chain in
+`_sqlx_migrations`. `schema.sql` is generated PostgreSQL 19 schema-only
+final-state evidence, not a migration baseline. Do not edit its schema,
+fingerprint or migration metadata manually.
 
-`schema.sql` is generated PostgreSQL 16 final-state evidence only. It is a
-schema-only snapshot derived from the canonical migration output; do not edit
-it manually and do not treat it as a migration baseline. Regenerate and check
-it with:
+PostgreSQL 19 is the required repository baseline for both API and Web. A
+PostgreSQL 18 dump client cannot dump the existing PostgreSQL 19 server. No
+PostgreSQL 16 compatibility or downgrade is implied by the current contract.
+
+## Reproducible native workflows
+
+Precreate two empty task-owned databases for each selected schema. Supply the
+following values through a private process environment without reading a shared
+`.env` file or printing credentials:
+
+- `SCHEMA_NATIVE_AUTHORIZED=true`
+- Loopback `PGHOST` (`127.0.0.1` or `::1`), `PGPORT`, migration `PGUSER` and private
+  `PGPASSWORD`
+- Optional `SCHEMA_NATIVE_OWNER_ROLE=aa_rbac_<nonce>_owner`, an approved NOLOGIN
+  owner available through controlled same-connection role selection
+- `SCHEMA_NATIVE_API_DATABASE=aa_rbac_<nonce>_api_canonical`
+- `SCHEMA_NATIVE_API_SNAPSHOT_DATABASE=aa_rbac_<nonce>_api_snapshot`
+- `SCHEMA_NATIVE_WEB_DATABASE=aa_rbac_<nonce>_web_canonical`
+- `SCHEMA_NATIVE_WEB_SNAPSHOT_DATABASE=aa_rbac_<nonce>_web_snapshot`
+
+All selected names must be distinct and begin with `aa_rbac_`. API-only aliases
+`SCHEMA_NATIVE_DATABASE` and `SCHEMA_NATIVE_SNAPSHOT_DATABASE` remain supported.
+An inherited `PGDATABASE` must be absent or match one selected target. Alternate
+libpq services, host-address overrides, password files and caller `PGOPTIONS`
+are rejected. The helper creates no database, role, network or container.
+
+With matching host `pg_dump` 19, omit `--dump-container`. When explicitly
+authorized to borrow the matching client from the existing `postgre` server:
 
 ```bash
-scripts/database-schema-bootstrap generate
-scripts/database-schema-bootstrap validate-static
+scripts/database-schema-bootstrap generate --native --api --dump-container postgre
+scripts/database-schema-bootstrap validate-static --api
 ```
 
-## Separate bootstrap and validation paths
+Reset only those task-owned target pairs to empty before each independent
+runtime check, then run:
 
-The canonical API bootstrap path is:
-
-```text
-empty PostgreSQL database
-  → embedded SQLx runner
-  → all 19 API migrations
-  → AuthServer
+```bash
+scripts/database-schema-bootstrap validate-fresh --native --api --dump-container postgre
+scripts/database-schema-bootstrap check-drift --native --api --dump-container postgre
 ```
 
-Normal clean API startup uses this path. The development API container starts
-with an empty API volume and runs `cargo run --bin api-db-migrate` before the
-AuthServer process. The production image contains a separate, explicitly
-authorized one-shot `api-db-migrate-production` executable; it must complete
-successfully before a new AuthServer instance is started.
+Without a scope, plain `generate`, `validate-fresh` and `check-drift` run both
+schemas using the same explicit native resource contract. `--api` or `--web`
+selects one schema. Historical `generate --native` remains API-only; specify
+`--all` for global generation. Static validation also supports `--api`/`--web`.
+Missing resources produce a precondition error without container fallback.
 
-The snapshot-only path is separate validation evidence. The bootstrap tooling
-can load `schema.sql` into a disposable empty database to inspect the final
-object state, while another disposable empty database receives the canonical
-SQLx migration chain. The tooling compares those two results for drift.
+The helper checks every selected database's identity, version, owner selection
+and emptiness before mutation. It uses the actual native API migrator and pnpm
+`12.25.1` for the existing Web migration runner. No dependency installation
+is performed. Controlled role options are supplied on each
+connection; a separate `psql SET ROLE` never configures the Cargo/Web process.
 
-Never load the final API snapshot and then replay the API migrations. That
-would mix two separate bootstrap paths and is not a supported startup or
-deployment procedure. The snapshot does not replace migration history, and
-the canonical runner does not use `schemas/api/schema.sql`.
+The optional existing-container mode uses explicit local socket/port arguments,
+truly unsets service/routing overrides, and compares native/container published
+endpoint, database name, OID and server version. Only read-only identity queries
+and schema dumps run there. Native execution remains the default; no container
+is created, started, reconfigured or selected automatically.
 
-The snapshot contains the complete empty API/Auth structure, including
-`pgcrypto` and the structural SQLx `_sqlx_migrations` table. It contains no
-application rows and no successful migration-history rows. After the
-canonical runner completes, the API database has 15 application tables plus
-`_sqlx_migrations` and exactly 19 successful migration rows.
+## Evidence and publication gates
+
+Both snapshot headers record PostgreSQL 19 source/tool provenance and
+`repository-relative-sha256-v1`. The fingerprint hashes sorted repository-relative
+migration paths and contents, so moving an unchanged checkout does not invalidate
+it. The previous absolute-path hash was not reproducible between checkouts.
+Regeneration must establish canonical/schema equivalence before new metadata is
+published; changing a header alone is not valid drift repair.
+
+Generation applies canonical migrations to one empty database, creates a
+validated candidate, restores it into the independent empty snapshot database,
+and compares complete normalized schema dumps. Every selected artifact must pass
+before any existing snapshot is replaced. No structural SQL or PostgreSQL 19
+session setting is removed for an older server. Existing noise normalization
+removes only dump restrict tokens, owner-comment noise and trailing blank lines.
+
+Checks retain generated markers, fingerprints, migration versions, table/index
+inventories, catalog constraints, zero application rows and migration-history
+rules. Query, migration, restore and dump processes have explicit time bounds;
+raw credential-bearing diagnostics are suppressed before collection. Private
+schema/catalog temporary files are removed at exit. The operator owns target
+creation/reset/cleanup and any separately authorized native HTTP health checks.
+
+The API migration chain and generated snapshot cover 28 migrations and 22 public
+tables: 21 application tables plus `_sqlx_migrations`, with `pgcrypto` and 29
+foreign keys. Regenerate the snapshot through the PostgreSQL 19 workflow whenever
+the authoritative migration chain changes; do not change its metadata manually.
+
+Snapshot-only state has no application or migration-history rows. A canonical
+database migrated from an empty isolated validation target has 28 successful
+migration rows and zero application rows. Never restore the final API snapshot
+and then replay the canonical API chain; those are independent bootstrap paths.
+Normal AuthServer startup uses the canonical migration release procedure.
+
+Schema equivalence does not establish effective ACLs, runtime privileges,
+authentication behavior or the owner/migrator/runtime/provisioner boundary.
+Those require their separate actual-login and application checks.

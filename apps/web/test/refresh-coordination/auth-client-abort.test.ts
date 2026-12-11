@@ -24,9 +24,14 @@ test('the refresh coordinator uses AbortController rather than abandoning an ups
   assert.doesNotMatch(coordinator, /Promise\.race\(/)
 })
 
-test('NUXT_SECRET has no empty fallback and is not configured under runtimeConfig.public', () => {
+test('Auth.js loads NUXT_SECRET through the server-only runtime-secret helper', () => {
   const config = readFileSync(resolve(WEB_ROOT, 'nuxt.config.ts'), 'utf8')
-  assert.match(config, /secret:\s*process\.env\.NUXT_SECRET,/)
-  assert.doesNotMatch(config, /secret:\s*process\.env\.NUXT_SECRET\s*\|\|\s*''/)
+  const authHandler = readFileSync(resolve(WEB_ROOT, 'server/api/auth/[...].ts'), 'utf8')
+  const secretHelper = readFileSync(resolve(WEB_ROOT, 'server/utils/server-secret.ts'), 'utf8')
+
+  assert.match(secretHelper, /readRuntimeSecret\('NUXT_SECRET',\s*\{\s*required:\s*true\s*\}\)/)
+  assert.match(authHandler, /const authSecret = getRequiredServerSecret\(\)/)
+  assert.match(authHandler, /secret:\s*authSecret,/)
+  assert.doesNotMatch(config, /process\.env\.NUXT_SECRET/)
   assert.doesNotMatch(config, /public:\s*\{[\s\S]*secret:/)
 })

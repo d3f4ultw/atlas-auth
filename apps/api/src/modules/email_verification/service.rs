@@ -14,7 +14,10 @@ use crate::common::errors::{AppError, AppResult};
 use crate::common::identity;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens;
-use crate::modules::auth::dto::{AuthUserResponse, LoginResponse};
+use crate::modules::auth::{
+    dto::{AuthUserResponse, LoginResponse},
+    service::{VerifiedAuthentication, VerifiedPrimaryAuthentication},
+};
 use crate::modules::{security_events, users};
 use crate::AppState;
 
@@ -529,6 +532,21 @@ async fn verify_challenge_with_expected_token(
             AppError::Validation("challenge not found, expired, or already used".into())
         })?;
 
+    let primary = crate::modules::two_factor::repository::challenge_primary_authentication(
+        &mut *tx,
+        challenge_id,
+        locked_user.id,
+    )
+    .await?
+    .and_then(|(method, verified_at, security_epoch)| {
+        VerifiedPrimaryAuthentication::from_persisted(
+            locked_user.id,
+            method,
+            verified_at,
+            security_epoch,
+        )
+    });
+
     let token = match expected_token {
         Some((token_id, generation)) => {
             repository::find_active_for_update(&mut *tx, challenge.user_id, token_id, generation)
@@ -635,6 +653,7 @@ async fn verify_challenge_with_expected_token(
     crate::modules::auth::service::issue_session_and_tokens(
         state,
         &fresh_user,
+        primary.map(VerifiedAuthentication::primary),
         ip_address,
         user_agent,
     )

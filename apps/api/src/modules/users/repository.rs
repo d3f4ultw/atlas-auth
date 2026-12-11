@@ -3,6 +3,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
+use crate::modules::rbac::policy::AssignedRole;
 
 #[derive(Debug, sqlx::FromRow)]
 pub struct UserRow {
@@ -14,6 +15,8 @@ pub struct UserRow {
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     pub status: String,
+    pub(crate) role: AssignedRole,
+    pub(crate) administrative_security_epoch: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -28,9 +31,9 @@ pub async fn create_user(
     status: &str,
 ) -> AppResult<UserRow> {
     sqlx::query_as::<_, UserRow>(
-        "INSERT INTO users (id, email, password_hash, first_name, last_name, name, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) \
-         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at",
+        "INSERT INTO users (id, email, password_hash, first_name, last_name, name, status, role) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'user') \
+         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at",
     )
     .bind(Uuid::new_v4())
     .bind(email)
@@ -58,7 +61,7 @@ pub async fn find_user_by_email(
     email: &str,
 ) -> AppResult<Option<UserRow>> {
     sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at \
+        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at \
          FROM users WHERE email = $1",
     )
     .bind(email)
@@ -72,7 +75,7 @@ where
     E: sqlx::Executor<'c, Database = sqlx::Postgres>,
 {
     sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at \
+        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at \
          FROM users WHERE id = $1",
     )
     .bind(id)
@@ -86,7 +89,7 @@ pub async fn find_user_by_id_for_update(
     id: Uuid,
 ) -> AppResult<Option<UserRow>> {
     sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at \
+        "SELECT id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at \
          FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
@@ -105,7 +108,7 @@ pub async fn update_user_name(
     sqlx::query_as::<_, UserRow>(
         "UPDATE users SET first_name = $1, last_name = $2, name = $3, updated_at = NOW() \
          WHERE id = $4 \
-         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at",
+         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at",
     )
     .bind(first_name)
     .bind(last_name)
@@ -116,8 +119,8 @@ pub async fn update_user_name(
     .map_err(AppError::from)
 }
 
-/// Fills only missing separated name parts from a trusted provider profile.
-/// Existing values are authoritative and are never overwritten by login.
+/// Fills only missing separated name parts from a trusted provider profile
+/// Existing values and the assigned role remain authoritative during login
 pub async fn fill_missing_user_name_parts(
     executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     user_id: Uuid,
@@ -128,7 +131,7 @@ pub async fn fill_missing_user_name_parts(
         "UPDATE users SET first_name = COALESCE(first_name, $1), \
          last_name = COALESCE(last_name, $2), updated_at = NOW() \
          WHERE id = $3 \
-         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, created_at, updated_at",
+         RETURNING id, email, email_verified_at, password_hash, name, first_name, last_name, status, role, administrative_security_epoch, created_at, updated_at",
     )
     .bind(first_name)
     .bind(last_name)
@@ -143,12 +146,16 @@ pub async fn update_password_hash(
     user_id: Uuid,
     password_hash: &str,
 ) -> AppResult<()> {
-    sqlx::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
-        .bind(password_hash)
-        .bind(user_id)
-        .execute(executor)
-        .await
-        .map_err(AppError::from)?;
+    sqlx::query(
+        "UPDATE users SET password_hash = $1, \
+         administrative_security_epoch = administrative_security_epoch + 1, updated_at = NOW() \
+         WHERE id = $2",
+    )
+    .bind(password_hash)
+    .bind(user_id)
+    .execute(executor)
+    .await
+    .map_err(AppError::from)?;
     Ok(())
 }
 
@@ -192,6 +199,8 @@ mod tests {
             first_name: None,
             last_name: None,
             status: "active".to_string(),
+            role: AssignedRole::User,
+            administrative_security_epoch: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

@@ -3,7 +3,7 @@
 FROM docker.io/library/node:24-bookworm
 
 RUN corepack enable \
-    && corepack prepare pnpm@11.4.0 --activate \
+    && corepack prepare pnpm@12.25.1 --activate \
     && mkdir -p /pnpm/store
 
 WORKDIR /workspace
