@@ -122,8 +122,9 @@ services:
       start_period: 5s
 
   auth-postgres-dev:
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
       POSTGRES_USER: "${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}"
       POSTGRES_PASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD in the development deployment env}"
@@ -145,8 +146,9 @@ services:
       start_period: 10s
 
   web-postgres-dev:
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${DEV_WEB_POSTGRES_DB:-atlas_web_dev}"
       POSTGRES_USER: "${DEV_WEB_POSTGRES_USER:-atlas_web_dev}"
       POSTGRES_PASSWORD: "${DEV_WEB_POSTGRES_PASSWORD:?Set DEV_WEB_POSTGRES_PASSWORD in the development deployment env}"

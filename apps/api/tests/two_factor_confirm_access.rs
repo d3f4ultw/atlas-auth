@@ -5,6 +5,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
 use api::common::crypto::{self, hash_password};
 use api::common::email::DynEmailSender;
 use api::common::jwt::encode_access_token;
@@ -30,7 +33,12 @@ fn database_url() -> Option<String> {
     std::env::var("DATABASE_URL").ok()
 }
 
-async fn try_pool() -> Option<PgPool> {
+async fn try_test_pools() -> Option<auth_closure::TestPools> {
+    dotenvy::dotenv().ok();
+    if let Some(pools) = auth_closure::try_pools(5).await {
+        return Some(pools);
+    }
+
     let url = database_url()?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
@@ -39,7 +47,10 @@ async fn try_pool() -> Option<PgPool> {
         .await
         .ok()?;
     sqlx::query("SELECT 1").execute(&pool).await.ok()?;
-    Some(pool)
+    Some(auth_closure::TestPools {
+        setup: pool.clone(),
+        runtime: pool,
+    })
 }
 
 fn test_config() -> AppConfig {
@@ -227,16 +238,18 @@ fn test_addr() -> SocketAddr {
 
 #[tokio::test]
 async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, Some("ConfirmAccess123")).await;
     let other_user = create_user(&pool, &config, Some("OtherAccess123")).await;
     let (_second_session_id, second_session_jwt) =
         create_session(&pool, &config, user.user_id).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         &app,
@@ -318,7 +331,7 @@ async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
          FROM sensitive_reauth_challenges WHERE id = $1",
     )
     .bind(disable_challenge_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("load inherited disable challenge");
     let source_visit_expires_at: DateTime<Utc> = sqlx::query_scalar(
@@ -326,7 +339,7 @@ async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
          FROM sensitive_reauth_challenges WHERE id = $1",
     )
     .bind(Uuid::parse_str(&challenge_id).expect("source challenge UUID"))
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("load source expiry");
     assert_eq!(target_action, "disable_two_factor");
@@ -614,7 +627,7 @@ async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
          WHERE id = $1",
     )
     .bind(expired_challenge_id)
-    .execute(&pool)
+    .execute(&runtime_pool)
     .await
     .expect("expire access challenge");
 
@@ -660,7 +673,7 @@ async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
          WHERE id = $1",
     )
     .bind(expired_challenge_id)
-    .execute(&pool)
+    .execute(&runtime_pool)
     .await
     .expect("expire active management visit");
 
@@ -700,14 +713,16 @@ async fn verified_page_grant_is_non_consuming_and_bound_to_user_and_session() {
 
 #[tokio::test]
 async fn active_visit_allows_disable_factor_and_survives_the_mutation() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, Some("VisitDisable123")).await;
     let secret_bytes = enable_test_totp(&pool, user.user_id).await;
-    let app = test_app(&pool, config.clone());
+    let app = test_app(&runtime_pool, config.clone());
     let access_grant_id = obtain_access_grant(&app, &user, "VisitDisable123").await;
 
     let (status, body) = post(
@@ -765,7 +780,7 @@ async fn active_visit_allows_disable_factor_and_survives_the_mutation() {
     )
     .bind(user.user_id)
     .bind(access_grant_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("read disable and visit state");
     assert!(!enabled, "valid inherited TOTP must disable 2FA");
@@ -792,10 +807,12 @@ async fn active_visit_allows_disable_factor_and_survives_the_mutation() {
 
 #[tokio::test]
 async fn active_visit_allows_regeneration_with_a_recovery_code() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, Some("VisitRegenerate123")).await;
     let _secret_bytes = enable_test_totp(&pool, user.user_id).await;
@@ -808,7 +825,7 @@ async fn active_visit_allows_regeneration_with_a_recovery_code() {
         .await
         .expect("insert test recovery code");
 
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
     let access_grant_id = obtain_access_grant(&app, &user, "VisitRegenerate123").await;
     let (status, body) = post(
         &app,
@@ -886,13 +903,15 @@ async fn active_visit_allows_regeneration_with_a_recovery_code() {
 
 #[tokio::test]
 async fn passwordless_account_without_linked_google_identity_is_rejected() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, None).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         &app,
@@ -920,7 +939,7 @@ async fn passwordless_account_without_linked_google_identity_is_rejected() {
          WHERE user_id = $1 AND action = 'access_two_factor_management'",
     )
     .bind(user.user_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("count passwordless access challenges");
     assert_eq!(
@@ -933,14 +952,16 @@ async fn passwordless_account_without_linked_google_identity_is_rejected() {
 
 #[tokio::test]
 async fn passwordless_google_linked_account_selects_provider_reauthentication() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, None).await;
     let linked_account_id = link_google_account(&pool, user.user_id, "linked-google-subject").await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         &app,
@@ -963,7 +984,7 @@ async fn passwordless_google_linked_account_selects_provider_reauthentication() 
          WHERE user_id = $1 AND action = 'access_two_factor_management'",
     )
     .bind(user.user_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("count provider presentation challenges");
     assert_eq!(challenge_count, 0);
@@ -980,13 +1001,15 @@ async fn passwordless_google_linked_account_selects_provider_reauthentication() 
 
 #[tokio::test]
 async fn mutation_start_without_active_visit_does_not_create_password_fallback() {
-    let Some(pool) = try_pool().await else {
+    let Some(pools) = try_test_pools().await else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
+    let pool = pools.setup;
+    let runtime_pool = pools.runtime;
     let config = test_config();
     let user = create_user(&pool, &config, Some("VisitRequired123")).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     for action in ["disable_two_factor", "regenerate_recovery_codes"] {
         let (status, body) = post(
@@ -1010,7 +1033,7 @@ async fn mutation_start_without_active_visit_does_not_create_password_fallback()
          WHERE user_id = $1 AND action IN ('disable_two_factor', 'regenerate_recovery_codes')",
     )
     .bind(user.user_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("count mutation challenges");
     assert_eq!(

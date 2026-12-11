@@ -1,11 +1,43 @@
 #!/usr/bin/env bash
+set +x
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_APP_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+if (( BASH_VERSINFO[0] < 4 )); then
+  echo "Bash 4 or newer is required for deployment configuration parsing" >&2
+  exit 2
+fi
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if [[ "$SCRIPT_PATH" != /* ]]; then
+  SCRIPT_PATH="$PWD/$SCRIPT_PATH"
+fi
+SCRIPT_DIR="${SCRIPT_PATH%/*}"
+[[ -n "$SCRIPT_DIR" ]] || SCRIPT_DIR="/"
+DEFAULT_APP_DIR="${SCRIPT_DIR%/*}"
+[[ -n "$DEFAULT_APP_DIR" ]] || DEFAULT_APP_DIR="/"
 APP_DIR="${DEPLOYMENT_APP_DIR:-$DEFAULT_APP_DIR}"
-DEPLOYMENT_ENV_FILE="${DEPLOYMENT_ENV_FILE:-$APP_DIR/.env.deployment}"
+if [[ "$APP_DIR" != /* ]]; then
+  APP_DIR="$DEFAULT_APP_DIR/$APP_DIR"
+fi
+if ! APP_DIR="$(cd -P -- "$APP_DIR" 2>/dev/null && pwd -P)"; then
+  echo "Application directory is unavailable: ${DEPLOYMENT_APP_DIR:-$DEFAULT_APP_DIR}" >&2
+  exit 1
+fi
+DEPLOYMENT_ENV_FILE="${DEPLOYMENT_ENV_FILE:-.env.deployment}"
+if [[ "$DEPLOYMENT_ENV_FILE" != /* ]]; then
+  DEPLOYMENT_ENV_FILE="$APP_DIR/$DEPLOYMENT_ENV_FILE"
+fi
 TARGET="${1:-all}"
+
+DEPLOYMENT_CONFIG_HELPER="$SCRIPT_DIR/deployment-config.sh"
+if [[ ! -r "$DEPLOYMENT_CONFIG_HELPER" ]]; then
+  DEPLOYMENT_CONFIG_HELPER="$APP_DIR/scripts/deployment-config.sh"
+fi
+if [[ ! -r "$DEPLOYMENT_CONFIG_HELPER" ]]; then
+  echo "Deployment configuration helper is unavailable" >&2
+  exit 1
+fi
+source "$DEPLOYMENT_CONFIG_HELPER"
 
 case "$TARGET" in
   web|api|all) ;;
@@ -21,17 +53,26 @@ if [[ ! -f "$DEPLOYMENT_ENV_FILE" ]]; then
   exit 1
 fi
 
-# The deployment contract contains non-secret resource identifiers only. The
-# application credentials remain in the separate web/API environment files.
-set -a
-# shellcheck disable=SC1090
-source "$DEPLOYMENT_ENV_FILE"
-set +a
+deployment_config_load "$DEPLOYMENT_ENV_FILE" "${DEPLOYMENT_CONFIG_ALLOWED_KEYS[@]}"
 
-COMPOSE_FILE="${DEPLOYMENT_COMPOSE_FILE:-compose.yaml}"
-DEPLOYMENT_API_ENV_FILE="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
-DEPLOYMENT_WEB_ENV_FILE="${DEPLOYMENT_WEB_ENV_FILE:-.env.web.production}"
+DEPLOYMENT_SLUG="${DEPLOYMENT_CONFIG[DEPLOYMENT_SLUG]:-}"
+DEPLOYMENT_PROJECT_NAME="${DEPLOYMENT_CONFIG[DEPLOYMENT_PROJECT_NAME]:-}"
+DEPLOYMENT_WEB_IMAGE="${DEPLOYMENT_CONFIG[DEPLOYMENT_WEB_IMAGE]:-}"
+DEPLOYMENT_API_IMAGE="${DEPLOYMENT_CONFIG[DEPLOYMENT_API_IMAGE]:-}"
+DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX="${DEPLOYMENT_CONFIG[DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX]:-}"
+DEPLOYMENT_NETWORK="${DEPLOYMENT_CONFIG[DEPLOYMENT_NETWORK]:-}"
+DEPLOYMENT_WEB_HOST_PORT="${DEPLOYMENT_CONFIG[DEPLOYMENT_WEB_HOST_PORT]:-}"
+
+COMPOSE_FILE="${DEPLOYMENT_CONFIG[DEPLOYMENT_COMPOSE_FILE]:-compose.yaml}"
+DEPLOYMENT_API_ENV_FILE="${DEPLOYMENT_CONFIG[DEPLOYMENT_API_ENV_FILE]:-.env.api.production}"
+DEPLOYMENT_WEB_ENV_FILE="${DEPLOYMENT_CONFIG[DEPLOYMENT_WEB_ENV_FILE]:-.env.web.production}"
+DEPLOYMENT_API_REPLICAS="${DEPLOYMENT_CONFIG[DEPLOYMENT_API_REPLICAS]:-1}"
+DEPLOYMENT_API_MIGRATOR_DATABASE_URL_FILE="${DEPLOYMENT_CONFIG[DEPLOYMENT_API_MIGRATOR_DATABASE_URL_FILE]:-.secrets/api-migrator-database-url}"
 PREFLIGHT_TMP_DIR=""
+TASK_SECRET_NAME=""
+TASK_SECRET_CREATED=0
+TASK_SECRET_CREATE_IN_PROGRESS=0
+SIGNAL_EXIT_STATUS=0
 
 cd "$APP_DIR"
 
@@ -62,6 +103,8 @@ resolve_deployment_path() {
 
 API_ENV_FILE="$(resolve_deployment_path "$DEPLOYMENT_API_ENV_FILE")"
 WEB_ENV_FILE="$(resolve_deployment_path "$DEPLOYMENT_WEB_ENV_FILE")"
+DEPLOYMENT_API_MIGRATOR_DATABASE_URL_FILE="$(resolve_deployment_path "$DEPLOYMENT_API_MIGRATOR_DATABASE_URL_FILE")"
+COMPOSE_FILE="$(resolve_deployment_path "$COMPOSE_FILE")"
 
 for deployment_name in DEPLOYMENT_SLUG DEPLOYMENT_PROJECT_NAME DEPLOYMENT_NETWORK; do
   if [[ ! "${!deployment_name}" =~ ^[a-z0-9][a-z0-9_.-]*$ ]]; then
@@ -70,12 +113,18 @@ for deployment_name in DEPLOYMENT_SLUG DEPLOYMENT_PROJECT_NAME DEPLOYMENT_NETWOR
   fi
 done
 
-if [[ ! "$DEPLOYMENT_WEB_HOST_PORT" =~ ^[0-9]+$ ]] || (( DEPLOYMENT_WEB_HOST_PORT < 1 || DEPLOYMENT_WEB_HOST_PORT > 65535 )); then
+if [[ ! "$DEPLOYMENT_WEB_HOST_PORT" =~ ^[0-9]{1,5}$ ]]; then
+  echo "DEPLOYMENT_WEB_HOST_PORT must be a valid TCP port" >&2
+  exit 1
+fi
+DEPLOYMENT_WEB_HOST_PORT_NUMBER=$((10#$DEPLOYMENT_WEB_HOST_PORT))
+if (( DEPLOYMENT_WEB_HOST_PORT_NUMBER < 1 || DEPLOYMENT_WEB_HOST_PORT_NUMBER > 65535 )); then
   echo "DEPLOYMENT_WEB_HOST_PORT must be a valid TCP port" >&2
   exit 1
 fi
 
 COMPOSE_ARGS=(
+  --podman-path "$APP_DIR/scripts/atlas-podman"
   --env-file "$DEPLOYMENT_ENV_FILE"
   -p "$DEPLOYMENT_PROJECT_NAME"
   -f "$COMPOSE_FILE"
@@ -84,17 +133,126 @@ COMPOSE_ARGS=(
 WEB_ROLLBACK_TAG=""
 API_ROLLBACK_TAG=""
 
-compose() {
-  podman-compose "${COMPOSE_ARGS[@]}" "$@"
+run_with_allowlisted_environment() {
+  local profile="$1"
+  local executable="$2"
+  shift 2
+  # Base child allowlist: PATH, HOME, USER, LOGNAME, XDG_RUNTIME_DIR, TMPDIR, LANG, and LC_ALL
+  local -a safe_environment=("PATH=${PATH:-/usr/bin:/bin}")
+
+  [[ -z "${HOME:-}" ]] || safe_environment+=("HOME=$HOME")
+  [[ -z "${USER:-}" ]] || safe_environment+=("USER=$USER")
+  [[ -z "${LOGNAME:-}" ]] || safe_environment+=("LOGNAME=$LOGNAME")
+  [[ -z "${XDG_RUNTIME_DIR:-}" ]] || safe_environment+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+  [[ -z "${TMPDIR:-}" ]] || safe_environment+=("TMPDIR=$TMPDIR")
+  [[ -z "${LANG:-}" ]] || safe_environment+=("LANG=$LANG")
+  [[ -z "${LC_ALL:-}" ]] || safe_environment+=("LC_ALL=$LC_ALL")
+
+  case "$profile" in
+    standard)
+      ;;
+    git-auth)
+      # Keep Git's configured helpers plus the explicit SSH and askpass handles
+      [[ -z "${SSH_AUTH_SOCK:-}" ]] || safe_environment+=("SSH_AUTH_SOCK=$SSH_AUTH_SOCK")
+      [[ -z "${SSH_AGENT_PID:-}" ]] || safe_environment+=("SSH_AGENT_PID=$SSH_AGENT_PID")
+      [[ -z "${GIT_SSH:-}" ]] || safe_environment+=("GIT_SSH=$GIT_SSH")
+      [[ -z "${GIT_SSH_COMMAND:-}" ]] || safe_environment+=("GIT_SSH_COMMAND=$GIT_SSH_COMMAND")
+      [[ -z "${GIT_ASKPASS:-}" ]] || safe_environment+=("GIT_ASKPASS=$GIT_ASKPASS")
+      [[ -z "${SSH_ASKPASS:-}" ]] || safe_environment+=("SSH_ASKPASS=$SSH_ASKPASS")
+      [[ -z "${SSH_ASKPASS_REQUIRE:-}" ]] || safe_environment+=("SSH_ASKPASS_REQUIRE=$SSH_ASKPASS_REQUIRE")
+      [[ -z "${GIT_TERMINAL_PROMPT:-}" ]] || safe_environment+=("GIT_TERMINAL_PROMPT=$GIT_TERMINAL_PROMPT")
+      [[ -z "${DISPLAY:-}" ]] || safe_environment+=("DISPLAY=$DISPLAY")
+      [[ -z "${WAYLAND_DISPLAY:-}" ]] || safe_environment+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+      ;;
+    *)
+      echo "Unknown child environment profile" >&2
+      return 2
+      ;;
+  esac
+
+  command env -i "${safe_environment[@]}" "$executable" "$@"
 }
 
-cleanup_preflight() {
+run_external() {
+  local profile="$1"
+  local command_name="$2"
+  shift 2
+  local executable
+
+  executable="$(type -P "$command_name" 2>/dev/null)" || {
+    printf '%s executable not found in PATH\n' "$command_name" >&2
+    return 127
+  }
+  run_with_allowlisted_environment "$profile" "$executable" "$@"
+}
+
+podman() {
+  run_external standard podman --remote=false "$@"
+}
+
+podman_compose() {
+  run_external standard podman-compose "$@"
+}
+
+podman_local() {
+  podman "$@"
+}
+
+compose() {
+  podman_compose "${COMPOSE_ARGS[@]}" "$@"
+}
+
+remove_task_secret() {
+  (( TASK_SECRET_CREATED )) || return 0
+
+  if ! podman_local secret rm "$TASK_SECRET_NAME" >/dev/null 2>&1; then
+    echo "Failed to remove the task-owned migration secret" >&2
+    return 1
+  fi
+
+  TASK_SECRET_CREATED=0
+  TASK_SECRET_NAME=""
+}
+
+cleanup_task_resources() {
+  local exit_status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+
+  if ! remove_task_secret; then
+    exit_status=1
+  fi
   if [[ -n "$PREFLIGHT_TMP_DIR" && -d "$PREFLIGHT_TMP_DIR" ]]; then
-    rm -rf -- "$PREFLIGHT_TMP_DIR"
+    if ! run_external standard rm -rf -- "$PREFLIGHT_TMP_DIR"; then
+      echo "Failed to remove temporary deployment preflight files" >&2
+      exit_status=1
+    fi
+  fi
+
+  exit "$exit_status"
+}
+
+handle_deployment_signal() {
+  local signal_status="$1"
+  if (( TASK_SECRET_CREATE_IN_PROGRESS )); then
+    if (( SIGNAL_EXIT_STATUS == 0 )); then
+      SIGNAL_EXIT_STATUS="$signal_status"
+    fi
+    return
+  fi
+  exit "$signal_status"
+}
+
+exit_if_signaled() {
+  if (( SIGNAL_EXIT_STATUS != 0 )); then
+    exit "$SIGNAL_EXIT_STATUS"
   fi
 }
 
-trap cleanup_preflight EXIT
+trap cleanup_task_resources EXIT
+trap 'handle_deployment_signal 130' INT
+trap 'handle_deployment_signal 143' TERM
+trap 'handle_deployment_signal 129' HUP
 
 run_production_preflight() {
   if [[ ! -f "$COMPOSE_FILE" ]]; then
@@ -102,12 +260,7 @@ run_production_preflight() {
     return 1
   fi
 
-  if ! command -v node >/dev/null 2>&1; then
-    echo "Node.js is required to run the production deployment preflight" >&2
-    return 1
-  fi
-
-  PREFLIGHT_TMP_DIR="$(mktemp -d)"
+  PREFLIGHT_TMP_DIR="$(run_external standard mktemp -d)"
   local rendered_config="$PREFLIGHT_TMP_DIR/compose.rendered"
   local compose_error="$PREFLIGHT_TMP_DIR/compose.error"
 
@@ -126,15 +279,121 @@ run_production_preflight() {
     return 1
   fi
 
-  node "$APP_DIR/scripts/deployment-preflight.mjs" \
+  run_external standard node "$APP_DIR/scripts/deployment-preflight.mjs" \
     --compose-config "$rendered_config" \
+    --compose-file "$COMPOSE_FILE" \
     --api-env "$API_ENV_FILE" \
     --web-env "$WEB_ENV_FILE" \
     --expected-web-port "$DEPLOYMENT_WEB_HOST_PORT" \
-    --api-replicas "${DEPLOYMENT_API_REPLICAS:-1}"
+    --api-replicas "$DEPLOYMENT_API_REPLICAS"
 }
 
-git pull --ff-only
+help_has_token() {
+  local help_text="$1" capability="$2"
+  [[ "$help_text" =~ (^|[[:space:],])${capability}([=,[:space:]]|$) ]]
+}
+
+require_help_capability() {
+  local help_text="$1" capability="$2" tool_name="$3"
+  if ! help_has_token "$help_text" "$capability"; then
+    printf '%s does not support required capability: %s\n' "$tool_name" "$capability" >&2
+    return 1
+  fi
+}
+
+check_deployment_capabilities() {
+  local target="$1" rootless_mode global_help up_help logs_help secret_help run_help capability
+
+  if ! type -P node >/dev/null 2>&1; then
+    echo "Node.js is required to run the production deployment preflight" >&2
+    return 1
+  fi
+  if ! type -P podman-compose >/dev/null 2>&1; then
+    echo "podman-compose executable not found in PATH; install the configured Compose provider" >&2
+    return 1
+  fi
+  if ! type -P podman >/dev/null 2>&1; then
+    echo "Podman executable not found in PATH" >&2
+    return 1
+  fi
+  if (( EUID == 0 )); then
+    echo "Run deployment as the non-root user that owns the rootless Podman store" >&2
+    return 1
+  fi
+  if [[ ! -x "$APP_DIR/scripts/atlas-podman" ]]; then
+    echo "The local Podman Compose wrapper is unavailable: $APP_DIR/scripts/atlas-podman" >&2
+    return 1
+  fi
+
+  rootless_mode="$(podman_local info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" || {
+    echo "The local rootless Podman engine is unavailable; check this user's Podman setup" >&2
+    return 1
+  }
+  if [[ "$rootless_mode" != true ]]; then
+    echo "The deployment requires the local rootless Podman engine" >&2
+    return 1
+  fi
+
+  if ! global_help="$(podman_compose --help 2>&1)" \
+    || ! up_help="$(podman_compose up --help 2>&1)" \
+    || ! logs_help="$(podman_compose logs --help 2>&1)"; then
+    echo "Unable to inspect the configured podman-compose provider" >&2
+    return 1
+  fi
+  for capability in --env-file --podman-path -f -p; do
+    require_help_capability "$global_help" "$capability" podman-compose || return 1
+  done
+  for capability in config up logs; do
+    require_help_capability "$global_help" "$capability" podman-compose || return 1
+  done
+  for capability in --no-build --no-deps --force-recreate; do
+    require_help_capability "$up_help" "$capability" 'podman-compose up' || return 1
+  done
+  if ! help_has_token "$up_help" --detach && ! help_has_token "$up_help" -d; then
+    echo "podman-compose up does not support detached mode required for deployment" >&2
+    return 1
+  fi
+  require_help_capability "$logs_help" --tail 'podman-compose logs' || return 1
+
+  if [[ "$target" != web ]]; then
+    local podman_version podman_major podman_minor podman_patch
+    if ! podman_version="$(podman_local version --format '{{.Client.Version}}' 2>/dev/null)"; then
+      echo "Unable to determine the Podman version required for migration secret mounts" >&2
+      return 1
+    fi
+    if [[ "$podman_version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+      podman_major="${BASH_REMATCH[1]}"
+      podman_minor="${BASH_REMATCH[2]}"
+      podman_patch="${BASH_REMATCH[3]}"
+    else
+      echo "Unable to parse the Podman version required for migration secret mounts" >&2
+      return 1
+    fi
+    if (( 10#$podman_major < 3
+      || (10#$podman_major == 3 && 10#$podman_minor < 4)
+      || (10#$podman_major == 3 && 10#$podman_minor == 4 && 10#$podman_patch < 3) )); then
+      echo "Podman 3.4.3 or newer is required for file-backed migration secret mounts" >&2
+      return 1
+    fi
+
+    if ! secret_help="$(podman_local secret create --help 2>&1)" \
+      || ! run_help="$(podman_local run --help 2>&1)"; then
+      echo "Unable to inspect Podman migration secret and run capabilities" >&2
+      return 1
+    fi
+    require_help_capability "$secret_help" --driver 'Podman secret create' || return 1
+    if [[ "$secret_help" != *"file"* ]]; then
+      echo "Podman secret create does not list the required file driver" >&2
+      return 1
+    fi
+    for capability in --rm --secret --network --entrypoint --env; do
+      require_help_capability "$run_help" "$capability" 'Podman run' || return 1
+    done
+  fi
+}
+
+check_deployment_capabilities "$TARGET"
+run_external git-auth git pull --ff-only
 
 run_production_preflight
 
@@ -150,7 +409,7 @@ is_deployable_fingerprint() {
 }
 
 compute_web_source_fingerprint() {
-  WEB_SOURCE_FINGERPRINT="$(bash "$APP_DIR/scripts/web-source-fingerprint" "$APP_DIR")"
+  WEB_SOURCE_FINGERPRINT="$(run_external standard bash "$APP_DIR/scripts/web-source-fingerprint" "$APP_DIR")"
   if ! is_deployable_fingerprint "$WEB_SOURCE_FINGERPRINT"; then
     echo "The Web source fingerprint is missing or malformed" >&2
     return 1
@@ -159,7 +418,7 @@ compute_web_source_fingerprint() {
 }
 
 compute_api_source_fingerprint() {
-  API_SOURCE_FINGERPRINT="$(bash "$APP_DIR/scripts/api-source-fingerprint" "$APP_DIR")"
+  API_SOURCE_FINGERPRINT="$(run_external standard bash "$APP_DIR/scripts/api-source-fingerprint" "$APP_DIR")"
   if ! is_deployable_fingerprint "$API_SOURCE_FINGERPRINT"; then
     echo "The API source fingerprint is missing or malformed" >&2
     return 1
@@ -168,7 +427,7 @@ compute_api_source_fingerprint() {
 }
 
 preserve_web_rollback() {
-  WEB_ROLLBACK_TAG="${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX}-$(date -u +%Y%m%d%H%M%S)"
+  WEB_ROLLBACK_TAG="${DEPLOYMENT_WEB_ROLLBACK_IMAGE_PREFIX}-$(run_external standard date -u +%Y%m%d%H%M%S)"
 
   podman tag \
     "$DEPLOYMENT_WEB_IMAGE" \
@@ -179,7 +438,7 @@ preserve_web_rollback() {
 
 preserve_api_rollback() {
   local image_prefix="${DEPLOYMENT_API_IMAGE%:*}"
-  API_ROLLBACK_TAG="${image_prefix}:rollback-$(date -u +%Y%m%d%H%M%S)"
+  API_ROLLBACK_TAG="${image_prefix}:rollback-$(run_external standard date -u +%Y%m%d%H%M%S)"
 
   podman tag \
     "$DEPLOYMENT_API_IMAGE" \
@@ -205,7 +464,7 @@ prune_old_rollback_tags() {
     [[ "$tag" == rollback* ]] || continue
     [[ "$image_ref:$tag" == "$retained_tag" ]] && continue
 
-    if grep -q "^${image_id}" <<< "$running_image_ids"; then
+    if run_external standard grep -q "^${image_id}" <<< "$running_image_ids"; then
       echo "Retaining running rollback image $image_ref:$tag ($image_id)" >&2
       continue
     fi
@@ -226,13 +485,13 @@ show_logs() {
 
 wait_for_web() {
   for attempt in {1..20}; do
-    if curl --fail --silent \
+    if run_external standard curl --fail --silent \
       "http://127.0.0.1:${DEPLOYMENT_WEB_HOST_PORT}/api/health" >/dev/null; then
       echo "Web service is healthy"
       return 0
     fi
 
-    sleep 2
+    run_external standard sleep 2
   done
 
   echo "The web service did not become healthy in time" >&2
@@ -249,7 +508,7 @@ build_web() {
     -t "$DEPLOYMENT_WEB_IMAGE" \
     .
 
-  WEB_EXPECTED_IMAGE_ID="$(bash "$APP_DIR/scripts/deployment-runtime-parity" \
+  WEB_EXPECTED_IMAGE_ID="$(run_external standard bash "$APP_DIR/scripts/deployment-runtime-parity" \
     record \
     "$DEPLOYMENT_WEB_IMAGE" \
     "$WEB_SOURCE_FINGERPRINT" \
@@ -266,7 +525,7 @@ build_api() {
     -t "$DEPLOYMENT_API_IMAGE" \
     .
 
-  API_EXPECTED_IMAGE_ID="$(bash "$APP_DIR/scripts/deployment-runtime-parity" \
+  API_EXPECTED_IMAGE_ID="$(run_external standard bash "$APP_DIR/scripts/deployment-runtime-parity" \
     record \
     "$DEPLOYMENT_API_IMAGE" \
     "$API_SOURCE_FINGERPRINT" \
@@ -277,41 +536,106 @@ build_api() {
 }
 
 run_production_api_migrations() {
-  local api_env_file="${DEPLOYMENT_API_ENV_FILE:-.env.api.production}"
-  local database_url
-  if [[ "$api_env_file" != /* ]]; then
-    api_env_file="$APP_DIR/$api_env_file"
-  fi
-
-  if [[ ! -f "$api_env_file" ]]; then
-    echo "Production API environment file not found: $api_env_file" >&2
-    return 1
-  fi
-
+  local secret_file="$DEPLOYMENT_API_MIGRATOR_DATABASE_URL_FILE"
   echo "Running the explicitly authorized production API migration step"
 
-  # podman-compose normalizes quoted .env values, while podman --env-file
-  # preserves the surrounding quotes. The migration binary only needs the
-  # database URL, so pass its normalized value explicitly without logging it.
-  database_url="$(awk -F= '$1 == "DATABASE_URL" { sub(/^[^=]*=/, ""); print; exit }' "$api_env_file")"
-  if [[ "$database_url" == \"*\" ]]; then
-    database_url="${database_url:1:${#database_url}-2}"
-  elif [[ "$database_url" == \'*\' ]]; then
-    database_url="${database_url:1:${#database_url}-2}"
-  fi
-  if [[ -z "$database_url" || "$database_url" != *://* ]]; then
-    echo "DATABASE_URL is missing or malformed in $api_env_file" >&2
+  if ! validate_migrator_database_url_file "$secret_file"; then
+    echo "The private migration database URL file is unavailable or invalid" >&2
     return 1
   fi
 
-  podman run --rm \
+  create_migrator_secret "$secret_file"
+
+  local migration_status=0
+  if podman_local run --rm \
     --network "$DEPLOYMENT_NETWORK" \
-    -e "DATABASE_URL=$database_url" \
+    --secret "$TASK_SECRET_NAME,type=mount,target=/run/secrets/api-database-url,uid=1000,gid=1000,mode=0400" \
+    -e DATABASE_URL_FILE=/run/secrets/api-database-url \
     -e APP_ENV=production \
     -e API_MIGRATION_MODE=production \
     -e API_MIGRATION_AUTHORIZED=true \
     --entrypoint /app/api-db-migrate-production \
-    "$DEPLOYMENT_API_IMAGE"
+    "$DEPLOYMENT_API_IMAGE" >/dev/null 2>&1; then
+    migration_status=0
+  else
+    migration_status=$?
+  fi
+
+  if ! remove_task_secret; then
+    return 1
+  fi
+  if (( migration_status != 0 )); then
+    echo "Production API migration failed; dependent deployment operations were stopped" >&2
+    return "$migration_status"
+  fi
+}
+
+validate_migrator_database_url_file() {
+  local secret_file="$1"
+  local owner mode mode_bits file_size database_url remainder
+  local LC_ALL=C
+
+  if [[ -L "$secret_file" || ! -f "$secret_file" || ! -r "$secret_file" ]]; then
+    return 1
+  fi
+
+  owner="$(run_external standard stat -c '%u' -- "$secret_file" 2>/dev/null)" || return 1
+  [[ "$owner" == "$EUID" ]] || return 1
+
+  mode="$(run_external standard stat -c '%a' -- "$secret_file" 2>/dev/null)" || return 1
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+  mode_bits=$((8#$mode))
+  (( (mode_bits & 07177) == 0 && (mode_bits & 0400) != 0 )) || return 1
+
+  file_size="$(run_external standard stat -c '%s' -- "$secret_file" 2>/dev/null)" || return 1
+  [[ "$file_size" =~ ^[0-9]+$ ]] || return 1
+  (( file_size > 0 && file_size <= 65536 )) || return 1
+
+  database_url=""
+  if IFS= read -r -d '' database_url < "$secret_file"; then
+    return 1
+  fi
+  if [[ "$database_url" == *$'\n' ]]; then
+    database_url="${database_url%$'\n'}"
+    [[ "$database_url" != *$'\r' ]] || database_url="${database_url%$'\r'}"
+  fi
+  [[ -n "$database_url" && "$database_url" != *[[:space:]]* ]] || return 1
+
+  case "$database_url" in
+    postgres://*) remainder="${database_url#postgres://}" ;;
+    postgresql://*) remainder="${database_url#postgresql://}" ;;
+    *) return 1 ;;
+  esac
+  [[ -n "$remainder" && "$remainder" != /* ]]
+}
+
+create_migrator_secret() {
+  local secret_file="$1"
+  local secret_uuid
+  IFS= read -r secret_uuid < /proc/sys/kernel/random/uuid
+  TASK_SECRET_NAME="atlas-api-migrator-$secret_uuid"
+
+  if podman_local secret inspect "$TASK_SECRET_NAME" >/dev/null 2>&1; then
+    echo "A pre-existing migration secret name collision was detected" >&2
+    return 1
+  fi
+
+  TASK_SECRET_CREATE_IN_PROGRESS=1
+  if podman_local secret create --driver=file "$TASK_SECRET_NAME" "$secret_file" >/dev/null 2>&1; then
+    TASK_SECRET_CREATED=1
+    TASK_SECRET_CREATE_IN_PROGRESS=0
+  else
+    local create_status=$?
+    TASK_SECRET_CREATE_IN_PROGRESS=0
+    if (( SIGNAL_EXIT_STATUS != 0 )); then
+      exit "$SIGNAL_EXIT_STATUS"
+    fi
+    TASK_SECRET_NAME=""
+    echo "Unable to create the task-owned migration secret" >&2
+    return "$create_status"
+  fi
+
+  exit_if_signaled
 }
 
 verify_api_image_fingerprint() {
@@ -326,8 +650,8 @@ verify_api_image_fingerprint() {
   image_env="$(podman image inspect \
     --format '{{range .Config.Env}}{{println .}}{{end}}' \
     "$DEPLOYMENT_API_IMAGE" 2>/dev/null \
-    | awk -F= '$1 == "API_SOURCE_FINGERPRINT" { print substr($0, index($0, "=") + 1) }' \
-    | tr -d '\r\n' || true)"
+    | run_external standard awk -F= '$1 == "API_SOURCE_FINGERPRINT" { print substr($0, index($0, "=") + 1) }' \
+    | run_external standard tr -d '\r\n' || true)"
 
   image_artifact="$(podman run --rm \
     --entrypoint /bin/sh \
@@ -354,7 +678,7 @@ verify_api_image_fingerprint() {
 }
 
 verify_web_runtime_parity() {
-  bash "$APP_DIR/scripts/deployment-runtime-parity" \
+  run_external standard bash "$APP_DIR/scripts/deployment-runtime-parity" \
     verify \
     web \
     "${DEPLOYMENT_SLUG}-web" \
@@ -364,7 +688,7 @@ verify_web_runtime_parity() {
 }
 
 verify_api_container_parity() {
-  bash "$APP_DIR/scripts/deployment-runtime-parity" \
+  run_external standard bash "$APP_DIR/scripts/deployment-runtime-parity" \
     verify \
     api \
     "${DEPLOYMENT_SLUG}-api" \
@@ -418,7 +742,7 @@ verify_api_runtime() {
       return 0
     fi
 
-    sleep 2
+    run_external standard sleep 2
   done
 
   echo "The running API fingerprint did not match the source and image" >&2
@@ -429,7 +753,7 @@ verify_api_runtime() {
 inspect_api_logs() {
   local matches
   matches="$(compose logs --tail 50 api 2>&1 \
-    | grep -iE 'error|warn|panic|fingerprint|health|configuration' || true)"
+    | run_external standard grep -iE 'error|warn|panic|fingerprint|health|configuration' || true)"
   if [[ -n "$matches" ]]; then
     printf '%s\n' "$matches" >&2
   else

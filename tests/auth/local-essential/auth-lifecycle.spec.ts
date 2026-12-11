@@ -1,4 +1,4 @@
-import { test, expect, type Browser, type BrowserContext, type Page } from '@playwright/test'
+import { test, expect, type Browser, type BrowserContext, type Page, type Route } from '@playwright/test'
 import { bodyString, gotoHydratedAuthPage, requestJson, webOrigin } from '../support/api'
 import { readLocalEmailCode } from '../support/local-email-code'
 import { secretFromOtpUri, totp } from '../support/totp'
@@ -44,15 +44,58 @@ test.describe.serial('local essential auth profile', () => {
   }
 
   async function fillTotpCodeOnPage(code: string) {
-    // The challenge is entered through SPA navigation after the OAuth
-    // callback; wait for its async setup to finish before filling the
-    // controlled digit inputs.
-    await page.waitForTimeout(1_000)
+    await page.waitForLoadState('networkidle')
+    await expect(page.locator('#totp-code-1')).toBeVisible()
     const completion = page.waitForURL(/\/dashboard/, { timeout: 120_000 })
-    for (const [index, character] of [...code].entries()) {
-      await page.locator(`#totp-code-${index + 1}`).fill(character)
+    const challengeResponsePromise = page.waitForResponse(
+      response => response.request().method() === 'POST'
+        && new URL(response.url()).pathname === '/api/bff/auth/2fa/challenge',
+      { timeout: 30_000 },
+    )
+    let releaseChallengeRequest!: () => void
+    const challengeRequestGate = new Promise<void>((resolve) => {
+      releaseChallengeRequest = resolve
+    })
+    const challengeRoute = '**/api/bff/auth/2fa/challenge'
+    let challengeRequestsHeld = 0
+    const continueChallengeRequest = async (route: Route) => {
+      if (route.request().method() === 'POST') {
+        challengeRequestsHeld += 1
+        await challengeRequestGate
+      }
+      await route.continue()
     }
-    await completion
+
+    // Keep real verification pending until the digit assertions finish
+    await page.route(challengeRoute, continueChallengeRequest)
+    try {
+      for (const [index, character] of [...code].entries()) {
+        const input = page.locator(`#totp-code-${index + 1}`)
+        await expect(input).toBeEnabled()
+        await input.fill(character)
+        expect((await input.inputValue()) === character).toBe(true)
+      }
+      const renderedDigits = await Promise.all(
+        [...code].map((_, index) => page.locator(`#totp-code-${index + 1}`).inputValue()),
+      )
+      expect(renderedDigits.every((digit, index) => digit === [...code][index])).toBe(true)
+
+      releaseChallengeRequest()
+
+      const challengeResponse = await challengeResponsePromise
+      expect(challengeRequestsHeld).toBe(1)
+      const challengeBody = await challengeResponse.json() as { authenticated?: unknown }
+      const alertVisible = await page.getByRole('alert').isVisible().catch(() => false)
+      expect({
+        status: challengeResponse.status(),
+        authenticated: challengeBody.authenticated === true,
+        alertVisible,
+      }).toEqual({ status: 200, authenticated: true, alertVisible: false })
+      await completion
+    } finally {
+      releaseChallengeRequest()
+      await page.unroute(challengeRoute, continueChallengeRequest)
+    }
   }
 
   test.beforeAll(async ({ browser: browserFixture }: { browser: Browser }) => {
@@ -103,7 +146,7 @@ test.describe.serial('local essential auth profile', () => {
     expect(meAfterVerification.status, meAfterVerification.text).toBe(200)
     expect(meAfterVerification.body).toMatchObject({ user: { email } })
     await page.reload()
-    await expect(page).toHaveURL(/\/dashboard/)
+    await expect(page).toHaveURL(/\/profile\/sessions/)
 
     const duplicate = await post('/api/bff/auth/register', {
       firstName: 'Atlas',
@@ -111,8 +154,8 @@ test.describe.serial('local essential auth profile', () => {
       email,
       password,
     })
-    expect(duplicate.status, duplicate.text).toBe(200)
-    expect(duplicate.body).toMatchObject({ status: 'ok' })
+    expect(duplicate.status, duplicate.text).toBe(202)
+    expect(duplicate.body).toMatchObject({ status: 'accepted' })
 
     const logout = await post('/api/bff/auth/logout', {})
     expect(logout.status, logout.text).toBe(200)

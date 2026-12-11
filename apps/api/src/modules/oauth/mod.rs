@@ -84,6 +84,27 @@ async fn validate_bearer_session(state: &AppState, headers: &HeaderMap) -> AppRe
     Ok((context.user.id, context.session.id))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/google/start",
+    tag = "2fa",
+    summary = "Start sensitive Google reauthentication",
+    description = "Starts Google OIDC reauthentication for access to protected two-factor management. The transaction ID is an internal BFF handoff and must remain in an HttpOnly cookie.",
+    security(
+        ("bearer_auth" = [])
+    ),
+    params(
+        ("x-auth-sensitive-oidc-browser-proof" = String, Header, description = "BFF-generated browser proof for this sensitive OIDC flow")
+    ),
+    responses(
+        (status = 200, description = "Google authorization URL and internal transaction handoff", body = crate::modules::openapi::dto::SensitiveGoogleReauthStartApiResponse),
+        (status = 400, description = "Browser proof, account state, or Google reauthentication rejected", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorResponse),
+        (status = 403, description = "This account cannot use sensitive Google reauthentication", body = ErrorResponse),
+        (status = 429, description = "Too many requests", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse)
+    )
+)]
 async fn sensitive_google_start_handler(
     State(state): State<AppState>,
     Extension(client_ip): Extension<CanonicalClientIp>,
@@ -109,6 +130,32 @@ async fn sensitive_google_start_handler(
     Ok(Json(ApiResponse::ok(response)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/2fa/sensitive/google/callback",
+    tag = "2fa",
+    summary = "Complete sensitive Google reauthentication",
+    description = "Consumes the one-time OIDC transaction and returns an internal access-grant handoff. The BFF must store the grant in an HttpOnly cookie and must not expose it to browser JavaScript.",
+    security(
+        ("bearer_auth" = [])
+    ),
+    params(
+        ("x-auth-sensitive-oidc-browser-proof" = String, Header, description = "BFF-generated browser proof bound to the start request")
+    ),
+    request_body(
+        content = dto::SensitiveGoogleReauthCallbackRequest,
+        description = "One-time transaction ID and Google OIDC callback fields"
+    ),
+    responses(
+        (status = 200, description = "Google identity reauthenticated; access-grant handoff returned", body = crate::modules::openapi::dto::SensitiveGoogleReauthCallbackApiResponse),
+        (status = 400, description = "The callback, transaction, or Google identity was rejected", body = ErrorResponse),
+        (status = 401, description = "Missing or invalid bearer token", body = ErrorResponse),
+        (status = 403, description = "This account cannot use sensitive Google reauthentication", body = ErrorResponse),
+        (status = 422, description = "Malformed request body", body = ErrorResponse),
+        (status = 429, description = "Too many requests", body = ErrorResponse),
+        (status = 500, description = "Internal server error", body = ErrorResponse)
+    )
+)]
 async fn sensitive_google_callback_handler(
     State(state): State<AppState>,
     Extension(client_ip): Extension<CanonicalClientIp>,

@@ -6,9 +6,6 @@ import { test } from 'node:test'
 
 import { parseComposeConfig, validateDeployment } from './deployment-preflight.mjs'
 
-const JWT_SECRET = 'j'.repeat(32)
-const TOTP_KEY = '0'.repeat(64)
-
 function validCompose() {
   return {
     name: 'atlas-auth',
@@ -21,8 +18,8 @@ function validCompose() {
           AUTH_ORIGIN: 'https://app.example.com/api/auth',
           NUXT_PUBLIC_WEB_URL: 'https://app.example.com',
           NUXT_AUTH_SERVER_BASE_URL: 'http://api:3000',
-          NUXT_SECRET: 'web-secret-fixture',
-          NUXT_WEB_DB_URL: 'postgresql://web:password@web-postgres:5432/web',
+          NUXT_SECRET_FILE: '/run/secrets/web-nuxt-secret',
+          NUXT_WEB_DB_URL_FILE: '/run/secrets/web-database-url',
           NUXT_AUTH_CHALLENGE_COOKIE_NAME: 'application.challenge-token',
           NUXT_SENSITIVE_REAUTH_COOKIE_NAME: 'application.sensitive-reauth',
           NUXT_CLIENT_IP_MODE: 'trusted-header',
@@ -39,9 +36,10 @@ function validCompose() {
           OPENAPI_SWAGGER_UI_ENABLED: 'false',
           AUTH_CLIENT_IP_MODE: 'trusted-header',
           AUTH_TRUSTED_BFF_CIDRS: '10.0.0.0/8',
-          DATABASE_URL: 'postgresql://api:password@auth-postgres:5432/auth',
-          JWT_ACCESS_SECRET: JWT_SECRET,
-          TOTP_ENCRYPTION_KEY: TOTP_KEY,
+          DATABASE_URL_FILE: '/run/secrets/api-database-url',
+          JWT_ACCESS_SECRET_FILE: '/run/secrets/api-jwt-access-secret',
+          TOTP_ENCRYPTION_KEY_FILE: '/run/secrets/api-totp-encryption-key',
+          EMAIL_OUTBOX_ENCRYPTION_KEY_FILE: '/run/secrets/api-email-outbox-encryption-key',
           EMAIL_VERIFICATION_HEX_CUTOVER_AT: '2030-01-01T00:00:00Z',
           CORS_ALLOWED_ORIGINS: 'https://app.example.com',
           EMAIL_PROVIDER: 'disabled',
@@ -49,26 +47,35 @@ function validCompose() {
           TURNSTILE_ENABLED: 'false',
         },
       },
-      'auth-postgres': { image: 'postgres:16', networks: ['private'], ports: [] },
-      'web-postgres': { image: 'postgres:16', networks: ['private'], ports: [] },
+      'auth-postgres': { image: 'postgres:19', networks: ['private'], ports: [] },
+      'web-postgres': { image: 'postgres:19', networks: ['private'], ports: [] },
     },
     networks: { private: { external: true } },
   }
 }
 
 function fixtureFiles() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-deployment-preflight-'))
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas deployment preflight-'))
   const apiEnvFile = path.join(directory, '.env.api.production')
   const webEnvFile = path.join(directory, '.env.web.production')
+  const composeFile = path.join(directory, 'compose.yaml')
   fs.writeFileSync(apiEnvFile, '# controlled fixture\n')
   fs.writeFileSync(webEnvFile, '# controlled fixture\n')
-  return { directory, apiEnvFile, webEnvFile }
+  fs.writeFileSync(composeFile, 'services: {}\n')
+  return { directory, apiEnvFile, webEnvFile, composeFile }
 }
 
 function runValidation(composeConfig, files = fixtureFiles()) {
   try {
+    if (composeConfig.services?.api?.env_file === undefined) {
+      composeConfig.services.api.env_file = [files.apiEnvFile]
+    }
+    if (composeConfig.services?.web?.env_file === undefined) {
+      composeConfig.services.web.env_file = [files.webEnvFile]
+    }
     return validateDeployment({
       composeConfig,
+      composeFile: files.composeFile,
       apiEnvFile: files.apiEnvFile,
       webEnvFile: files.webEnvFile,
       expectedWebPort: '3101',
@@ -84,6 +91,129 @@ test('production preflight accepts a private single-AuthServer fixture', () => {
   const result = runValidation(validCompose())
 
   assert.deepEqual(result.errors, [])
+})
+
+test('production preflight rejects missing, additional, and mismatched service env files', () => {
+  const missing = validCompose()
+  const missingFiles = fixtureFiles()
+  missing.services.api.env_file = []
+  const missingMessage = runValidation(missing, missingFiles).errors.join('\n')
+  assert.match(missingMessage, /api service must reference exactly its configured production environment file/)
+
+  const additional = validCompose()
+  const additionalFiles = fixtureFiles()
+  additional.services.web.env_file = [additionalFiles.webEnvFile, path.join(additionalFiles.directory, 'extra.env')]
+  const additionalMessage = runValidation(additional, additionalFiles).errors.join('\n')
+  assert.match(additionalMessage, /web service must reference exactly its configured production environment file/)
+
+  const mismatched = validCompose()
+  const mismatchedFiles = fixtureFiles()
+  mismatched.services.api.env_file = [path.join(mismatchedFiles.directory, 'different-api.env')]
+  const mismatchedMessage = runValidation(mismatched, mismatchedFiles).errors.join('\n')
+  assert.match(mismatchedMessage, /api service must reference exactly its configured production environment file/)
+})
+
+test('production preflight resolves relative service env files from the Compose directory', () => {
+  const compose = validCompose()
+  const files = fixtureFiles()
+  compose.services.api.env_file = ['./.env.api.production']
+  compose.services.web.env_file = ['./.env.web.production']
+
+  assert.deepEqual(runValidation(compose, files).errors, [])
+})
+
+test('production preflight loads file-backed secrets from the supplied service env files', () => {
+  const compose = validCompose()
+  for (const key of [
+    'DATABASE_URL_FILE',
+    'JWT_ACCESS_SECRET_FILE',
+    'TOTP_ENCRYPTION_KEY_FILE',
+    'EMAIL_OUTBOX_ENCRYPTION_KEY_FILE',
+  ]) {
+    delete compose.services.api.environment[key]
+  }
+  for (const key of ['NUXT_SECRET_FILE', 'NUXT_WEB_DB_URL_FILE']) {
+    delete compose.services.web.environment[key]
+  }
+
+  const files = fixtureFiles()
+  fs.writeFileSync(files.apiEnvFile, [
+    'DATABASE_URL_FILE=/run/secrets/api-database-url',
+    'JWT_ACCESS_SECRET_FILE=/run/secrets/api-jwt-access-secret',
+    'TOTP_ENCRYPTION_KEY_FILE=/run/secrets/api-totp-encryption-key',
+    'EMAIL_OUTBOX_ENCRYPTION_KEY_FILE=/run/secrets/api-email-outbox-encryption-key',
+  ].join('\n') + '\n')
+  fs.writeFileSync(files.webEnvFile, [
+    'NUXT_SECRET_FILE=/run/secrets/web-nuxt-secret',
+    'NUXT_WEB_DB_URL_FILE=/run/secrets/web-database-url',
+  ].join('\n') + '\n')
+  compose.services.api.env_file = [files.apiEnvFile]
+  compose.services.web.env_file = [files.webEnvFile]
+
+  assert.deepEqual(runValidation(compose, files).errors, [])
+})
+
+test('production preflight rejects direct secrets loaded from service env files', () => {
+  const compose = validCompose()
+  const files = fixtureFiles()
+  fs.writeFileSync(files.apiEnvFile, [
+    'DATABASE_URL=synthetic-api-secret',
+    'DATABASE_URL_FILE=/run/secrets/api-database-url',
+  ].join('\n') + '\n')
+  fs.writeFileSync(files.webEnvFile, [
+    'NUXT_SECRET=synthetic-web-secret',
+    'NUXT_SECRET_FILE=/run/secrets/web-nuxt-secret',
+  ].join('\n') + '\n')
+  compose.services.api.env_file = [files.apiEnvFile]
+  compose.services.web.env_file = [files.webEnvFile]
+  const messages = runValidation(compose, files).errors.join('\n')
+
+  assert.match(messages, /api\.DATABASE_URL must not be set directly in production/)
+  assert.match(messages, /web\.NUXT_SECRET must not be set directly in production/)
+  assert.doesNotMatch(messages, /synthetic-api-secret|synthetic-web-secret/)
+})
+
+test('production preflight requires file-backed runtime secrets and rejects direct values', () => {
+  const direct = validCompose()
+  direct.services.api.environment.DATABASE_URL = 'synthetic-database-secret'
+  direct.services.web.environment.NUXT_SECRET = 'synthetic-web-secret'
+  const messages = runValidation(direct).errors.join('\n')
+
+  assert.match(messages, /api\.DATABASE_URL must not be set directly in production/)
+  assert.match(messages, /web\.NUXT_SECRET must not be set directly in production/)
+  assert.doesNotMatch(messages, /synthetic-database-secret|synthetic-web-secret/)
+
+  const missingFile = validCompose()
+  delete missingFile.services.api.environment.EMAIL_OUTBOX_ENCRYPTION_KEY_FILE
+  assert.match(
+    runValidation(missingFile).errors.join('\n'),
+    /api\.EMAIL_OUTBOX_ENCRYPTION_KEY_FILE is required/,
+  )
+})
+
+test('conditional OAuth and Turnstile secrets require private file sources', () => {
+  const compose = validCompose()
+  compose.services.api.environment.GOOGLE_OAUTH_ENABLED = 'true'
+  compose.services.api.environment.GOOGLE_CLIENT_ID = 'synthetic-client-id'
+  compose.services.api.environment.GOOGLE_CLIENT_SECRET_FILE = '/run/secrets/api-google-client-secret'
+  compose.services.api.environment.GOOGLE_OAUTH_REDIRECT_URL =
+    'https://app.example.com/api/bff/auth/oauth/google/callback'
+  compose.services.api.environment.GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL =
+    'https://app.example.com/api/bff/auth/2fa/sensitive/google/callback'
+  compose.services.api.environment.TURNSTILE_ENABLED = 'true'
+  compose.services.api.environment.TURNSTILE_SECRET_KEY_FILE = '/run/secrets/api-turnstile-secret'
+  compose.services.api.environment.TURNSTILE_VERIFY_URL =
+    'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+
+  assert.deepEqual(runValidation(compose).errors, [])
+
+  compose.services.api.environment.GOOGLE_CLIENT_SECRET = 'synthetic-google-secret'
+  compose.services.api.environment.TURNSTILE_SECRET_KEY = 'synthetic-turnstile-secret'
+  const messages = runValidation(compose).errors.join('\n')
+
+  assert.match(messages, /api\.GOOGLE_CLIENT_SECRET must not be set directly in production/)
+  assert.match(messages, /api\.TURNSTILE_SECRET_KEY must not be set directly in production/)
+  assert.doesNotMatch(messages, /synthetic-google-secret|synthetic-turnstile-secret/)
 })
 
 test('production preflight rejects public ports and unsafe effective flags', () => {
@@ -205,12 +335,13 @@ test('deploy entry point runs the preflight before image preservation or recreat
   const deployScript = fs.readFileSync(new URL('./deploy-atlas-auth', import.meta.url), 'utf8')
   const preflightIndex = deployScript.lastIndexOf('\nrun_production_preflight\n')
   const preserveIndex = deployScript.indexOf('preserve_web_rollback()')
-  const recreateIndex = deployScript.indexOf('force-recreate')
+  const recreateIndex = deployScript.indexOf('up -d --no-build --no-deps --force-recreate web')
 
   assert.ok(preflightIndex > 0)
   assert.ok(preflightIndex < preserveIndex)
   assert.ok(preflightIndex < recreateIndex)
   assert.match(deployScript, /--compose-config/)
+  assert.match(deployScript, /--compose-file/)
   assert.match(deployScript, /--api-env/)
   assert.match(deployScript, /--web-env/)
 })

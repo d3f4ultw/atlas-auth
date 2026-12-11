@@ -3,9 +3,13 @@
 //! active; changing an active authenticator must go through the sensitive
 //! re-authentication flow first.
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
+use auth_closure::{try_pools, TestPools};
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 
 use api::common::crypto;
 use api::common::email::DynEmailSender;
@@ -27,23 +31,6 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const TEST_TOTP_KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-fn database_url() -> Option<String> {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL").ok()
-}
-
-async fn try_pool() -> Option<PgPool> {
-    let url = database_url()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(Duration::from_secs(3))
-        .connect(&url)
-        .await
-        .ok()?;
-    sqlx::query("SELECT 1").execute(&pool).await.ok()?;
-    Some(pool)
-}
 
 fn test_config() -> AppConfig {
     AppConfig {
@@ -166,6 +153,7 @@ struct PendingEnrollment {
 struct EnrollmentSnapshot {
     totp_secret_encrypted: Option<String>,
     totp_enabled_at: Option<DateTime<Utc>>,
+    administrative_security_epoch: i64,
     pending: Option<(String, DateTime<Utc>)>,
     recovery_hashes: Vec<String>,
 }
@@ -221,12 +209,18 @@ async fn insert_recovery_codes(pool: &PgPool, user_id: Uuid, codes: &[&str]) {
 }
 
 async fn enrollment_snapshot(pool: &PgPool, user_id: Uuid) -> EnrollmentSnapshot {
-    let (totp_secret_encrypted, totp_enabled_at): (Option<String>, Option<DateTime<Utc>>) =
-        sqlx::query_as("SELECT totp_secret_encrypted, totp_enabled_at FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(pool)
-            .await
-            .expect("read TOTP state");
+    let (totp_secret_encrypted, totp_enabled_at, administrative_security_epoch): (
+        Option<String>,
+        Option<DateTime<Utc>>,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT totp_secret_encrypted, totp_enabled_at, administrative_security_epoch \
+         FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("read TOTP state and administrative security epoch");
 
     let pending = sqlx::query_as::<_, (String, DateTime<Utc>)>(
         "SELECT secret_encrypted, expires_at FROM two_factor_pending WHERE user_id = $1",
@@ -247,19 +241,20 @@ async fn enrollment_snapshot(pool: &PgPool, user_id: Uuid) -> EnrollmentSnapshot
     EnrollmentSnapshot {
         totp_secret_encrypted,
         totp_enabled_at,
+        administrative_security_epoch,
         pending,
         recovery_hashes,
     }
 }
 
 fn assert_sanitized_internal_error(body: &Value) {
-    assert_eq!(
-        body["error"]["code"], "internal",
-        "unexpected error body: {body}"
+    assert!(
+        body["error"]["code"] == "internal",
+        "unexpected response field"
     );
-    assert_eq!(
-        body["error"]["message"], "An internal error occurred",
-        "database detail leaked in error body: {body}"
+    assert!(
+        body["error"]["message"] == "An internal error occurred",
+        "unexpected response field"
     );
 }
 
@@ -267,28 +262,59 @@ struct FailureTrigger {
     table: &'static str,
     trigger_name: String,
     function_name: String,
+    sequence_name: String,
 }
 
-async fn create_failure_function(pool: &PgPool, suffix: &str) -> String {
+fn require_isolated_fault_scope() {
+    assert!(
+        std::env::var("AUTH_CLOSURE_ISOLATED").as_deref() == Ok("1")
+            && std::env::var("RBAC_TEST_ISOLATED").as_deref() == Ok("1"),
+        "test-only fault injection requires isolated closure mode"
+    );
+}
+
+async fn create_failure_function(pool: &PgPool, suffix: &str) -> (String, String) {
+    require_isolated_fault_scope();
     let function_name = format!("totp_atomicity_fail_{suffix}");
+    let sequence_name = format!("totp_atomicity_marker_{suffix}");
+    let mut tx = pool.begin().await.expect("begin test fault setup");
+    let create_sequence = format!("CREATE SEQUENCE public.\"{sequence_name}\"");
+    sqlx::query(&create_sequence)
+        .execute(&mut *tx)
+        .await
+        .expect("create test fault marker");
+    let revoke_sequence = format!("REVOKE ALL ON SEQUENCE public.\"{sequence_name}\" FROM PUBLIC");
+    sqlx::query(&revoke_sequence)
+        .execute(&mut *tx)
+        .await
+        .expect("restrict test fault marker");
     let sql = format!(
-        r#"CREATE FUNCTION "{function_name}"() RETURNS trigger
-           LANGUAGE plpgsql AS $body$
+        r#"CREATE FUNCTION public."{function_name}"() RETURNS trigger
+           LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $body$
            BEGIN
+               PERFORM pg_catalog.nextval('public."{sequence_name}"'::pg_catalog.regclass);
                RAISE EXCEPTION 'test-only TOTP enrollment failure';
            END;
            $body$;"#
     );
     sqlx::query(&sql)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .expect("create test-only failure function");
-    function_name
+    let revoke_function =
+        format!("REVOKE ALL ON FUNCTION public.\"{function_name}\"() FROM PUBLIC");
+    sqlx::query(&revoke_function)
+        .execute(&mut *tx)
+        .await
+        .expect("restrict test-only failure function");
+    tx.commit().await.expect("commit test fault setup");
+    (function_name, sequence_name)
 }
 
 async fn pending_delete_failure_trigger(pool: &PgPool, user_id: Uuid) -> FailureTrigger {
+    require_isolated_fault_scope();
     let suffix = Uuid::new_v4().simple().to_string();
-    let function_name = create_failure_function(pool, &suffix).await;
+    let (function_name, sequence_name) = create_failure_function(pool, &suffix).await;
     let trigger_name = format!("totp_atomicity_pending_{suffix}");
     let sql = format!(
         r#"CREATE TRIGGER "{trigger_name}"
@@ -306,12 +332,14 @@ async fn pending_delete_failure_trigger(pool: &PgPool, user_id: Uuid) -> Failure
         table: "two_factor_pending",
         trigger_name,
         function_name,
+        sequence_name,
     }
 }
 
 async fn recovery_insert_failure_trigger(pool: &PgPool, user_id: Uuid) -> FailureTrigger {
+    require_isolated_fault_scope();
     let suffix = Uuid::new_v4().simple().to_string();
-    let function_name = create_failure_function(pool, &suffix).await;
+    let (function_name, sequence_name) = create_failure_function(pool, &suffix).await;
     let trigger_name = format!("totp_atomicity_recovery_{suffix}");
     let sql = format!(
         r#"CREATE TRIGGER "{trigger_name}"
@@ -329,12 +357,14 @@ async fn recovery_insert_failure_trigger(pool: &PgPool, user_id: Uuid) -> Failur
         table: "recovery_codes",
         trigger_name,
         function_name,
+        sequence_name,
     }
 }
 
 async fn staged_enable_failure_trigger(pool: &PgPool, user_id: Uuid) -> FailureTrigger {
+    require_isolated_fault_scope();
     let suffix = Uuid::new_v4().simple().to_string();
-    let function_name = create_failure_function(pool, &suffix).await;
+    let (function_name, sequence_name) = create_failure_function(pool, &suffix).await;
     let trigger_name = format!("totp_atomicity_commit_{suffix}");
     let sql = format!(
         r#"CREATE CONSTRAINT TRIGGER "{trigger_name}"
@@ -355,7 +385,43 @@ async fn staged_enable_failure_trigger(pool: &PgPool, user_id: Uuid) -> FailureT
         table: "users",
         trigger_name,
         function_name,
+        sequence_name,
     }
+}
+
+async fn assert_marker_private(runtime: &PgPool, trigger: &FailureTrigger) {
+    require_isolated_fault_scope();
+    let function = format!("public.\"{}\"()", trigger.function_name);
+    let sequence = format!("public.\"{}\"", trigger.sequence_name);
+    let access: (bool, bool) = sqlx::query_as(
+        "SELECT has_function_privilege(current_user,$1::regprocedure,'EXECUTE'), \
+                has_sequence_privilege(current_user,$2::regclass,'USAGE,SELECT,UPDATE')",
+    )
+    .bind(function)
+    .bind(sequence)
+    .fetch_one(runtime)
+    .await
+    .expect("verify test marker privilege boundary");
+    assert!(
+        !access.0 && !access.1,
+        "runtime can access the fault marker directly"
+    );
+}
+
+async fn assert_fault_fired(pool: &PgPool, trigger: &FailureTrigger) {
+    let sql = format!(
+        "SELECT last_value, is_called FROM public.\"{}\"",
+        trigger.sequence_name
+    );
+    let marker: (i64, bool) = sqlx::query_as(&sql)
+        .fetch_one(pool)
+        .await
+        .expect("read test fault marker");
+    assert_eq!(
+        marker,
+        (1, true),
+        "expected the designated fault trigger exactly once"
+    );
 }
 
 async fn drop_failure_trigger(pool: &PgPool, trigger: FailureTrigger) {
@@ -373,30 +439,164 @@ async fn drop_failure_trigger(pool: &PgPool, trigger: FailureTrigger) {
         .execute(pool)
         .await
         .expect("drop test-only failure function");
+    let drop_sequence = format!("DROP SEQUENCE public.\"{}\"", trigger.sequence_name);
+    sqlx::query(&drop_sequence)
+        .execute(pool)
+        .await
+        .expect("drop test fault marker");
 }
 
 fn test_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1)), 47001)
 }
 
+fn test_addr_with_last_octet(last_octet: u8) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 1, last_octet)), 47001)
+}
+
+const DISABLE_TEST_PASSWORD: &str = "synthetic-disable-test-password";
+const DISABLE_TEST_RECOVERY_CODE: &str = "RECOVERY01";
+
+#[derive(Debug, PartialEq)]
+struct DisableSnapshot {
+    factor: EnrollmentSnapshot,
+    recovery_usage: Vec<(Uuid, Option<DateTime<Utc>>)>,
+}
+
+async fn create_disable_fixture(pool: &PgPool, config: &AppConfig) -> (TestUser, String, Vec<u8>) {
+    let user = create_user(pool, config, None).await;
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(user.user_id)
+        .fetch_one(pool)
+        .await
+        .expect("read synthetic disable-test email");
+    let password_hash =
+        crypto::hash_password(DISABLE_TEST_PASSWORD).expect("hash synthetic local password");
+    let key = hex::decode(TEST_TOTP_KEY_HEX).expect("test encryption key");
+    let secret_bytes = Secret::default()
+        .to_bytes()
+        .expect("generate synthetic active TOTP secret");
+    let encrypted_secret = crypto::totp::encrypt_totp_secret(&key, &secret_bytes)
+        .expect("encrypt synthetic active TOTP secret");
+
+    sqlx::query(
+        "UPDATE users SET password_hash = $1, totp_secret_encrypted = $2, \
+         totp_enabled_at = NOW() WHERE id = $3",
+    )
+    .bind(password_hash)
+    .bind(encrypted_secret)
+    .bind(user.user_id)
+    .execute(pool)
+    .await
+    .expect("configure active TOTP and local password");
+    insert_recovery_codes(pool, user.user_id, &[DISABLE_TEST_RECOVERY_CODE]).await;
+
+    (user, email, secret_bytes)
+}
+
+fn test_app_state(pool: &PgPool, config: AppConfig) -> AppState {
+    let sender = DynEmailSender::from_config(&config).expect("log sender");
+    AppState::new(config, pool.clone(), None, reqwest::Client::new(), sender)
+}
+
+fn assert_sensitive_step(status: StatusCode, body: &Value, expected_step: &str) {
+    assert_eq!(status, StatusCode::OK, "sensitive re-auth request failed");
+    assert_eq!(body["status"], "ok", "unexpected success envelope");
+    assert_eq!(body["data"]["step"], expected_step, "unexpected flow step");
+}
+
+fn sensitive_challenge_id(body: &Value) -> Uuid {
+    body["data"]["challenge_id"]
+        .as_str()
+        .expect("sensitive challenge id")
+        .parse()
+        .expect("valid sensitive challenge id")
+}
+
+async fn start_management_access_challenge(app: &Router, user: &TestUser) -> Uuid {
+    let (status, body) = post(
+        app.clone(),
+        "/auth/2fa/sensitive/start",
+        &user.jwt,
+        test_addr(),
+        Some(serde_json::json!({
+            "action": "access_two_factor_management",
+        })),
+    )
+    .await;
+    assert_sensitive_step(status, &body, "password");
+    sensitive_challenge_id(&body)
+}
+
+async fn open_management_visit(app: &Router, user: &TestUser) -> Uuid {
+    let challenge_id = start_management_access_challenge(app, user).await;
+    let (status, body) = post(
+        app.clone(),
+        "/auth/2fa/sensitive/password",
+        &user.jwt,
+        test_addr_with_last_octet(40),
+        Some(serde_json::json!({
+            "challenge_id": challenge_id,
+            "password": DISABLE_TEST_PASSWORD,
+        })),
+    )
+    .await;
+    assert_sensitive_step(status, &body, "access");
+    challenge_id
+}
+
+async fn start_disable_challenge(app: &Router, user: &TestUser, access_grant_id: Uuid) -> Uuid {
+    let (status, body) = post(
+        app.clone(),
+        "/auth/2fa/sensitive/start",
+        &user.jwt,
+        test_addr(),
+        Some(serde_json::json!({
+            "action": "disable_two_factor",
+            "access_grant_id": access_grant_id,
+        })),
+    )
+    .await;
+    assert_sensitive_step(status, &body, "factor");
+    sensitive_challenge_id(&body)
+}
+
+async fn disable_snapshot(pool: &PgPool, user_id: Uuid) -> DisableSnapshot {
+    let factor = enrollment_snapshot(pool, user_id).await;
+    let recovery_usage: Vec<(Uuid, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT id, used_at FROM recovery_codes WHERE user_id = $1 ORDER BY id")
+            .bind(user_id)
+            .fetch_all(pool)
+            .await
+            .expect("read recovery-code usage state");
+
+    DisableSnapshot {
+        factor,
+        recovery_usage,
+    }
+}
+
 #[tokio::test]
 async fn enabled_totp_cannot_start_a_replacement_enrollment() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
     let config = test_config();
     let user = create_user(&pool, &config, Some("existing-encrypted-secret")).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(app, "/auth/2fa/enroll", &user.jwt, test_addr(), None).await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
 
     let pending_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM two_factor_pending WHERE user_id = $1")
@@ -414,7 +614,11 @@ async fn enabled_totp_cannot_start_a_replacement_enrollment() {
 
 #[tokio::test]
 async fn enabled_totp_cannot_confirm_a_stale_pending_replacement() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -447,7 +651,7 @@ async fn enabled_totp_cannot_confirm_a_stale_pending_replacement() {
     )
     .expect("build pending TOTP");
     let code = totp.generate_current().expect("generate pending TOTP code");
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -458,12 +662,11 @@ async fn enabled_totp_cannot_confirm_a_stale_pending_replacement() {
     )
     .await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
 
     let persisted_secret: String =
         sqlx::query_scalar("SELECT totp_secret_encrypted FROM users WHERE id = $1")
@@ -471,14 +674,21 @@ async fn enabled_totp_cannot_confirm_a_stale_pending_replacement() {
             .fetch_one(&pool)
             .await
             .expect("read active TOTP secret");
-    assert_eq!(persisted_secret, active_encrypted);
+    assert!(
+        persisted_secret == active_encrypted,
+        "stored TOTP secret changed unexpectedly"
+    );
 
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -497,7 +707,7 @@ async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
     )
     .bind(user.user_id)
     .bind(user.session_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("insert password-backed challenge");
 
@@ -508,7 +718,7 @@ async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
     )
     .expect("build TOTP");
     let code = totp.generate_current().expect("generate valid TOTP code");
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -522,17 +732,16 @@ async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
     )
     .await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
     assert!(
         body["error"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("password verification is required")),
-        "unexpected step-order error: {body}"
+        "unexpected step-order error"
     );
 
     let (failed_attempts, used): (i32, bool) = sqlx::query_as(
@@ -540,7 +749,7 @@ async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
          FROM sensitive_reauth_challenges WHERE id = $1",
     )
     .bind(challenge_id)
-    .fetch_one(&pool)
+    .fetch_one(&runtime_pool)
     .await
     .expect("read challenge state");
     let enabled: bool =
@@ -561,7 +770,11 @@ async fn finalize_cannot_skip_password_for_a_password_backed_challenge() {
 
 #[tokio::test]
 async fn valid_enrollment_creates_coherent_state_and_matching_recovery_hashes() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -575,7 +788,7 @@ async fn valid_enrollment_creates_coherent_state_and_matching_recovery_hashes() 
         Utc::now() + ChronoDuration::minutes(10),
     )
     .await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -586,7 +799,7 @@ async fn valid_enrollment_creates_coherent_state_and_matching_recovery_hashes() 
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "unexpected response: {body}");
+    assert_eq!(status, StatusCode::OK, "unexpected response");
     let returned_codes: Vec<String> = body["data"]["recovery_codes"]
         .as_array()
         .expect("recovery codes response")
@@ -611,21 +824,31 @@ async fn valid_enrollment_creates_coherent_state_and_matching_recovery_hashes() 
     let key = hex::decode(TEST_TOTP_KEY_HEX).expect("test encryption key");
     let decrypted = crypto::totp::decrypt_totp_secret(&key, persisted_secret)
         .expect("decrypt persisted TOTP secret");
-    assert_eq!(decrypted, pending.secret_bytes);
+    assert!(
+        decrypted == pending.secret_bytes,
+        "stored TOTP secret does not match enrollment"
+    );
 
     let mut expected_hashes: Vec<String> = returned_codes
         .iter()
         .map(|code| hash_recovery_code(code))
         .collect();
     expected_hashes.sort();
-    assert_eq!(snapshot.recovery_hashes, expected_hashes);
+    assert!(
+        snapshot.recovery_hashes == expected_hashes,
+        "stored recovery hashes do not match"
+    );
 
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn wrong_otp_leaves_pending_enrollment_and_recovery_state_intact() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -643,7 +866,7 @@ async fn wrong_otp_leaves_pending_enrollment_and_recovery_state_intact() {
     let mut wrong_code = pending.code.clone();
     let last = wrong_code.pop().expect("TOTP code digit");
     wrong_code.push(if last == '0' { '1' } else { '0' });
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -654,17 +877,19 @@ async fn wrong_otp_leaves_pending_enrollment_and_recovery_state_intact() {
     )
     .await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
-    assert_eq!(
-        body["error"]["message"],
-        "validation error: invalid TOTP code"
+    assert!(
+        body["error"]["message"] == "validation error: invalid TOTP code",
+        "unexpected response field"
     );
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
 
     // The existing failure audit event is intentionally best-effort and is
     // not part of the enrollment-state snapshot above.
@@ -673,14 +898,18 @@ async fn wrong_otp_leaves_pending_enrollment_and_recovery_state_intact() {
 
 #[tokio::test]
 async fn missing_and_expired_pending_enrollment_fail_without_mutation() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
     let config = test_config();
     let user = create_user(&pool, &config, None).await;
     let before_missing = enrollment_snapshot(&pool, user.user_id).await;
-    let app = test_app(&pool, config.clone());
+    let app = test_app(&runtime_pool, config.clone());
 
     let (missing_status, missing_body) = post(
         app.clone(),
@@ -691,10 +920,13 @@ async fn missing_and_expired_pending_enrollment_fail_without_mutation() {
     )
     .await;
     assert_eq!(missing_status, StatusCode::BAD_REQUEST);
-    assert_eq!(missing_body["error"]["code"], "validation");
-    assert_eq!(
-        enrollment_snapshot(&pool, user.user_id).await,
-        before_missing
+    assert!(
+        missing_body["error"]["code"] == "validation",
+        "unexpected response field"
+    );
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before_missing,
+        "enrollment state changed unexpectedly"
     );
 
     let expired = insert_pending_enrollment(
@@ -714,10 +946,13 @@ async fn missing_and_expired_pending_enrollment_fail_without_mutation() {
     )
     .await;
     assert_eq!(expired_status, StatusCode::BAD_REQUEST);
-    assert_eq!(expired_body["error"]["code"], "validation");
-    assert_eq!(
-        enrollment_snapshot(&pool, user.user_id).await,
-        before_expired
+    assert!(
+        expired_body["error"]["code"] == "validation",
+        "unexpected response field"
+    );
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before_expired,
+        "enrollment state changed unexpectedly"
     );
 
     cleanup_user(&pool, user.user_id).await;
@@ -725,7 +960,11 @@ async fn missing_and_expired_pending_enrollment_fail_without_mutation() {
 
 #[tokio::test]
 async fn already_enabled_account_keeps_existing_recovery_state() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -740,7 +979,7 @@ async fn already_enabled_account_keeps_existing_recovery_state() {
     )
     .await;
     let before = enrollment_snapshot(&pool, user.user_id).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -751,23 +990,29 @@ async fn already_enabled_account_keeps_existing_recovery_state() {
     )
     .await;
 
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
     assert!(body["error"]["message"]
         .as_str()
         .is_some_and(|message| message.contains("already enabled")));
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
 
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn non_active_account_cannot_finalize_pending_enrollment() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -786,7 +1031,7 @@ async fn non_active_account_cannot_finalize_pending_enrollment() {
         .await
         .expect("disable fixture user");
     let before = enrollment_snapshot(&pool, user.user_id).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -797,20 +1042,26 @@ async fn non_active_account_cannot_finalize_pending_enrollment() {
     )
     .await;
 
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "unexpected response: {body}"
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unexpected response");
+    assert!(
+        body["error"]["code"] == "validation",
+        "unexpected response field"
     );
-    assert_eq!(body["error"]["code"], "validation");
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
 
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn concurrent_confirmations_have_one_success_and_one_validation_failure() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -823,7 +1074,7 @@ async fn concurrent_confirmations_have_one_success_and_one_validation_failure() 
         Utc::now() + ChronoDuration::minutes(10),
     )
     .await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
     // Hold the same user row that confirm locks. Both requests are released
     // from a barrier while this transaction still owns the row lock, so the
@@ -875,8 +1126,8 @@ async fn concurrent_confirmations_have_one_success_and_one_validation_failure() 
     }
     gate.commit().await.expect("release user-row lock gate");
 
-    let (status_a, body_a) = request_a.await.expect("join confirmation A");
-    let (status_b, body_b) = request_b.await.expect("join confirmation B");
+    let (status_a, _body_a) = request_a.await.expect("join confirmation A");
+    let (status_b, _body_b) = request_b.await.expect("join confirmation B");
     let statuses = [status_a, status_b];
     assert_eq!(
         statuses
@@ -884,7 +1135,7 @@ async fn concurrent_confirmations_have_one_success_and_one_validation_failure() 
             .filter(|status| **status == StatusCode::OK)
             .count(),
         1,
-        "responses: A={body_a}, B={body_b}"
+        "responses: concurrent responses"
     );
     assert_eq!(
         statuses
@@ -892,7 +1143,7 @@ async fn concurrent_confirmations_have_one_success_and_one_validation_failure() 
             .filter(|status| **status == StatusCode::BAD_REQUEST)
             .count(),
         1,
-        "responses: A={body_a}, B={body_b}"
+        "responses: concurrent responses"
     );
 
     let snapshot = enrollment_snapshot(&pool, user.user_id).await;
@@ -904,7 +1155,12 @@ async fn concurrent_confirmations_have_one_success_and_one_validation_failure() 
 
 #[tokio::test]
 async fn late_failure_after_staged_totp_enable_rolls_back_everything() {
-    let Some(pool) = try_pool().await else {
+    require_isolated_fault_scope();
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -919,8 +1175,10 @@ async fn late_failure_after_staged_totp_enable_rolls_back_everything() {
     )
     .await;
     let before = enrollment_snapshot(&pool, user.user_id).await;
+    assert_eq!(before.administrative_security_epoch, 0);
     let trigger = staged_enable_failure_trigger(&pool, user.user_id).await;
-    let app = test_app(&pool, config);
+    assert_marker_private(&runtime_pool, &trigger).await;
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -930,21 +1188,26 @@ async fn late_failure_after_staged_totp_enable_rolls_back_everything() {
         Some(serde_json::json!({ "code": pending.code })),
     )
     .await;
+    assert_fault_fired(&pool, &trigger).await;
     drop_failure_trigger(&pool, trigger).await;
 
-    assert_eq!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "response: {body}"
-    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "response");
     assert_sanitized_internal_error(&body);
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn pending_delete_failure_rolls_back_staged_totp_enable() {
-    let Some(pool) = try_pool().await else {
+    require_isolated_fault_scope();
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -960,7 +1223,8 @@ async fn pending_delete_failure_rolls_back_staged_totp_enable() {
     .await;
     let before = enrollment_snapshot(&pool, user.user_id).await;
     let trigger = pending_delete_failure_trigger(&pool, user.user_id).await;
-    let app = test_app(&pool, config);
+    assert_marker_private(&runtime_pool, &trigger).await;
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -970,21 +1234,26 @@ async fn pending_delete_failure_rolls_back_staged_totp_enable() {
         Some(serde_json::json!({ "code": pending.code })),
     )
     .await;
+    assert_fault_fired(&pool, &trigger).await;
     drop_failure_trigger(&pool, trigger).await;
 
-    assert_eq!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "response: {body}"
-    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "response");
     assert_sanitized_internal_error(&body);
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn recovery_insert_failure_rolls_back_totp_and_pending_cleanup() {
-    let Some(pool) = try_pool().await else {
+    require_isolated_fault_scope();
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -1000,7 +1269,8 @@ async fn recovery_insert_failure_rolls_back_totp_and_pending_cleanup() {
     .await;
     let before = enrollment_snapshot(&pool, user.user_id).await;
     let trigger = recovery_insert_failure_trigger(&pool, user.user_id).await;
-    let app = test_app(&pool, config);
+    assert_marker_private(&runtime_pool, &trigger).await;
+    let app = test_app(&runtime_pool, config);
 
     let (status, body) = post(
         app,
@@ -1010,21 +1280,25 @@ async fn recovery_insert_failure_rolls_back_totp_and_pending_cleanup() {
         Some(serde_json::json!({ "code": pending.code })),
     )
     .await;
+    assert_fault_fired(&pool, &trigger).await;
     drop_failure_trigger(&pool, trigger).await;
 
-    assert_eq!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "response: {body}"
-    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "response");
     assert_sanitized_internal_error(&body);
-    assert_eq!(enrollment_snapshot(&pool, user.user_id).await, before);
+    assert!(
+        enrollment_snapshot(&pool, user.user_id).await == before,
+        "enrollment state changed unexpectedly"
+    );
     cleanup_user(&pool, user.user_id).await;
 }
 
 #[tokio::test]
 async fn enrollment_for_user_a_leaves_user_b_unchanged() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
         eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
         return;
     };
@@ -1047,9 +1321,9 @@ async fn enrollment_for_user_a_leaves_user_b_unchanged() {
     .await;
     insert_recovery_codes(&pool, user_b.user_id, &["OLDRECOV01"]).await;
     let user_b_before = enrollment_snapshot(&pool, user_b.user_id).await;
-    let app = test_app(&pool, config);
+    let app = test_app(&runtime_pool, config);
 
-    let (status, body) = post(
+    let (status, _body) = post(
         app,
         "/auth/2fa/confirm",
         &user_a.jwt,
@@ -1058,10 +1332,10 @@ async fn enrollment_for_user_a_leaves_user_b_unchanged() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "unexpected response: {body}");
-    assert_eq!(
-        enrollment_snapshot(&pool, user_b.user_id).await,
-        user_b_before
+    assert_eq!(status, StatusCode::OK, "unexpected response");
+    assert!(
+        enrollment_snapshot(&pool, user_b.user_id).await == user_b_before,
+        "enrollment state changed unexpectedly"
     );
     let user_a_after = enrollment_snapshot(&pool, user_a.user_id).await;
     assert!(user_a_after.totp_enabled_at.is_some());
@@ -1070,4 +1344,152 @@ async fn enrollment_for_user_a_leaves_user_b_unchanged() {
 
     cleanup_user(&pool, user_a.user_id).await;
     cleanup_user(&pool, user_b.user_id).await;
+}
+
+#[tokio::test]
+async fn disable_invalid_factor_proof_allows_five_failures_then_rate_limits() {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
+        eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
+        return;
+    };
+    let config = test_config();
+    let (user, email, secret_bytes) = create_disable_fixture(&pool, &config).await;
+    let totp = build_totp(&secret_bytes, &config.totp_issuer, &email).expect("build active TOTP");
+    let app = build_app(test_app_state(&runtime_pool, config));
+    let access_grant_id = open_management_visit(&app, &user).await;
+    let before = disable_snapshot(&pool, user.user_id).await;
+    let mut challenge_ids = Vec::new();
+
+    for attempt in 1_u8..=5 {
+        let challenge_id = start_disable_challenge(&app, &user, access_grant_id).await;
+        assert!(
+            !challenge_ids.contains(&challenge_id),
+            "disable challenge was not fresh"
+        );
+        challenge_ids.push(challenge_id);
+        let mut invalid_code = totp.generate_current().expect("generate active TOTP code");
+        let last_digit = invalid_code.pop().expect("TOTP code digit");
+        invalid_code.push(if last_digit == '0' { '1' } else { '0' });
+        let (status, body) = post(
+            app.clone(),
+            "/auth/2fa/sensitive/finalize",
+            &user.jwt,
+            test_addr_with_last_octet(100 + attempt),
+            Some(serde_json::json!({
+                "challenge_id": challenge_id,
+                "code": invalid_code,
+            })),
+        )
+        .await;
+        assert!(
+            status == StatusCode::BAD_REQUEST && body["error"]["code"] == "validation",
+            "invalid-factor attempt {attempt} should be rejected as validation"
+        );
+    }
+
+    let sixth_challenge_id = start_disable_challenge(&app, &user, access_grant_id).await;
+    assert!(
+        !challenge_ids.contains(&sixth_challenge_id),
+        "sixth disable challenge was not fresh"
+    );
+    let mut invalid_code = totp.generate_current().expect("generate active TOTP code");
+    let last_digit = invalid_code.pop().expect("TOTP code digit");
+    invalid_code.push(if last_digit == '0' { '1' } else { '0' });
+    let (sixth_status, sixth_body) = post(
+        app,
+        "/auth/2fa/sensitive/finalize",
+        &user.jwt,
+        test_addr_with_last_octet(106),
+        Some(serde_json::json!({
+            "challenge_id": sixth_challenge_id,
+            "code": invalid_code,
+        })),
+    )
+    .await;
+    assert_eq!(
+        sixth_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "sixth invalid-factor attempt should be rate limited"
+    );
+    assert_eq!(sixth_body["error"]["code"], "rate_limited");
+    assert!(
+        disable_snapshot(&pool, user.user_id).await == before,
+        "factor or recovery state changed after invalid-factor attempts"
+    );
+
+    cleanup_user(&pool, user.user_id).await;
+}
+
+#[tokio::test]
+async fn disable_incorrect_local_password_allows_five_failures_then_rate_limits() {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(5).await
+    else {
+        eprintln!("skipping test: DATABASE_URL is unset or the database is unreachable");
+        return;
+    };
+    let config = test_config();
+    let (user, _email, _secret_bytes) = create_disable_fixture(&pool, &config).await;
+    let app = build_app(test_app_state(&runtime_pool, config));
+    let before = disable_snapshot(&pool, user.user_id).await;
+    let mut challenge_ids = Vec::new();
+
+    for attempt in 1_u8..=5 {
+        let challenge_id = start_management_access_challenge(&app, &user).await;
+        assert!(
+            !challenge_ids.contains(&challenge_id),
+            "management access challenge was not fresh"
+        );
+        challenge_ids.push(challenge_id);
+        let (status, body) = post(
+            app.clone(),
+            "/auth/2fa/sensitive/password",
+            &user.jwt,
+            test_addr_with_last_octet(100 + attempt),
+            Some(serde_json::json!({
+                "challenge_id": challenge_id,
+                "password": "synthetic-wrong-local-password",
+            })),
+        )
+        .await;
+        assert!(
+            status == StatusCode::BAD_REQUEST && body["error"]["code"] == "validation",
+            "incorrect-password attempt {attempt} should be rejected as validation"
+        );
+    }
+
+    let sixth_challenge_id = start_management_access_challenge(&app, &user).await;
+    assert!(
+        !challenge_ids.contains(&sixth_challenge_id),
+        "sixth management access challenge was not fresh"
+    );
+    let (sixth_status, sixth_body) = post(
+        app,
+        "/auth/2fa/sensitive/password",
+        &user.jwt,
+        test_addr_with_last_octet(106),
+        Some(serde_json::json!({
+            "challenge_id": sixth_challenge_id,
+            "password": "synthetic-wrong-local-password",
+        })),
+    )
+    .await;
+    assert_eq!(
+        sixth_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "sixth incorrect-password attempt should be rate limited"
+    );
+    assert_eq!(sixth_body["error"]["code"], "rate_limited");
+    assert!(
+        disable_snapshot(&pool, user.user_id).await == before,
+        "factor or recovery state changed after incorrect-password attempts"
+    );
+
+    cleanup_user(&pool, user.user_id).await;
 }

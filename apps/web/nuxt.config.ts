@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import tailwindcss from "@tailwindcss/vite"
 import { CLIENT_IP_MODE_LOCAL_DEVELOPMENT } from './server/utils/client-ip'
 import devIngressPeerProof from './server/utils/dev-ingress-peer-proof'
+import { readRuntimeSecret } from './server/utils/runtime-secret.mjs'
 
 type DevViteServer = {
   readonly middlewares: {
@@ -18,7 +19,7 @@ const devIngressPeerPlugin = process.env.NODE_ENV === 'development'
           Reflect.deleteProperty(request.headers, devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER)
 
           const peer = request.socket?.remoteAddress
-          if (peer && process.env.NUXT_SECRET?.trim()) {
+          if (peer && readRuntimeSecret('NUXT_SECRET')) {
             request.headers[devIngressPeerProof.DEV_INGRESS_PEER_HEADER] = peer
             request.headers[devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER] = devIngressPeerProof.createDevIngressPeerProof(peer)
           }
@@ -181,19 +182,11 @@ export default defineNuxtConfig({
     // The active value is supplied at runtime through
     // NUXT_SENSITIVE_REAUTH_COOKIE_NAME.
     sensitiveReauthCookieName: '',
-    // Server-only values. In production, Nuxt ONLY applies runtime overrides
-    // from `NUXT_`-prefixed environment variables that match these keys
-    // (camelCase -> UPPER_SNAKE): NUXT_AUTH_SERVER_BASE_URL, NUXT_SECRET,
-    // NUXT_WEB_DB_URL. Those canonical names are provided by
-    // `.env.web.production` / the container environment.
-    //
-    // The `process.env` expressions below are build/dev-time defaults only.
-    // The non-canonical names (NUXT_AUTHSERVER_BASE_URL, WEB_DATABASE_URL)
-    // are legacy development fallbacks for existing local
-    // `.env` files; production must use the canonical `NUXT_*` names.
+    // Server-only endpoint configuration. Server secrets are loaded from
+    // private runtime files after the Nitro process starts
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
-    secret: process.env.NUXT_SECRET,
-    webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
+    secret: '',
+    webDbUrl: '',
     // Deployment environment (development | staging | production). Read
     // from `APP_ENV` or `NODE_ENV` at build/dev time; overridable at
     // runtime via `NUXT_APP_ENV` for container/test environments that

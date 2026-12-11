@@ -17,10 +17,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
 use api::common::email::DynEmailSender;
 use api::common::jwt::encode_access_token;
 use api::common::tokens::sha256_hex;
-use api::config::AppConfig;
+use api::config::{AppConfig, SmtpTlsMode};
 use api::modules::email_verification::repository;
 use api::{build_app, AppState};
 use axum::body::Body;
@@ -60,6 +63,11 @@ fn database_url() -> Option<String> {
 /// Returns a pool to the dev database, or `None` when unreachable so the
 /// caller can skip gracefully.
 async fn try_pool() -> Option<PgPool> {
+    if let Some(pools) = auth_closure::try_pools(5).await {
+        pools.setup.close().await;
+        return Some(pools.runtime);
+    }
+
     let url = database_url()?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
@@ -117,14 +125,20 @@ async fn create_user(pool: &PgPool, config: &AppConfig) -> TestUser {
 /// Removes everything the test created (sessions/tokens cascade, audit
 /// rows are deleted first because they SET NULL on user delete).
 async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
+    let cleanup_pool = if let Some(pools) = auth_closure::try_pools(5).await {
+        pools.runtime.close().await;
+        pools.setup
+    } else {
+        pool.clone()
+    };
     sqlx::query("DELETE FROM security_events WHERE user_id = $1")
         .bind(user_id)
-        .execute(pool)
+        .execute(&cleanup_pool)
         .await
         .expect("cleanup security events");
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
-        .execute(pool)
+        .execute(&cleanup_pool)
         .await
         .expect("cleanup user");
 }
@@ -779,7 +793,7 @@ async fn send_with_smtp_delivery_failure_returns_503_and_deletes_token() {
         // Port 1 refuses connections immediately — fast, deterministic failure.
         smtp_host: "127.0.0.1".to_string(),
         smtp_port: 1,
-        smtp_secure: false,
+        smtp_tls_mode: SmtpTlsMode::Starttls,
         ..AppConfig::default()
     };
     let sender = DynEmailSender::from_config(&config).expect("smtp sender");

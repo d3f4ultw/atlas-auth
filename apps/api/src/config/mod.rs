@@ -10,7 +10,13 @@
 //! development defaults; malformed values (e.g. a non-numeric
 //! `APP_PORT`) bubble up as [`ConfigError`].
 
-use std::env;
+use std::{
+    env, fmt, fs,
+    io::Read,
+    net::IpAddr,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -33,6 +39,7 @@ pub const DEFAULT_APP_PORT: u16 = 3000;
 pub const DEFAULT_APP_ENV: &str = "development";
 /// Environment names documented by the deployment and development guides.
 const DOCUMENTED_APP_ENVS: &[&str] = &["development", "staging", "production"];
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// Neutral API identity used in OpenAPI metadata when `API_NAME` is not set.
 pub const DEFAULT_API_NAME: &str = "Application";
 /// Development fallback used when the API is launched outside its image.
@@ -40,14 +47,13 @@ pub const DEFAULT_API_SOURCE_FINGERPRINT: &str = "unknown";
 /// Default CORS allow-list used when `CORS_ALLOWED_ORIGINS` is not set.
 pub const DEFAULT_CORS_ALLOWED_ORIGINS: &str = "http://localhost:3001";
 
-/// Default Postgres connection string used when `DATABASE_URL` is not set.
+/// Default Postgres connection string used when `DATABASE_URL` is not set
 ///
 /// This is a development-only placeholder pointing at a local server
-/// with the conventional `postgres`/`postgres` credentials. Production
-/// deployments must override it via environment variables (or a real
-/// `.env` file). An empty string is also accepted; the `db::create_pool`
-/// call in `main.rs` will surface a clear `sqlx` error if the placeholder
-/// is unreachable.
+/// with the conventional `postgres`/`postgres` credentials
+/// Production deployments must provide a private `DATABASE_URL_FILE` source
+/// An empty string is also accepted in development; the `db::create_pool`
+/// call in `main.rs` will surface a clear `sqlx` error if the placeholder is unreachable
 pub const DEFAULT_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/auth_db";
 
 /// Environment variable names consumed by [`AppConfig::from_env`].
@@ -98,6 +104,7 @@ pub const ENV_SMTP_PORT: &str = "SMTP_PORT";
 pub const ENV_SMTP_USER: &str = "SMTP_USER";
 pub const ENV_SMTP_PASS: &str = "SMTP_PASS";
 pub const ENV_SMTP_SECURE: &str = "SMTP_SECURE";
+pub const ENV_SMTP_TLS_MODE: &str = "SMTP_TLS_MODE";
 pub const ENV_CLIENT_IP_MODE: &str = "AUTH_CLIENT_IP_MODE";
 pub const ENV_TRUSTED_BFF_CIDRS: &str = "AUTH_TRUSTED_BFF_CIDRS";
 pub const DEFAULT_CLIENT_IP_MODE: &str = client_ip::CLIENT_IP_MODE_LOCAL_DEVELOPMENT;
@@ -181,16 +188,46 @@ pub const DEFAULT_SMTP_PORT: u16 = 587;
 pub const DEFAULT_SMTP_USER: &str = "";
 /// Default SMTP password — empty (no authentication).
 pub const DEFAULT_SMTP_PASS: &str = "";
-/// Default SMTP TLS mode — `true` selects implicit TLS
-/// (`AsyncSmtpTransport::relay`, typically port 465); `false` selects
-/// STARTTLS (typically port 587).
+/// Legacy secure default — `true` selects implicit TLS when
+/// `SMTP_TLS_MODE` is absent.
 pub const DEFAULT_SMTP_SECURE: bool = true;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpTlsMode {
+    /// Implicit TLS from the start of the SMTP connection.
+    #[default]
+    Implicit,
+    /// Plain SMTP greeting followed by required STARTTLS.
+    Starttls,
+    /// Plain SMTP only; startup validation restricts this to loopback development.
+    None,
+}
+
+impl SmtpTlsMode {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "implicit" => Some(Self::Implicit),
+            "starttls" => Some(Self::Starttls),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    fn from_legacy_secure(secure: bool) -> Self {
+        if secure {
+            Self::Implicit
+        } else {
+            Self::Starttls
+        }
+    }
+}
 
 /// Strongly-typed application configuration.
 ///
 /// `Clone` is required because `AppState` (which embeds this struct)
 /// must itself be `Clone` for Axum's `Router::with_state`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AppConfig {
     /// Host the TCP listener binds to (e.g. `127.0.0.1` or `0.0.0.0`).
     pub app_host: String,
@@ -307,11 +344,77 @@ pub struct AppConfig {
     /// SMTP password, wrapped in [`Sensitive`] so the derived `Debug`
     /// on `AppConfig` never prints it. Never logged or serialized.
     pub smtp_pass: Sensitive<String>,
-    /// TLS mode for SMTP: `true` = implicit TLS (port 465 style),
-    /// `false` = STARTTLS (port 587 style).
-    pub smtp_secure: bool,
+    /// Effective SMTP transport mode, resolved from `SMTP_TLS_MODE` or
+    /// the backward-compatible `SMTP_SECURE` setting.
+    pub smtp_tls_mode: SmtpTlsMode,
     /// Trusted client-IP extraction policy for BFF-originated requests.
     pub client_ip: ClientIpConfig,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppConfig")
+            .field("app_host", &self.app_host)
+            .field("app_port", &self.app_port)
+            .field("app_env", &self.app_env)
+            .field("api_name", &self.api_name)
+            .field("api_source_fingerprint", &self.api_source_fingerprint)
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("database_url", &"[REDACTED]")
+            .field("jwt_access_secret", &"[REDACTED]")
+            .field("access_token_ttl_seconds", &self.access_token_ttl_seconds)
+            .field("refresh_token_ttl_days", &self.refresh_token_ttl_days)
+            .field("redis_enabled", &self.redis_enabled)
+            .field("redis_url", &"[REDACTED]")
+            .field("redis_connect_timeout_ms", &self.redis_connect_timeout_ms)
+            .field("turnstile_enabled", &self.turnstile_enabled)
+            .field("turnstile_secret_key", &"[REDACTED]")
+            .field("turnstile_verify_url", &self.turnstile_verify_url)
+            .field(
+                "password_reset_token_ttl_minutes",
+                &self.password_reset_token_ttl_minutes,
+            )
+            .field(
+                "email_verification_hex_cutover_at",
+                &self.email_verification_hex_cutover_at,
+            )
+            .field("google_oauth_enabled", &self.google_oauth_enabled)
+            .field("google_client_id", &self.google_client_id)
+            .field("google_client_secret", &"[REDACTED]")
+            .field("google_oauth_redirect_url", &self.google_oauth_redirect_url)
+            .field(
+                "google_sensitive_reauth_redirect_url",
+                &self.google_sensitive_reauth_redirect_url,
+            )
+            .field("google_oidc_discovery_url", &self.google_oidc_discovery_url)
+            .field("google_oauth_userinfo_url", &self.google_oauth_userinfo_url)
+            .field("totp_encryption_key", &"[REDACTED]")
+            .field(
+                "email_outbox_encryption_key",
+                &self.email_outbox_encryption_key,
+            )
+            .field(
+                "totp_challenge_ttl_seconds",
+                &self.totp_challenge_ttl_seconds,
+            )
+            .field("totp_issuer", &self.totp_issuer)
+            .field("openapi_enabled", &self.openapi_enabled)
+            .field(
+                "openapi_swagger_ui_enabled",
+                &self.openapi_swagger_ui_enabled,
+            )
+            .field("email_provider", &self.email_provider)
+            .field("email_from", &self.email_from)
+            .field("email_from_name", &self.email_from_name)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_user", &"[REDACTED]")
+            .field("smtp_pass", &self.smtp_pass)
+            .field("smtp_tls_mode", &self.smtp_tls_mode)
+            .field("client_ip", &self.client_ip)
+            .finish()
+    }
 }
 
 impl AppConfig {
@@ -324,20 +427,25 @@ impl AppConfig {
         let app_env = read_app_env()?;
         let client_ip = read_client_ip_config(&app_env)?;
 
-        Ok(Self {
+        let config = Self {
             app_host: read_string(ENV_APP_HOST, DEFAULT_APP_HOST.to_string())?,
             app_port: read_u16(ENV_APP_PORT, DEFAULT_APP_PORT)?,
-            app_env,
+            app_env: app_env.clone(),
             api_name: read_string(ENV_API_NAME, DEFAULT_API_NAME.to_string())?,
             api_source_fingerprint: read_api_source_fingerprint()?,
             cors_allowed_origins: read_string(
                 ENV_CORS_ALLOWED_ORIGINS,
                 DEFAULT_CORS_ALLOWED_ORIGINS.to_string(),
             )?,
-            database_url: read_string(ENV_DATABASE_URL, DEFAULT_DATABASE_URL.to_string())?,
-            jwt_access_secret: read_string(
+            database_url: read_secret_string(
+                ENV_DATABASE_URL,
+                DEFAULT_DATABASE_URL.to_string(),
+                &app_env,
+            )?,
+            jwt_access_secret: read_secret_string(
                 ENV_JWT_ACCESS_SECRET,
                 DEFAULT_JWT_ACCESS_SECRET.to_string(),
+                &app_env,
             )?,
             access_token_ttl_seconds: read_i64(
                 ENV_ACCESS_TOKEN_TTL_SECONDS,
@@ -348,15 +456,16 @@ impl AppConfig {
                 DEFAULT_REFRESH_TOKEN_TTL_DAYS,
             )?,
             redis_enabled: read_bool(ENV_REDIS_ENABLED, DEFAULT_REDIS_ENABLED)?,
-            redis_url: read_string(ENV_REDIS_URL, DEFAULT_REDIS_URL.to_string())?,
+            redis_url: read_secret_string(ENV_REDIS_URL, DEFAULT_REDIS_URL.to_string(), &app_env)?,
             redis_connect_timeout_ms: read_u64(
                 ENV_REDIS_CONNECT_TIMEOUT_MS,
                 DEFAULT_REDIS_CONNECT_TIMEOUT_MS,
             )?,
             turnstile_enabled: read_bool(ENV_TURNSTILE_ENABLED, DEFAULT_TURNSTILE_ENABLED)?,
-            turnstile_secret_key: read_string(
+            turnstile_secret_key: read_secret_string(
                 ENV_TURNSTILE_SECRET_KEY,
                 DEFAULT_TURNSTILE_SECRET_KEY.to_string(),
+                &app_env,
             )?,
             turnstile_verify_url: read_string(
                 ENV_TURNSTILE_VERIFY_URL,
@@ -377,9 +486,10 @@ impl AppConfig {
                 ENV_GOOGLE_CLIENT_ID,
                 DEFAULT_GOOGLE_CLIENT_ID.to_string(),
             )?,
-            google_client_secret: read_string(
+            google_client_secret: read_secret_string(
                 ENV_GOOGLE_CLIENT_SECRET,
                 DEFAULT_GOOGLE_CLIENT_SECRET.to_string(),
+                &app_env,
             )?,
             google_oauth_redirect_url: read_string(
                 ENV_GOOGLE_OAUTH_REDIRECT_URL,
@@ -397,13 +507,15 @@ impl AppConfig {
                 ENV_GOOGLE_OAUTH_USERINFO_URL,
                 DEFAULT_GOOGLE_OAUTH_USERINFO_URL.to_string(),
             )?,
-            totp_encryption_key: read_string(
+            totp_encryption_key: read_secret_string(
                 ENV_TOTP_ENCRYPTION_KEY,
                 DEFAULT_TOTP_ENCRYPTION_KEY.to_string(),
+                &app_env,
             )?,
-            email_outbox_encryption_key: Sensitive::new(read_string(
+            email_outbox_encryption_key: Sensitive::new(read_secret_string(
                 ENV_EMAIL_OUTBOX_ENCRYPTION_KEY,
                 DEFAULT_EMAIL_OUTBOX_ENCRYPTION_KEY.to_string(),
+                &app_env,
             )?),
             totp_challenge_ttl_seconds: read_i64(
                 ENV_TOTP_CHALLENGE_TTL_SECONDS,
@@ -426,15 +538,58 @@ impl AppConfig {
             )?,
             smtp_host: read_string(ENV_SMTP_HOST, DEFAULT_SMTP_HOST.to_string())?,
             smtp_port: read_u16(ENV_SMTP_PORT, DEFAULT_SMTP_PORT)?,
-            smtp_user: read_string(ENV_SMTP_USER, DEFAULT_SMTP_USER.to_string())?,
-            smtp_pass: Sensitive::new(read_string(ENV_SMTP_PASS, DEFAULT_SMTP_PASS.to_string())?),
-            smtp_secure: read_bool(ENV_SMTP_SECURE, DEFAULT_SMTP_SECURE)?,
+            smtp_user: read_secret_string(ENV_SMTP_USER, DEFAULT_SMTP_USER.to_string(), &app_env)?,
+            smtp_pass: Sensitive::new(read_secret_string(
+                ENV_SMTP_PASS,
+                DEFAULT_SMTP_PASS.to_string(),
+                &app_env,
+            )?),
+            smtp_tls_mode: read_smtp_tls_mode()?,
             client_ip,
-        })
+        };
+        config.validate_smtp_transport()?;
+        Ok(config)
+    }
+
+    /// Enforces the environment, destination, and authentication restrictions
+    /// for the development-only plaintext SMTP mode.
+    pub fn validate_smtp_transport(&self) -> Result<(), ConfigError> {
+        if self.smtp_tls_mode != SmtpTlsMode::None {
+            return Ok(());
+        }
+
+        if self.app_env != "development" {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_SMTP_TLS_MODE,
+                reason: "none is allowed only when APP_ENV=development".to_string(),
+            });
+        }
+
+        let is_loopback_literal = self
+            .smtp_host
+            .parse::<IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false);
+        if !is_loopback_literal {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_SMTP_HOST,
+                reason: "SMTP_TLS_MODE=none requires a literal loopback IP address".to_string(),
+            });
+        }
+
+        if !self.smtp_user.is_empty() || !self.smtp_pass.expose().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_SMTP_TLS_MODE,
+                reason: "SMTP_USER and SMTP_PASS must be empty when SMTP_TLS_MODE=none".to_string(),
+            });
+        }
+
+        Ok(())
     }
 
     pub fn validate_production(&self) -> Result<(), ConfigError> {
         validate_app_env(&self.app_env)?;
+        self.validate_smtp_transport()?;
 
         validate_oidc_endpoint_overrides(self)?;
 
@@ -466,6 +621,13 @@ impl AppConfig {
 
         if self.app_env != "production" {
             return Ok(());
+        }
+
+        if self.database_url.trim().is_empty() || self.database_url == DEFAULT_DATABASE_URL {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_DATABASE_URL,
+                reason: "must be provided as a unique production database URL".to_string(),
+            });
         }
 
         if self.email_verification_hex_cutover_at.is_none() {
@@ -636,7 +798,7 @@ impl Default for AppConfig {
             smtp_port: DEFAULT_SMTP_PORT,
             smtp_user: DEFAULT_SMTP_USER.to_string(),
             smtp_pass: Sensitive::new(DEFAULT_SMTP_PASS.to_string()),
-            smtp_secure: DEFAULT_SMTP_SECURE,
+            smtp_tls_mode: SmtpTlsMode::from_legacy_secure(DEFAULT_SMTP_SECURE),
             client_ip: ClientIpConfig::local_development(),
         }
     }
@@ -683,6 +845,202 @@ fn read_string(var: &'static str, default: String) -> Result<String, ConfigError
         Ok(value) => Ok(value),
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
+    }
+}
+
+/// Reads a production one-shot credential only from its private `_FILE` source
+///
+/// Direct environment values are rejected so migration callers cannot
+/// accidentally restore the process-argument and environment-value path
+pub fn read_required_secret_from_file(var: &'static str) -> Result<String, ConfigError> {
+    read_required_secret_from_sources(var, |name| env::var_os(name))
+}
+
+fn read_required_secret_from_sources(
+    var: &'static str,
+    mut read_environment_variable: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Result<String, ConfigError> {
+    if read_environment_variable(var).is_some() {
+        return Err(secret_config_error(
+            var,
+            "must be supplied through its private _FILE source",
+        ));
+    }
+
+    let file_var = format!("{var}_FILE");
+    let file_path = read_environment_variable(&file_var)
+        .ok_or_else(|| secret_config_error(var, "private _FILE source is required"))?;
+    read_secret_file(var, &file_path)
+}
+
+fn read_secret_string(
+    var: &'static str,
+    default: String,
+    app_env: &str,
+) -> Result<String, ConfigError> {
+    let file_var = format!("{var}_FILE");
+    resolve_secret_string(
+        var,
+        env::var_os(var),
+        env::var_os(&file_var),
+        default,
+        app_env,
+    )
+}
+
+fn resolve_secret_string(
+    var: &'static str,
+    direct: Option<std::ffi::OsString>,
+    file_path: Option<std::ffi::OsString>,
+    default: String,
+    app_env: &str,
+) -> Result<String, ConfigError> {
+    if direct.is_some() && file_path.is_some() {
+        return Err(secret_config_error(
+            var,
+            "direct and private _FILE sources cannot both be set",
+        ));
+    }
+
+    if let Some(file_path) = file_path {
+        return read_secret_file(var, &file_path);
+    }
+
+    if let Some(direct) = direct {
+        if app_env != "development" {
+            return Err(secret_config_error(
+                var,
+                "direct values are allowed only in development; use a private _FILE source",
+            ));
+        }
+
+        let value = direct
+            .into_string()
+            .map_err(|_| secret_config_error(var, "contains invalid Unicode data"))?;
+        validate_secret_text(var, &value)?;
+        return Ok(value);
+    }
+
+    Ok(default)
+}
+
+fn read_secret_file(var: &'static str, file_path: &std::ffi::OsStr) -> Result<String, ConfigError> {
+    let path = Path::new(file_path);
+    let before = fs::symlink_metadata(path)
+        .map_err(|_| secret_config_error(var, "private secret file is unavailable"))?;
+    validate_secret_file_metadata(var, &before)?;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| secret_config_error(var, "private secret file cannot be opened"))?;
+    let opened = file
+        .metadata()
+        .map_err(|_| secret_config_error(var, "private secret file cannot be inspected"))?;
+    validate_secret_file_metadata(var, &opened)?;
+
+    let after = fs::symlink_metadata(path)
+        .map_err(|_| secret_config_error(var, "private secret file changed while opening"))?;
+    validate_secret_file_metadata(var, &after)?;
+    if before.dev() != opened.dev()
+        || before.ino() != opened.ino()
+        || opened.dev() != after.dev()
+        || opened.ino() != after.ino()
+    {
+        return Err(secret_config_error(
+            var,
+            "private secret file changed while opening",
+        ));
+    }
+
+    if opened.len() > MAX_SECRET_FILE_BYTES {
+        return Err(secret_config_error(var, "private secret file is too large"));
+    }
+
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| secret_config_error(var, "private secret file cannot be read"))?;
+    if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(secret_config_error(var, "private secret file is too large"));
+    }
+
+    let mut value = String::from_utf8(bytes)
+        .map_err(|_| secret_config_error(var, "private secret file is not UTF-8"))?;
+    if value.ends_with("\r\n") {
+        value.truncate(value.len() - 2);
+    } else if value.ends_with('\n') {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err(secret_config_error(var, "private secret file is empty"));
+    }
+    validate_secret_text(var, &value)?;
+    Ok(value)
+}
+
+fn validate_secret_file_metadata(
+    var: &'static str,
+    metadata: &fs::Metadata,
+) -> Result<(), ConfigError> {
+    if !metadata.file_type().is_file() {
+        return Err(secret_config_error(
+            var,
+            "private secret file must be a regular non-symlink file",
+        ));
+    }
+
+    let expected_uid = effective_uid()
+        .ok_or_else(|| secret_config_error(var, "cannot verify private secret file owner"))?;
+    if metadata.uid() != expected_uid {
+        return Err(secret_config_error(
+            var,
+            "private secret file must be owned by the process user",
+        ));
+    }
+
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode != 0o400 && mode != 0o600 {
+        return Err(secret_config_error(
+            var,
+            "private secret file mode must be 0400 or 0600",
+        ));
+    }
+
+    Ok(())
+}
+
+fn effective_uid() -> Option<u32> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let values = line
+                .strip_prefix("Uid:")?
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            values.get(1)?.parse().ok()
+        })
+}
+
+fn validate_secret_text(var: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value
+        .chars()
+        .any(|character| matches!(character, '\0' | '\n' | '\r'))
+    {
+        return Err(secret_config_error(
+            var,
+            "must not contain NUL or embedded line breaks",
+        ));
+    }
+    Ok(())
+}
+
+fn secret_config_error(var: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidValue {
+        var,
+        reason: reason.to_string(),
     }
 }
 
@@ -758,6 +1116,65 @@ fn read_bool(var: &'static str, default: bool) -> Result<bool, ConfigError> {
         Err(env::VarError::NotPresent) => Ok(default),
         Err(env::VarError::NotUnicode(value)) => Err(ConfigError::InvalidUnicode { var, value }),
     }
+}
+
+fn read_smtp_tls_mode() -> Result<SmtpTlsMode, ConfigError> {
+    let explicit_mode = match env::var(ENV_SMTP_TLS_MODE) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(value)) => {
+            return Err(ConfigError::InvalidUnicode {
+                var: ENV_SMTP_TLS_MODE,
+                value,
+            });
+        }
+    };
+    let legacy_secure = match env::var(ENV_SMTP_SECURE) {
+        Ok(value) => Some(
+            value
+                .parse::<bool>()
+                .map_err(|source| ConfigError::ParseBool {
+                    var: ENV_SMTP_SECURE,
+                    source,
+                })?,
+        ),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(value)) => {
+            return Err(ConfigError::InvalidUnicode {
+                var: ENV_SMTP_SECURE,
+                value,
+            });
+        }
+    };
+
+    resolve_smtp_tls_mode(explicit_mode.as_deref(), legacy_secure)
+}
+
+fn resolve_smtp_tls_mode(
+    explicit_mode: Option<&str>,
+    legacy_secure: Option<bool>,
+) -> Result<SmtpTlsMode, ConfigError> {
+    let Some(explicit_mode) = explicit_mode else {
+        return Ok(legacy_secure
+            .map(SmtpTlsMode::from_legacy_secure)
+            .unwrap_or_else(|| SmtpTlsMode::from_legacy_secure(DEFAULT_SMTP_SECURE)));
+    };
+
+    let mode = SmtpTlsMode::parse(explicit_mode).ok_or_else(|| ConfigError::InvalidValue {
+        var: ENV_SMTP_TLS_MODE,
+        reason: "must be implicit, starttls, or none".to_string(),
+    })?;
+
+    if let Some(legacy_secure) = legacy_secure {
+        if mode == SmtpTlsMode::None || mode != SmtpTlsMode::from_legacy_secure(legacy_secure) {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_SMTP_TLS_MODE,
+                reason: "conflicts with SMTP_SECURE; configure only one mode or use matching TLS settings".to_string(),
+            });
+        }
+    }
+
+    Ok(mode)
 }
 
 fn read_u64(var: &'static str, default: u64) -> Result<u64, ConfigError> {
@@ -1063,11 +1480,44 @@ fn read_email_from_name(var: &'static str, default: String) -> Result<Option<Str
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Mutex, MutexGuard,
+        },
+    };
 
     use super::*;
 
     static AUTH_CLIENT_IP_ENV_LOCK: Mutex<()> = Mutex::new(());
+    static SECRET_FILE_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn create_secret_file(contents: &[u8], mode: u32) -> PathBuf {
+        loop {
+            let id = SECRET_FILE_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("atlas-api-secret-test-{}-{id}", std::process::id()));
+            let result = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            match result {
+                Ok(mut file) => {
+                    file.write_all(contents).unwrap();
+                    let mut permissions = file.metadata().unwrap().permissions();
+                    permissions.set_mode(mode);
+                    fs::set_permissions(&path, permissions).unwrap();
+                    return path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("failed to create test secret file: {error}"),
+            }
+        }
+    }
 
     struct AuthClientIpEnvironmentGuard {
         _lock: MutexGuard<'static, ()>,
@@ -1140,6 +1590,119 @@ mod tests {
         let result = read_bool("__TEST_REDIS_BAD", false);
         std::env::remove_var("__TEST_REDIS_BAD");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn smtp_tls_mode_preserves_legacy_mapping_and_secure_default() {
+        assert_eq!(
+            resolve_smtp_tls_mode(None, None).unwrap(),
+            SmtpTlsMode::Implicit
+        );
+        assert_eq!(
+            resolve_smtp_tls_mode(None, Some(true)).unwrap(),
+            SmtpTlsMode::Implicit
+        );
+        assert_eq!(
+            resolve_smtp_tls_mode(None, Some(false)).unwrap(),
+            SmtpTlsMode::Starttls
+        );
+    }
+
+    #[test]
+    fn smtp_tls_mode_accepts_explicit_modes_and_matching_legacy_values() {
+        assert_eq!(
+            resolve_smtp_tls_mode(Some("implicit"), Some(true)).unwrap(),
+            SmtpTlsMode::Implicit
+        );
+        assert_eq!(
+            resolve_smtp_tls_mode(Some("STARTTLS"), Some(false)).unwrap(),
+            SmtpTlsMode::Starttls
+        );
+        assert_eq!(
+            resolve_smtp_tls_mode(Some("none"), None).unwrap(),
+            SmtpTlsMode::None
+        );
+    }
+
+    #[test]
+    fn smtp_tls_mode_rejects_unknown_and_conflicting_settings() {
+        assert!(matches!(
+            resolve_smtp_tls_mode(Some("opportunistic"), None),
+            Err(ConfigError::InvalidValue {
+                var: ENV_SMTP_TLS_MODE,
+                ..
+            })
+        ));
+        for (mode, legacy_secure) in [
+            ("implicit", false),
+            ("starttls", true),
+            ("none", true),
+            ("none", false),
+        ] {
+            assert!(matches!(
+                resolve_smtp_tls_mode(Some(mode), Some(legacy_secure)),
+                Err(ConfigError::InvalidValue {
+                    var: ENV_SMTP_TLS_MODE,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn smtp_plaintext_requires_development_loopback_and_no_credentials() {
+        let local_plaintext = AppConfig {
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_tls_mode: SmtpTlsMode::None,
+            ..AppConfig::default()
+        };
+        assert!(local_plaintext.validate_smtp_transport().is_ok());
+
+        for app_env in ["staging", "production"] {
+            let config = AppConfig {
+                app_env: app_env.to_string(),
+                ..local_plaintext.clone()
+            };
+            assert!(matches!(
+                config.validate_smtp_transport(),
+                Err(ConfigError::InvalidValue {
+                    var: ENV_SMTP_TLS_MODE,
+                    ..
+                })
+            ));
+        }
+
+        for host in ["localhost", "192.0.2.10"] {
+            let config = AppConfig {
+                smtp_host: host.to_string(),
+                ..local_plaintext.clone()
+            };
+            assert!(matches!(
+                config.validate_smtp_transport(),
+                Err(ConfigError::InvalidValue {
+                    var: ENV_SMTP_HOST,
+                    ..
+                })
+            ));
+        }
+
+        for (smtp_user, smtp_pass) in [
+            ("mailer".to_string(), Sensitive::new(String::new())),
+            (String::new(), Sensitive::new("secret".to_string())),
+        ] {
+            let config = AppConfig {
+                smtp_user,
+                smtp_pass,
+                ..local_plaintext.clone()
+            };
+            assert!(matches!(
+                config.validate_smtp_transport(),
+                Err(ConfigError::InvalidValue {
+                    var: ENV_SMTP_TLS_MODE,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -1411,6 +1974,7 @@ mod tests {
     fn valid_production_config() -> AppConfig {
         AppConfig {
             app_env: "production".to_string(),
+            database_url: "postgres://synthetic-user:synthetic-pass@localhost/test_db".to_string(),
             jwt_access_secret: "a".repeat(32),
             api_source_fingerprint: "b".repeat(64),
             totp_encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -1443,6 +2007,228 @@ mod tests {
         let config = valid_production_config();
 
         assert!(config.validate_production().is_ok());
+    }
+
+    #[test]
+    fn production_rejects_default_database_url() {
+        let mut config = valid_production_config();
+        config.database_url = DEFAULT_DATABASE_URL.to_string();
+
+        assert_invalid_value_for(config, ENV_DATABASE_URL);
+    }
+
+    #[test]
+    fn secret_reader_allows_direct_values_only_in_development() {
+        let marker = "synthetic;credential/@value";
+        let value = resolve_secret_string(
+            ENV_DATABASE_URL,
+            Some(OsString::from(marker)),
+            None,
+            DEFAULT_DATABASE_URL.to_string(),
+            "development",
+        );
+        assert!(
+            value.as_deref().is_ok_and(|value| value == marker),
+            "development should allow direct secret values",
+        );
+
+        let error = resolve_secret_string(
+            ENV_DATABASE_URL,
+            Some(OsString::from(marker)),
+            None,
+            DEFAULT_DATABASE_URL.to_string(),
+            "production",
+        );
+        assert!(
+            error.is_err(),
+            "production must reject a direct secret value"
+        );
+        let message = error
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(!message.contains(marker));
+    }
+
+    #[test]
+    fn secret_reader_rejects_ambiguous_sources() {
+        let marker = "synthetic-credential";
+        let path = OsString::from("/tmp/private-test-file");
+        let result = resolve_secret_string(
+            ENV_DATABASE_URL,
+            Some(OsString::from(marker)),
+            Some(path),
+            DEFAULT_DATABASE_URL.to_string(),
+            "development",
+        );
+        assert!(
+            result.is_err(),
+            "ambiguous secret sources should be rejected"
+        );
+        let message = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(!message.contains(marker));
+        assert!(!message.contains("/tmp/private-test-file"));
+    }
+
+    #[test]
+    fn required_secret_source_rejects_direct_database_url_without_disclosure() {
+        let marker = "synthetic-migrator-credential";
+        let result = read_required_secret_from_sources(ENV_DATABASE_URL, |name| {
+            (name == ENV_DATABASE_URL).then(|| OsString::from(marker))
+        });
+
+        assert!(
+            result.is_err(),
+            "production migrator source must reject a raw database URL"
+        );
+        let message = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            matches!(
+                result.as_ref(),
+                Err(ConfigError::InvalidValue { var, .. }) if *var == ENV_DATABASE_URL
+            ),
+            "raw database URL rejection should identify the variable",
+        );
+        assert!(
+            !message.contains(marker),
+            "raw database URL errors must remain sanitized"
+        );
+    }
+
+    #[test]
+    fn required_secret_source_rejects_missing_file_variable() {
+        let result = read_required_secret_from_sources(ENV_DATABASE_URL, |_| None);
+
+        assert!(
+            matches!(
+                result,
+                Err(ConfigError::InvalidValue { var, .. }) if var == ENV_DATABASE_URL
+            ),
+            "production migrator source must require DATABASE_URL_FILE",
+        );
+    }
+
+    #[test]
+    fn required_secret_source_hands_file_path_to_private_reader() {
+        let expected = "synthetic-migrator-file-value";
+        let path = create_secret_file(format!("{expected}\r\n").as_bytes(), 0o400);
+        let result = read_required_secret_from_sources(ENV_DATABASE_URL, |name| {
+            (name == "DATABASE_URL_FILE").then(|| path.as_os_str().to_os_string())
+        });
+        fs::remove_file(path).unwrap();
+
+        assert!(
+            result.as_deref().is_ok_and(|value| value == expected),
+            "the private file source should pass through the secure reader",
+        );
+    }
+
+    #[test]
+    fn secret_file_preserves_special_characters_and_trims_one_line_ending() {
+        let marker = b"synthetic;credential/@value\r\n";
+        let path = create_secret_file(marker, 0o400);
+        let result = read_secret_file(ENV_DATABASE_URL, path.as_os_str());
+        fs::remove_file(path).unwrap();
+
+        assert!(
+            result
+                .as_deref()
+                .is_ok_and(|value| value == "synthetic;credential/@value"),
+            "private file reader should preserve special characters and trim one line ending",
+        );
+    }
+
+    #[test]
+    fn secret_file_rejects_public_permissions_without_disclosing_path_or_value() {
+        let marker = b"synthetic-private-credential";
+        let path = create_secret_file(marker, 0o644);
+        let result = read_secret_file(ENV_DATABASE_URL, path.as_os_str());
+        let message = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        fs::remove_file(path.clone()).unwrap();
+
+        assert!(
+            result.is_err(),
+            "publicly readable secret files should be rejected"
+        );
+        assert!(!message.contains(std::str::from_utf8(marker).unwrap()));
+        assert!(!message.contains(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn secret_file_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let target = create_secret_file(b"synthetic-private-credential", 0o400);
+        let link = target.with_extension("link");
+        symlink(&target, &link).unwrap();
+        let result = read_secret_file(ENV_DATABASE_URL, link.as_os_str());
+        let message = result
+            .as_ref()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        fs::remove_file(link).unwrap();
+        fs::remove_file(target).unwrap();
+
+        assert!(
+            result.is_err() && message.contains("regular non-symlink"),
+            "symlink secret sources should be rejected",
+        );
+    }
+
+    #[test]
+    fn secret_file_rejects_empty_invalid_utf8_and_embedded_line_breaks() {
+        for contents in [
+            b"".as_slice(),
+            b"\xff".as_slice(),
+            b"first\nsecond".as_slice(),
+        ] {
+            let path = create_secret_file(contents, 0o600);
+            let result = read_secret_file(ENV_DATABASE_URL, path.as_os_str());
+            fs::remove_file(path).unwrap();
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn secret_file_rejects_oversized_values() {
+        let path = create_secret_file(&vec![b'x'; MAX_SECRET_FILE_BYTES as usize + 1], 0o600);
+        let result = read_secret_file(ENV_DATABASE_URL, path.as_os_str());
+        fs::remove_file(path).unwrap();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn app_config_debug_redacts_all_credential_fields() {
+        let marker = "synthetic-debug-secret-marker";
+        let config = AppConfig {
+            database_url: marker.to_string(),
+            jwt_access_secret: marker.to_string(),
+            redis_url: marker.to_string(),
+            turnstile_secret_key: marker.to_string(),
+            google_client_secret: marker.to_string(),
+            totp_encryption_key: marker.to_string(),
+            email_outbox_encryption_key: Sensitive::new(marker.to_string()),
+            smtp_user: marker.to_string(),
+            smtp_pass: Sensitive::new(marker.to_string()),
+            ..AppConfig::default()
+        };
+
+        assert!(!format!("{config:?}").contains(marker));
     }
 
     #[test]
@@ -1842,7 +2628,7 @@ mod tests {
         assert_eq!(config.smtp_port, DEFAULT_SMTP_PORT);
         assert_eq!(config.smtp_user, "");
         assert_eq!(config.smtp_pass.expose(), "");
-        assert!(config.smtp_secure);
+        assert_eq!(config.smtp_tls_mode, SmtpTlsMode::Implicit);
     }
 
     #[test]

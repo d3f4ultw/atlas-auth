@@ -2,6 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
 use api::common::crypto::hash_password;
 use api::common::email::DynEmailSender;
 use api::common::tokens::sha256_hex;
@@ -30,17 +33,31 @@ struct TestContext {
     addr: SocketAddr,
 }
 
+async fn try_test_pools() -> Option<auth_closure::TestPools> {
+    if let Some(pools) = auth_closure::try_pools(5).await {
+        return Some(pools);
+    }
+
+    dotenvy::dotenv().ok();
+    let database_url = std::env::var("DATABASE_URL").ok()?;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect(&database_url)
+        .await
+        .ok()?;
+    sqlx::query("SELECT 1").execute(&pool).await.ok()?;
+    Some(auth_closure::TestPools {
+        setup: pool.clone(),
+        runtime: pool,
+    })
+}
+
 impl TestContext {
     async fn setup() -> Option<Self> {
-        dotenvy::dotenv().ok();
-        let database_url = std::env::var("DATABASE_URL").ok()?;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect(&database_url)
-            .await
-            .ok()?;
-        sqlx::query("SELECT 1").execute(&pool).await.ok()?;
+        let pools = try_test_pools().await?;
+        let setup_pool = pools.setup;
+        let runtime_pool = pools.runtime;
 
         let config = AppConfig {
             email_provider: "log".to_string(),
@@ -56,12 +73,12 @@ impl TestContext {
         )
         .bind(&email)
         .bind(password_hash)
-        .fetch_one(&pool)
+        .fetch_one(&setup_pool)
         .await
         .expect("insert unverified user");
         let app = build_app(AppState::new(
             config,
-            pool.clone(),
+            runtime_pool,
             None,
             reqwest::Client::new(),
             sender,
@@ -71,7 +88,7 @@ impl TestContext {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, octet)), 42000);
 
         Some(Self {
-            pool,
+            pool: setup_pool,
             app,
             user_id,
             email,

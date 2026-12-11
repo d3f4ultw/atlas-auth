@@ -5,7 +5,8 @@
 //! production authorization contract and exits after the embedded canonical
 //! SQLx migration chain completes.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use api::config::read_required_secret_from_file;
 use api::db::migrate::{
     require_production_migration_intent, run_migrations, PRODUCTION_MIGRATION_AUTHORIZED_ENV,
     PRODUCTION_MIGRATION_MODE_ENV,
@@ -23,10 +24,11 @@ async fn main() -> Result<()> {
         authorization.as_deref(),
     )?;
 
-    let database_url = std::env::var("DATABASE_URL")
-        .context("DATABASE_URL must be set for production API database migrations")?;
+    let database_url = read_required_secret_from_file("DATABASE_URL")?;
 
-    run_migrations(&database_url).await?;
+    if run_migrations(&database_url).await.is_err() {
+        anyhow::bail!("Production API database migrations failed");
+    }
     println!("Production API database migrations complete.");
     Ok(())
 }

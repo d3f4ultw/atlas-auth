@@ -2,10 +2,8 @@
  * Web DB migration runner.
  *
  * Run outside Nuxt (via `tsx`) with a direct `pg.Pool` so we don't depend
- * on Nuxt runtime config or Nitro auto-imports. The connection string comes
- * from `process.env.NUXT_WEB_DB_URL` (the canonical Nuxt runtime name used
- * by `.env.production`), falling back to the legacy `WEB_DATABASE_URL` for
- * older local `.env` files.
+ * on Nuxt runtime config or Nitro auto-imports. Production connection details
+ * come from private `_FILE` mounts; direct values are accepted only in development
  *
  * Usage:
  *   pnpm --filter web db:migrate          # apply pending migrations
@@ -25,6 +23,7 @@ import { Pool } from 'pg'
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readRuntimeSecret } from '../utils/runtime-secret.mjs'
 
 // ─── Configuration ─────────────────────────────────────────────────────────
 
@@ -139,9 +138,9 @@ async function migrateUp(pool: Pool): Promise<void> {
       )
       await pool.query('COMMIT')
       console.log(`[migrate:up] ✓ ${migration.name} applied.`)
-    } catch (err) {
+    } catch {
       await pool.query('ROLLBACK').catch(() => {})
-      console.error(`[migrate:up] ✗ ${migration.name} failed:`, err)
+      console.error(`[migrate:up] ✗ ${migration.name} failed.`)
       process.exit(1)
     }
   }
@@ -189,9 +188,9 @@ async function migrateDown(pool: Pool): Promise<void> {
     )
     await pool.query('COMMIT')
     console.log(`[migrate:down] ✓ ${migration.name} rolled back.`)
-  } catch (err) {
+  } catch {
     await pool.query('ROLLBACK').catch(() => {})
-    console.error(`[migrate:down] ✗ ${migration.name} rollback failed:`, err)
+    console.error(`[migrate:down] ✗ ${migration.name} rollback failed.`)
     process.exit(1)
   }
 }
@@ -199,17 +198,24 @@ async function migrateDown(pool: Pool): Promise<void> {
 // ─── Entry point ───────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  const connectionString =
-    process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL
+  let connectionString: string | undefined
+  try {
+    connectionString = readRuntimeSecret('NUXT_WEB_DB_URL')
+      ?? readRuntimeSecret('WEB_DATABASE_URL')
+  } catch {
+    console.error('[migrate] Invalid database credential configuration.')
+    process.exit(1)
+  }
 
   if (!connectionString) {
-    console.error(
-      'NUXT_WEB_DB_URL is not set. Set it to your PostgreSQL connection string.'
-    )
+    console.error('[migrate] Database credentials are not configured.')
     process.exit(1)
   }
 
   const pool = new Pool({ connectionString, max: 2 })
+  pool.on('error', () => {
+    console.error('[migrate] Database connection failed.')
+  })
 
   try {
     // Bootstrap the tracking table first so migration 000 can be tracked.
@@ -226,7 +232,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('[migrate] Fatal error:', err)
+main().catch(() => {
+  console.error('[migrate] Database migration failed.')
   process.exit(1)
 })

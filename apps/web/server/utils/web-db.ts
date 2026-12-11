@@ -1,10 +1,9 @@
 /**
  * Web DB — server-only PostgreSQL client.
  *
- * Exposes a singleton `pg.Pool` keyed on the `webDbUrl` runtime config value
- * (populated from `NUXT_WEB_DB_URL` in the environment). This module is
- * NEVER bundled for the browser — Nitro tree-shakes `server/` code from the
- * client bundle.
+ * Exposes a singleton `pg.Pool` keyed on a private runtime secret file. This
+ * module is NEVER bundled for the browser — Nitro tree-shakes `server/` code
+ * from the client bundle
  *
  * Import conventions:
  *   import { getWebDb, query, ensureProfile, ensurePreferences } from '~~/server/utils/web-db'
@@ -13,6 +12,7 @@
 
 import { Pool, type QueryResult, type QueryResultRow } from 'pg'
 import { BffErrorCode } from '~/server/utils/errors'
+import { readRuntimeSecret } from './runtime-secret.mjs'
 
 // ─── Types (match the migration DDL exactly) ───────────────────────────────
 
@@ -45,21 +45,26 @@ let _pool: Pool | null = null
 /**
  * Returns the shared `pg.Pool` for the web database.
  *
- * The connection string is read from `useRuntimeConfig().webDbUrl`, which
- * maps to the `NUXT_WEB_DB_URL` environment variable. This function MUST
- * only be called during request handling (Nitro composables are only
- * available inside the request lifecycle).
+ * The connection string is read when the server needs its database pool,
+ * never while Nuxt builds the application
  *
- * Throws a 500-level error if `webDbUrl` is empty — the deployer must
- * provide `NUXT_WEB_DB_URL` in the environment.
+ * Throws a 503-level error if the private database URL is unavailable
  */
 export function getWebDb(): Pool {
   if (_pool) {
     return _pool
   }
 
-  const config = useRuntimeConfig()
-  const connectionString = (config.webDbUrl as string) || ''
+  let connectionString: string | undefined
+  try {
+    connectionString = readRuntimeSecret('NUXT_WEB_DB_URL')
+      ?? readRuntimeSecret('WEB_DATABASE_URL')
+  } catch {
+    throw createError({
+      statusCode: 503,
+      statusMessage: BffErrorCode.WEB_DB_ERROR,
+    })
+  }
 
   if (!connectionString) {
     throw createError({
@@ -69,8 +74,8 @@ export function getWebDb(): Pool {
   }
 
   _pool = new Pool({ connectionString, max: 10, connectionTimeoutMillis: 5000 })
-  _pool.on('error', (err) => {
-    console.error('[web-db] pool error', err.message || err)
+  _pool.on('error', () => {
+    console.error('[web-db] pool error')
   })
   return _pool
 }
@@ -91,8 +96,8 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   const pool = getWebDb()
   try {
     return await pool.query<T>(text, params)
-  } catch (err) {
-    console.error('[web-db] query failed', { text: text.slice(0, 200), error: err })
+  } catch {
+    console.error('[web-db] query failed')
     throw createError({
       statusCode: 503,
       statusMessage: BffErrorCode.WEB_DB_ERROR,

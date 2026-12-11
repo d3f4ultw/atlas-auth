@@ -27,36 +27,48 @@ containers. Do not install tooling into or rebuild a production runtime.
 
 ## Database schema validation
 
-The committed snapshots are generated from the canonical migrations and contain
-structure only. Validate them with disposable PostgreSQL 16 resources:
+PostgreSQL 19 is required for API and Web, including canonical snapshots.
+The schema tool uses native Cargo/psql and pnpm `12.25.1` for the existing Web
+migration runner.
+Prepare four distinct empty task-owned `aa_rbac_*` canonical/snapshot databases
+and private credentials using the [snapshot environment contract](../schemas/api/README.md).
+No ordinary development accounts or databases are validation targets.
 
 ```bash
+scripts/database-schema-bootstrap generate --native --all --dump-container postgre
 scripts/database-schema-bootstrap validate-static
-scripts/database-schema-bootstrap validate-fresh
-scripts/database-schema-bootstrap check-drift
 ```
 
-The checks assert that the API has 15 application tables plus
-`_sqlx_migrations`, `pgcrypto`, the expected indexes/constraints/foreign keys,
-and zero application rows. The Web database has exactly three total tables:
-`app_user_profiles`, `user_preferences`, and `web_schema_migrations`; only the
-two application tables must remain empty, while the migration table may contain
-only its expected four metadata versions after migration.
+`--dump-container postgre` requires explicit authorization to use read-only
+clients in that existing server; omit it when matching host `pg_dump` 19 is
+available. The helper verifies endpoint/identity/version and creates no database,
+role, network or container. It reads no dotenv file and installs no dependencies.
 
-The drift check compares both paths independently:
+Reset only those task-owned pairs to empty between independent runtime commands:
 
-```text
-empty database → canonical migrations
-empty database → final schema snapshot
+```bash
+scripts/database-schema-bootstrap validate-fresh --native --all --dump-container postgre
+scripts/database-schema-bootstrap check-drift --native --all --dump-container postgre
 ```
 
-Their schema-only catalog dumps must match. The snapshot-only path must not run
-the migration runner afterward. Validation must use uniquely named, disposable
-development containers and must never reuse development Compose volumes or
-production resources. Migration-history rows are the only permitted writes on
-the canonical path; no users, sessions, tokens, OAuth state, profiles, or
-preferences are seeded. The snapshot-only path must contain zero migration
-history rows and zero application rows.
+The checks retain the complete global API/Web gate. API has 21 application
+tables plus `_sqlx_migrations`, `pgcrypto`, 29 foreign keys and exactly 29
+successful canonical migration rows. Web has exactly three tables, two empty
+application tables, and six canonical migration versions `000` through `005`.
+Both snapshot-only paths must contain zero migration rows and application rows.
+
+Independent empty canonical and snapshot-restored targets must produce identical
+complete normalized schema dumps. Snapshot-only targets never replay canonical
+migrations afterward. Generation validates and independently restores each
+candidate before any snapshot is replaced; fingerprints use sorted
+repository-relative migration paths and contents. A marker edit alone is not a
+valid correction. `--api`/`--web` scopes are available without relaxing the
+selected schema's assertions. Missing resources are reported as preconditions.
+
+Schema commands do not start application servers. Perform the separately
+authorized native health/readiness and authentication checks below against their
+appropriate environment; schema equality does not prove runtime privileges or
+application behavior. Remove only task-owned resources after collecting evidence.
 
 ## Health and readiness order
 
@@ -210,3 +222,86 @@ mailbox data, or synthetic Turnstile responses.
 Use the sanitized variable names in `env-example/.env.auth-test.example` as a
 starting point. Keep values outside the repository and do not save them in the
 execution report, Playwright traces, shell history, or CI artifacts.
+
+## Isolated authentication closure mode
+
+The `password_update_access`, `users_status_enforcement` and
+`two_factor_enrollment_security` integration suites support a restricted
+closure mode through `apps/api/tests/support/auth_closure.rs`. Use this mode
+only with an expressly authorized task-owned PostgreSQL database and synthetic
+fixtures; never select an ordinary development or shared database. Prepare the
+canonical schema and three distinct task-owned identities: a controlled setup
+login that can explicitly select the isolated object owner, a separate owner
+of the isolated objects, and a restricted runtime login. Only setup/owner may
+install or remove the test-only fault triggers, functions and marker sequences;
+runtime must have the ordinary authentication rights needed by the suites
+without schema CREATE, Owner-assignment writes, audit UPDATE/DELETE or
+provisioning-function execution.
+
+Supply every value below in a protected process environment, never in command
+arguments, terminal output, shell history or a report:
+
+- `AUTH_CLOSURE_ISOLATED=1` and `RBAC_TEST_ISOLATED=1`
+- `TEST_SETUP_DATABASE_NAME`: the exact task-owned isolated database name
+- `AUTH_CLOSURE_SETUP_ROLE`: the separate controlled setup login
+- `AUTH_CLOSURE_OWNER_ROLE`: the isolated object owner selected by setup
+- `AUTH_CLOSURE_RUNTIME_ROLE`: the restricted application login
+- `TEST_SETUP_DATABASE_URL`: the setup login's private connection URL
+- `DATABASE_URL`: the runtime login's private connection URL
+
+The database and all three role names must begin with `aa_rbac_closure_` and
+have a nonempty suffix containing only ASCII letters, digits or underscores. The URLs
+must select the same literal loopback address and explicit port, name the exact
+database and their respective login roles, and include passwords. The only
+permitted URL query option is a single `sslmode=disable`; fragments are rejected.
+Unset the ambient `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGOPTIONS`, `PGSERVICE`, `PGSERVICEFILE`, `PGPASSFILE`,
+`PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY` variables before the
+run. The helper selects the owner on each setup connection, verifies both actual
+identities and their common endpoint, and rejects an overly privileged runtime
+role. Providing any closure-mode variable activates this fail-closed contract:
+missing or mismatched prerequisites fail rather than using a shared credential.
+The three TOTP fault-injection cases also refuse setup DDL unless both isolation
+flags are `1`. Other cases retain their legacy non-closure path when no closure
+variables are present; that path can load a default dotenv file and is not an
+isolation guard. Follow the isolated-resource policy for every state-changing test.
+
+After the isolated resources and protected environment are prepared, run the
+selected suites with serial top-level cases:
+
+```bash
+cargo test --manifest-path apps/api/Cargo.toml --test password_update_access \
+  --test users_status_enforcement --test two_factor_enrollment_security -- --test-threads=1
+```
+
+Collect only sanitized evidence and remove only resources created for that run.
+The tests may create, update and delete synthetic account data and install
+bounded fault-injection objects; do not run them against persistent user data.
+TOTP fault tests use a unique sequence marker for each trigger. The marker
+advances immediately before the injected failure and survives transaction
+rollback, so setup can verify that the intended trigger fired; runtime has no
+direct marker access in closure mode. Remove those task-owned markers with their test triggers
+and functions.
+
+## Isolated authentication fault fixtures
+
+The password-reset and email-verification challenge suites use a restricted
+runtime pool for application requests and ordinary DML. Their bounded fault
+fixtures require a separate setup connection only to install and remove
+transactional test triggers/functions.
+
+Supply these values through private process environments:
+
+- `RBAC_TEST_ISOLATED=1`
+- `TEST_SETUP_DATABASE_NAME`: the exact authorized `aa_rbac_closure_*` database
+- `DATABASE_URL`: that isolated database's ordinary runtime connection
+- `TEST_SETUP_DATABASE_URL`: its controlled setup connection with the required DDL rights
+- `REGISTRATION_OUTBOX_TEST_DATABASE_URL`: the isolated runtime connection when running registration worker library tests
+
+The setup helpers compare actual database/server identity before DDL.
+Registration workers separately require isolated intent and the exact
+authorized database name before startup. They never fall back to a shared setup
+credential or grant DDL to the runtime role. Temporary databases, identities and credentials must be uniquely
+owned by the validation run and cleaned after evidence collection. Run these
+state-changing suites against isolated resources, with serial top-level cases;
+their bounded internal tasks exercise the required concurrent paths.
