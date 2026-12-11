@@ -198,8 +198,7 @@ where
 
 /// Locate an unused recovery code for a user by its SHA-256 hash.
 ///
-/// Returns the row so the caller can mark it used via
-/// `mark_recovery_code_used`.
+/// Returns the row so the caller can conditionally consume it with consume_recovery_code
 pub async fn find_usable_recovery_code<'c, E>(
     executor: E,
     user_id: Uuid,
@@ -219,27 +218,6 @@ where
     .fetch_optional(executor)
     .await
     .map_err(AppError::from)
-}
-
-/// Mark a recovery code as consumed, recording the client IP address.
-pub async fn mark_recovery_code_used<'c, E>(
-    executor: E,
-    id: Uuid,
-    ip_address: &str,
-) -> AppResult<()>
-where
-    E: sqlx::Executor<'c, Database = sqlx::Postgres>,
-{
-    sqlx::query(
-        "UPDATE recovery_codes SET used_at = NOW(), used_by_ip = CAST($2 AS inet) \
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(ip_address)
-    .execute(executor)
-    .await
-    .map_err(AppError::from)?;
-    Ok(())
 }
 
 /// Delete every recovery code belonging to a user (used when TOTP is disabled
@@ -294,6 +272,58 @@ where
     .bind(challenge_type)
     .bind(expires_at)
     .fetch_one(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Bind a just-verified primary proof to its own newly created challenge
+pub(crate) async fn record_challenge_primary_authentication<'c, E>(
+    executor: E,
+    challenge_id: Uuid,
+    user_id: Uuid,
+    method: &str,
+    verified_at: DateTime<Utc>,
+    security_epoch: i64,
+) -> AppResult<()>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
+    let result = sqlx::query(
+        "UPDATE auth_challenges SET primary_authentication_method = $3, \
+             primary_authentication_verified_at = $4, administrative_security_epoch = $5 \
+         WHERE id = $1 AND user_id = $2 AND used_at IS NULL \
+           AND challenge_type IN ('totp', 'email_verification_login')",
+    )
+    .bind(challenge_id)
+    .bind(user_id)
+    .bind(method)
+    .bind(verified_at)
+    .bind(security_epoch)
+    .execute(executor)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AppError::Internal(
+            "challenge authentication binding failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn challenge_primary_authentication<'c, E>(
+    executor: E,
+    challenge_id: Uuid,
+    user_id: Uuid,
+) -> AppResult<Option<(Option<String>, Option<DateTime<Utc>>, Option<i64>)>>
+where
+    E: Executor<'c, Database = sqlx::Postgres>,
+{
+    sqlx::query_as(
+        "SELECT primary_authentication_method, primary_authentication_verified_at, \
+                administrative_security_epoch FROM auth_challenges WHERE id = $1 AND user_id = $2",
+    )
+    .bind(challenge_id)
+    .bind(user_id)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::from)
 }
@@ -386,9 +416,8 @@ pub async fn delete_challenge(pool: &PgPool, challenge_id: Uuid) -> AppResult<()
     Ok(())
 }
 
-/// Atomically consume a recovery code that is still unused. This conditional
-/// update is used by sensitive-action finalization inside its transaction so
-/// a concurrent request cannot consume the same code twice.
+/// Atomically consume an unused recovery code and record the client IP
+/// Callers accept the proof only when this conditional update changes one row
 pub async fn consume_recovery_code<'c, E>(
     executor: E,
     id: Uuid,
@@ -965,7 +994,8 @@ where
     let result = sqlx::query(
         "UPDATE users \
          SET totp_secret_encrypted = $1, \
-              totp_enabled_at      = NOW() \
+              totp_enabled_at = NOW(), \
+              administrative_security_epoch = administrative_security_epoch + 1 \
          WHERE id = $2 AND totp_enabled_at IS NULL",
     )
     .bind(encrypted_secret)
@@ -991,7 +1021,11 @@ where
     sqlx::query(
         "UPDATE users \
          SET totp_secret_encrypted = NULL, \
-             totp_enabled_at      = NULL \
+             totp_enabled_at = NULL, \
+             administrative_security_epoch = CASE \
+                 WHEN totp_secret_encrypted IS NOT NULL OR totp_enabled_at IS NOT NULL \
+                 THEN administrative_security_epoch + 1 \
+                 ELSE administrative_security_epoch END \
          WHERE id = $1",
     )
     .bind(user_id)

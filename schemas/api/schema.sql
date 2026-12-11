@@ -1,19 +1,23 @@
 -- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.
--- PostgreSQL: 16
--- Source migration fingerprint: 6dde7b94e0744225dbdfdac8d665edb6bcc01e6d5e0a648ee5d17418238e31aa
--- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations,20260903000001_split_user_name,20260905000001_sensitive_reauth_challenges,20260906000001_sensitive_reauth_page_access,20260906000002_sensitive_reauth_proof_lineage,20260906000003_sensitive_reauth_visit_state,20260908000001_password_update_access_grant,20260914000001_oauth_browser_binding,20260914000002_oauth_pkce_verifier,20260918000001_sensitive_google_oidc_reauth,20260922000001_registration_work_outbox,20260923000001_email_verification_generation
+-- PostgreSQL: 19
+-- Dump source PostgreSQL: 19
+-- Dump client PostgreSQL: 19
+-- Fingerprint format: repository-relative-sha256-v1
+-- Source migration fingerprint: eb8d8354e0a530043e6ebc7e3b90721655aec3d136d66d7090b663498e657831
+-- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations,20260903000001_split_user_name,20260905000001_sensitive_reauth_challenges,20260906000001_sensitive_reauth_page_access,20260906000002_sensitive_reauth_proof_lineage,20260906000003_sensitive_reauth_visit_state,20260908000001_password_update_access_grant,20260914000001_oauth_browser_binding,20260914000002_oauth_pkce_verifier,20260918000001_sensitive_google_oidc_reauth,20260922000001_registration_work_outbox,20260923000001_email_verification_generation,20261202000001_rbac_role_persistence,20261203000001_owner_provisioning,20261203000002_administrative_session_assurance,20261203000003_transactional_administrative_authorization,20261204000001_owner_google_verification,20261204000002_owner_local_session_epoch_guard
 -- Snapshot contains schema definitions only; migration-history rows are omitted.
 --
 -- PostgreSQL database dump
 --
 
 
--- Dumped from database version 16.15 (Debian 16.15-1.pgdg12+2)
--- Dumped by pg_dump version 16.15 (Debian 16.15-1.pgdg12+2)
+-- Dumped from database version 19.0 (Debian 19.0-1.pgdg13+1)
+-- Dumped by pg_dump version 19.0 (Debian 19.0-1.pgdg13+1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -26,6 +30,360 @@ SET row_security = off;
 --
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+
+
+--
+--
+
+CREATE FUNCTION public.invalidate_administrative_security_epoch() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF NEW.password_hash IS DISTINCT FROM OLD.password_hash
+        OR NEW.totp_secret_encrypted IS DISTINCT FROM OLD.totp_secret_encrypted
+        OR NEW.totp_enabled_at IS DISTINCT FROM OLD.totp_enabled_at
+        OR NEW.administrative_security_epoch IS DISTINCT FROM OLD.administrative_security_epoch THEN
+        NEW.administrative_security_epoch := OLD.administrative_security_epoch + 1;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.owner_password_hash_is_usable(candidate text) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE STRICT
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+DECLARE
+    fields TEXT[];
+    field_index INTEGER := 3;
+    field_count INTEGER;
+    parameter TEXT;
+    pair TEXT[];
+    parameter_value TEXT;
+    encoded TEXT;
+    decoded BYTEA;
+    value_number BIGINT;
+    memory_cost BIGINT := 19456;
+    time_cost BIGINT := 2;
+    parallelism BIGINT := 1;
+    salt_text TEXT;
+    digest_text TEXT;
+BEGIN
+    -- The complete verifier-compatible format is bounded by its component limits
+    IF pg_catalog.octet_length(candidate) > 400 THEN
+        RETURN FALSE;
+    END IF;
+    fields := pg_catalog.string_to_array(candidate, '$');
+    field_count := pg_catalog.array_length(fields, 1);
+    IF field_count IS NULL OR field_count < 4 OR fields[1] <> ''
+        OR fields[2] NOT IN ('argon2d', 'argon2i', 'argon2id') THEN
+        RETURN FALSE;
+    END IF;
+
+    -- The verifier defaults an absent version to 19
+    IF pg_catalog.left(fields[field_index], 2) = 'v='
+        AND pg_catalog.strpos(fields[field_index], ',') = 0 THEN
+        IF fields[field_index] NOT IN ('v=16', 'v=19') THEN
+            RETURN FALSE;
+        END IF;
+        field_index := field_index + 1;
+    END IF;
+
+    -- The Rust parser permits repeated parameters and uses the final value
+    IF pg_catalog.strpos(fields[field_index], '=') > 0 THEN
+        IF pg_catalog.octet_length(fields[field_index]) > 127 THEN
+            RETURN FALSE;
+        END IF;
+        FOREACH parameter IN ARRAY pg_catalog.string_to_array(fields[field_index], ',') LOOP
+            pair := pg_catalog.string_to_array(parameter, '=');
+            IF pg_catalog.array_length(pair, 1) IS DISTINCT FROM 2 THEN
+                RETURN FALSE;
+            END IF;
+            parameter_value := pair[2];
+            IF pg_catalog.octet_length(parameter_value) > 64 THEN
+                RETURN FALSE;
+            END IF;
+            IF pair[1] IN ('m', 't', 'p') THEN
+                IF parameter_value COLLATE pg_catalog."C" !~ '^(0|[1-9][0-9]{0,9})$' THEN
+                    RETURN FALSE;
+                END IF;
+                value_number := parameter_value::BIGINT;
+                IF value_number > 4294967295 THEN
+                    RETURN FALSE;
+                END IF;
+                CASE pair[1]
+                    WHEN 'm' THEN memory_cost := value_number;
+                    WHEN 't' THEN time_cost := value_number;
+                    WHEN 'p' THEN parallelism := value_number;
+                END CASE;
+            ELSIF pair[1] IN ('keyid', 'data') THEN
+                encoded := parameter_value;
+                IF encoded COLLATE pg_catalog."C" !~ '^[A-Za-z0-9+/]*$'
+                    OR pg_catalog.length(encoded) % 4 = 1 THEN
+                    RETURN FALSE;
+                END IF;
+                decoded := pg_catalog.decode(encoded || pg_catalog.repeat('=', (4 - pg_catalog.length(encoded) % 4) % 4), 'base64');
+                IF pg_catalog.rtrim(pg_catalog.replace(pg_catalog.encode(decoded, 'base64'), E'\n', ''), '=') <> encoded
+                    OR (pair[1] = 'keyid' AND pg_catalog.octet_length(decoded) > 8)
+                    OR (pair[1] = 'data' AND pg_catalog.octet_length(decoded) > 32) THEN
+                    RETURN FALSE;
+                END IF;
+            ELSE
+                RETURN FALSE;
+            END IF;
+        END LOOP;
+        field_index := field_index + 1;
+    END IF;
+
+    IF parallelism < 1 OR parallelism > 16777215
+        OR memory_cost < 8 * parallelism OR time_cost < 1
+        OR field_count <> field_index + 1 THEN
+        RETURN FALSE;
+    END IF;
+    salt_text := fields[field_index];
+    digest_text := fields[field_index + 1];
+    IF pg_catalog.length(salt_text) < 4 OR pg_catalog.length(salt_text) > 64
+        OR pg_catalog.length(digest_text) > 86 THEN
+        RETURN FALSE;
+    END IF;
+    FOREACH encoded IN ARRAY ARRAY[salt_text, digest_text] LOOP
+        IF encoded COLLATE pg_catalog."C" !~ '^[A-Za-z0-9+/]*$'
+            OR pg_catalog.length(encoded) % 4 = 1 THEN
+            RETURN FALSE;
+        END IF;
+        decoded := pg_catalog.decode(encoded || pg_catalog.repeat('=', (4 - pg_catalog.length(encoded) % 4) % 4), 'base64');
+        IF pg_catalog.rtrim(pg_catalog.replace(pg_catalog.encode(decoded, 'base64'), E'\n', ''), '=') <> encoded THEN
+            RETURN FALSE;
+        END IF;
+        IF encoded = salt_text AND pg_catalog.octet_length(decoded) < 8 THEN
+            RETURN FALSE;
+        END IF;
+    END LOOP;
+    decoded := pg_catalog.decode(digest_text || pg_catalog.repeat('=', (4 - pg_catalog.length(digest_text) % 4) % 4), 'base64');
+    RETURN pg_catalog.octet_length(decoded) BETWEEN 10 AND 64;
+EXCEPTION
+    WHEN invalid_parameter_value OR invalid_text_representation OR numeric_value_out_of_range THEN
+        RETURN FALSE;
+END;
+$_$;
+
+
+--
+--
+
+CREATE FUNCTION public.owner_provisioning_status(operation_id uuid) RETURNS TABLE(target_user_id uuid, event_id uuid)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+    SELECT assignment.user_id, audit.event_id
+    FROM public.owner_assignment AS assignment
+    JOIN public.administrative_audit_events AS audit
+        ON audit.event_id = assignment.audit_event_id
+    WHERE audit.correlation_id = operation_id
+        AND audit.target_user_id = assignment.user_id
+        AND audit.action = 'owner_provisioned' AND audit.outcome = 'success';
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.protect_owner_user_identity() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.owner_assignment WHERE user_id = OLD.id) THEN
+        IF TG_OP = 'DELETE' THEN
+            RAISE EXCEPTION 'the owner user cannot be deleted'
+                USING ERRCODE = '42501';
+        END IF;
+        IF NEW.id IS DISTINCT FROM OLD.id
+            OR NEW.role IS DISTINCT FROM OLD.role
+            OR NEW.status IS DISTINCT FROM OLD.status THEN
+            RAISE EXCEPTION 'the owner identity, role and status are protected'
+                USING ERRCODE = '42501';
+        END IF;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.provision_owner(candidate_id uuid, operation_id uuid) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    candidate public.users%ROWTYPE;
+    candidate_found BOOLEAN;
+    assurance_time TIMESTAMPTZ;
+    event_id UUID;
+    violated_constraint TEXT;
+BEGIN
+    IF candidate_id IS NULL OR operation_id IS NULL
+        OR candidate_id = '00000000-0000-0000-0000-000000000000'::UUID
+        OR operation_id = '00000000-0000-0000-0000-000000000000'::UUID THEN
+        RAISE EXCEPTION 'invalid provisioning request' USING ERRCODE = 'P1001';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.owner_assignment AS assignment
+        JOIN public.administrative_audit_events AS audit
+            ON audit.event_id = assignment.audit_event_id
+        WHERE audit.correlation_id = operation_id
+    ) THEN
+        RAISE EXCEPTION 'correlation already committed' USING ERRCODE = 'P1003';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.owner_assignment) THEN
+        RAISE EXCEPTION 'owner already provisioned' USING ERRCODE = 'P1002';
+    END IF;
+
+    SELECT * INTO candidate FROM public.users WHERE id = candidate_id FOR UPDATE;
+    candidate_found := FOUND;
+    assurance_time := pg_catalog.clock_timestamp();
+    IF NOT candidate_found OR candidate.status IS DISTINCT FROM 'active'
+        OR candidate.email_verified_at IS NULL OR candidate.role IS DISTINCT FROM 'user'
+        OR candidate.totp_enabled_at IS NULL OR candidate.totp_enabled_at > assurance_time
+        OR candidate.totp_secret_encrypted IS NULL OR candidate.totp_secret_encrypted = '' THEN
+        RAISE EXCEPTION 'candidate is not eligible' USING ERRCODE = 'P1001';
+    END IF;
+
+    IF NOT COALESCE(public.owner_password_hash_is_usable(candidate.password_hash), FALSE) THEN
+        RAISE EXCEPTION 'candidate is not eligible' USING ERRCODE = 'P1001';
+    END IF;
+
+    -- A mixed account needs persisted local-password origin before its first Google link
+    IF EXISTS (
+        SELECT 1 FROM public.oauth_accounts AS linked_identity
+        WHERE linked_identity.user_id = candidate_id AND linked_identity.provider = 'google'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM public.sessions AS historical_session
+        WHERE historical_session.user_id = candidate_id
+            AND historical_session.primary_authentication_method = 'password'
+            AND historical_session.primary_authentication_verified_at IS NOT NULL
+            AND historical_session.created_at <= assurance_time
+            AND historical_session.created_at < (
+                SELECT pg_catalog.min(google_identity.created_at)
+                FROM public.oauth_accounts AS google_identity
+                WHERE google_identity.user_id = candidate_id
+                    AND google_identity.provider = 'google'
+            )
+    ) THEN
+        RAISE EXCEPTION 'candidate is not eligible' USING ERRCODE = 'P1001';
+    END IF;
+
+    -- Evaluate persisted proof against the current user epoch after acquiring its row lock
+    IF NOT EXISTS (
+        SELECT 1
+        FROM public.sessions AS proof_session
+        WHERE proof_session.user_id = candidate_id
+            AND proof_session.primary_authentication_method = 'password'
+            AND proof_session.primary_authentication_verified_at IS NOT NULL
+            AND proof_session.second_factor_type = 'totp'
+            AND proof_session.second_factor_verified_at IS NOT NULL
+            AND proof_session.primary_authentication_verified_at <= proof_session.second_factor_verified_at
+            AND proof_session.second_factor_verified_at <= assurance_time
+            AND proof_session.created_at >= candidate.totp_enabled_at
+            AND proof_session.created_at <= assurance_time
+            AND proof_session.administrative_security_epoch >= 0
+            AND proof_session.administrative_security_epoch = candidate.administrative_security_epoch
+    ) THEN
+        RAISE EXCEPTION 'candidate is not eligible' USING ERRCODE = 'P1001';
+    END IF;
+
+    -- The enclosing statement rolls back both records on any assignment failure
+    BEGIN
+        INSERT INTO public.administrative_audit_events
+            (actor_kind, target_user_id, action, outcome, reason, before_role, after_role, correlation_id)
+        VALUES
+            ('private_provisioner', candidate_id, 'owner_provisioned', 'success',
+             'owner_provisioning', 'user', 'owner', operation_id)
+        RETURNING administrative_audit_events.event_id INTO event_id;
+
+        INSERT INTO public.owner_assignment (user_id, audit_event_id)
+        VALUES (candidate_id, event_id);
+    EXCEPTION WHEN unique_violation THEN
+        GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
+        IF violated_constraint IN ('owner_assignment_pkey', 'owner_assignment_user_id_key') THEN
+            RAISE EXCEPTION 'owner already provisioned' USING ERRCODE = 'P1002';
+        END IF;
+        RAISE;
+    END;
+    RETURN event_id;
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.reject_protected_rbac_history_change() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'protected RBAC history is immutable'
+        USING ERRCODE = '42501';
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.set_administrative_audit_origin() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+    NEW.happened_at := statement_timestamp();
+    NEW.database_session_user := SESSION_USER;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.validate_owner_assignment() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    assigned_role TEXT;
+BEGIN
+    SELECT role INTO assigned_role FROM public.users
+    WHERE id = NEW.user_id FOR UPDATE;
+    IF assigned_role IS DISTINCT FROM 'user' THEN
+        RAISE EXCEPTION 'owner assignment requires the user base role'
+            USING ERRCODE = '23514';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM public.administrative_audit_events
+        WHERE event_id = NEW.audit_event_id
+            AND target_user_id = NEW.user_id
+            AND action = 'owner_provisioned' AND outcome = 'success'
+    ) THEN
+        RAISE EXCEPTION 'owner assignment requires its successful audit event'
+            USING ERRCODE = '23514';
+    END IF;
+    NEW.provisioned_at := statement_timestamp();
+    RETURN NEW;
+END;
+$$;
 
 
 SET default_tablespace = '';
@@ -48,6 +406,76 @@ CREATE TABLE public._sqlx_migrations (
 --
 --
 
+CREATE TABLE public.administrative_action_proofs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    secret_hash text NOT NULL,
+    actor_user_id uuid NOT NULL,
+    actor_session_id uuid NOT NULL,
+    target_user_id uuid NOT NULL,
+    action text NOT NULL,
+    parameters_digest bytea NOT NULL,
+    target_state_digest bytea NOT NULL,
+    administrative_security_epoch bigint CONSTRAINT administrative_action_proof_administrative_security_ep_not_null NOT NULL,
+    primary_verified_at timestamp with time zone NOT NULL,
+    totp_verified_at timestamp with time zone NOT NULL,
+    confirmed_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    consumed_at timestamp with time zone,
+    CONSTRAINT administrative_action_proofs_action_check CHECK ((action = ANY (ARRAY['suspend_account'::text, 'disable_account'::text, 'reactivate_account'::text, 'revoke_session'::text, 'send_password_recovery_email'::text, 'resend_email_verification'::text, 'change_role'::text]))),
+    CONSTRAINT administrative_action_proofs_digest_check CHECK (((octet_length(parameters_digest) = 32) AND (octet_length(target_state_digest) = 32))),
+    CONSTRAINT administrative_action_proofs_epoch_check CHECK ((administrative_security_epoch >= 0)),
+    CONSTRAINT administrative_action_proofs_identity_check CHECK (((actor_user_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (actor_session_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (target_user_id <> '00000000-0000-0000-0000-000000000000'::uuid))),
+    CONSTRAINT administrative_action_proofs_secret_hash_check CHECK (((secret_hash COLLATE "C") ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT administrative_action_proofs_time_check CHECK (((primary_verified_at <= totp_verified_at) AND (totp_verified_at <= confirmed_at) AND (expires_at = (confirmed_at + '00:05:00'::interval)) AND ((consumed_at IS NULL) OR ((consumed_at >= confirmed_at) AND (consumed_at < expires_at)))))
+);
+
+
+--
+--
+
+CREATE TABLE public.administrative_audit_events (
+    event_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    happened_at timestamp with time zone DEFAULT statement_timestamp() NOT NULL,
+    actor_kind text NOT NULL,
+    actor_user_id uuid,
+    actor_session_id uuid,
+    target_user_id uuid NOT NULL,
+    action text NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    before_role text,
+    after_role text,
+    correlation_id uuid NOT NULL,
+    request_id uuid,
+    database_session_user text DEFAULT SESSION_USER NOT NULL,
+    metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
+    actor_effective_role text,
+    before_status text,
+    after_status text,
+    target_session_id uuid,
+    before_session_state text,
+    after_session_state text,
+    CONSTRAINT administrative_audit_action_check CHECK ((action = ANY (ARRAY['owner_provisioned'::text, 'role_changed'::text, 'user_suspended'::text, 'user_disabled'::text, 'user_reactivated'::text, 'sessions_revoked'::text, 'administrative_recovery_dispatched'::text, 'email_verification_dispatched'::text]))),
+    CONSTRAINT administrative_audit_actor_identity_check CHECK ((((actor_kind = 'user'::text) AND (actor_user_id IS NOT NULL)) OR ((actor_kind = 'private_provisioner'::text) AND (actor_user_id IS NULL) AND (actor_session_id IS NULL)))),
+    CONSTRAINT administrative_audit_actor_kind_check CHECK ((actor_kind = ANY (ARRAY['user'::text, 'private_provisioner'::text]))),
+    CONSTRAINT administrative_audit_after_role_check CHECK ((after_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text, 'owner'::text]))),
+    CONSTRAINT administrative_audit_after_session_state_check CHECK ((after_session_state = ANY (ARRAY['live'::text, 'revoked'::text]))),
+    CONSTRAINT administrative_audit_after_status_check CHECK ((after_status = ANY (ARRAY['active'::text, 'pending_verification'::text, 'disabled'::text, 'locked'::text, 'suspended'::text]))),
+    CONSTRAINT administrative_audit_before_role_check CHECK ((before_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text, 'owner'::text]))),
+    CONSTRAINT administrative_audit_before_session_state_check CHECK ((before_session_state = ANY (ARRAY['live'::text, 'revoked'::text]))),
+    CONSTRAINT administrative_audit_before_status_check CHECK ((before_status = ANY (ARRAY['active'::text, 'pending_verification'::text, 'disabled'::text, 'locked'::text, 'suspended'::text]))),
+    CONSTRAINT administrative_audit_metadata_check CHECK ((metadata = '{}'::jsonb)),
+    CONSTRAINT administrative_audit_outcome_check CHECK ((outcome = ANY (ARRAY['success'::text, 'denied'::text]))),
+    CONSTRAINT administrative_audit_owner_provisioning_check CHECK (((action <> 'owner_provisioned'::text) OR (outcome <> 'success'::text) OR ((actor_kind = 'private_provisioner'::text) AND (reason = 'owner_provisioning'::text) AND (before_role IS NOT NULL) AND (before_role = 'user'::text) AND (after_role IS NOT NULL) AND (after_role = 'owner'::text)))),
+    CONSTRAINT administrative_audit_reason_check CHECK ((reason = ANY (ARRAY['owner_provisioning'::text, 'role_assignment'::text, 'status_change'::text, 'session_revocation'::text, 'recovery_dispatch'::text, 'verification_dispatch'::text, 'unauthorized'::text, 'invalid_target'::text, 'invalid_state'::text, 'protected_owner'::text]))),
+    CONSTRAINT administrative_audit_role_change_check CHECK (((action <> 'role_changed'::text) OR (outcome <> 'success'::text) OR ((actor_kind = 'user'::text) AND (reason = 'role_assignment'::text) AND (before_role IS NOT NULL) AND (after_role IS NOT NULL) AND (before_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text])) AND (after_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text])) AND (before_role <> after_role)))),
+    CONSTRAINT administrative_audit_target_session_id_check CHECK ((target_session_id <> '00000000-0000-0000-0000-000000000000'::uuid))
+);
+
+
+--
+--
+
 CREATE TABLE public.auth_challenges (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     user_id uuid NOT NULL,
@@ -55,7 +483,12 @@ CREATE TABLE public.auth_challenges (
     failed_attempts integer DEFAULT 0 NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     used_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    primary_authentication_method text,
+    primary_authentication_verified_at timestamp with time zone,
+    administrative_security_epoch bigint,
+    CONSTRAINT auth_challenges_administrative_security_epoch_nonnegative CHECK ((administrative_security_epoch >= 0)),
+    CONSTRAINT auth_challenges_primary_authentication_method_check CHECK ((primary_authentication_method = ANY (ARRAY['password'::text, 'google'::text])))
 );
 
 
@@ -143,6 +576,18 @@ CREATE TABLE public.oauth_states (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     browser_proof_hash text NOT NULL,
     pkce_verifier_encrypted text NOT NULL
+);
+
+
+--
+--
+
+CREATE TABLE public.owner_assignment (
+    singleton boolean DEFAULT true NOT NULL,
+    user_id uuid NOT NULL,
+    provisioned_at timestamp with time zone DEFAULT statement_timestamp() NOT NULL,
+    audit_event_id uuid NOT NULL,
+    CONSTRAINT owner_assignment_singleton_check CHECK (singleton)
 );
 
 
@@ -274,11 +719,17 @@ CREATE TABLE public.sensitive_oidc_reauth_transactions (
     state_hash text NOT NULL,
     browser_proof_hash text NOT NULL,
     nonce text NOT NULL,
-    pkce_verifier_encrypted text NOT NULL,
+    pkce_verifier_encrypted text CONSTRAINT sensitive_oidc_reauth_transact_pkce_verifier_encrypted_not_null NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     used_at timestamp with time zone,
-    CONSTRAINT sensitive_oidc_reauth_transactions_action_check CHECK ((action = 'access_two_factor_management'::text))
+    administrative_target_user_id uuid,
+    administrative_action text,
+    administrative_parameters_digest bytea,
+    administrative_target_state_digest bytea,
+    administrative_security_epoch bigint,
+    CONSTRAINT sensitive_oidc_administrative_binding_check CHECK ((((action = 'access_two_factor_management'::text) AND (administrative_target_user_id IS NULL) AND (administrative_action IS NULL) AND (administrative_parameters_digest IS NULL) AND (administrative_target_state_digest IS NULL) AND (administrative_security_epoch IS NULL)) OR ((action = 'administrative_action'::text) AND (administrative_target_user_id IS NOT NULL) AND (administrative_target_user_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (administrative_action IS NOT NULL) AND (administrative_action = ANY (ARRAY['suspend_account'::text, 'disable_account'::text, 'reactivate_account'::text, 'revoke_session'::text, 'send_password_recovery_email'::text, 'resend_email_verification'::text, 'change_role'::text])) AND (administrative_parameters_digest IS NOT NULL) AND (octet_length(administrative_parameters_digest) = 32) AND (administrative_target_state_digest IS NOT NULL) AND (octet_length(administrative_target_state_digest) = 32) AND (administrative_security_epoch IS NOT NULL) AND (administrative_security_epoch >= 0)))),
+    CONSTRAINT sensitive_oidc_reauth_transactions_action_check CHECK ((action = ANY (ARRAY['access_two_factor_management'::text, 'administrative_action'::text])))
 );
 
 
@@ -324,7 +775,15 @@ CREATE TABLE public.sessions (
     last_seen_at timestamp with time zone,
     expires_at timestamp with time zone NOT NULL,
     revoked_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    primary_authentication_method text,
+    primary_authentication_verified_at timestamp with time zone,
+    second_factor_type text,
+    second_factor_verified_at timestamp with time zone,
+    administrative_security_epoch bigint,
+    CONSTRAINT sessions_administrative_security_epoch_nonnegative CHECK ((administrative_security_epoch >= 0)),
+    CONSTRAINT sessions_primary_authentication_method_check CHECK ((primary_authentication_method = ANY (ARRAY['password'::text, 'google'::text]))),
+    CONSTRAINT sessions_second_factor_type_check CHECK ((second_factor_type = ANY (ARRAY['totp'::text, 'recovery_code'::text])))
 );
 
 
@@ -356,7 +815,11 @@ CREATE TABLE public.users (
     first_name text,
     last_name text,
     email_verification_generation bigint DEFAULT 0 NOT NULL,
-    CONSTRAINT users_email_verification_generation_check CHECK ((email_verification_generation >= 0))
+    role text DEFAULT 'user'::text NOT NULL,
+    administrative_security_epoch bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT users_administrative_security_epoch_nonnegative CHECK ((administrative_security_epoch >= 0)),
+    CONSTRAINT users_email_verification_generation_check CHECK ((email_verification_generation >= 0)),
+    CONSTRAINT users_role_check CHECK ((role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text])))
 );
 
 
@@ -365,6 +828,55 @@ CREATE TABLE public.users (
 
 ALTER TABLE ONLY public._sqlx_migrations
     ADD CONSTRAINT _sqlx_migrations_pkey PRIMARY KEY (version);
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_action_proofs
+    ADD CONSTRAINT administrative_action_proofs_pkey PRIMARY KEY (id);
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_action_proofs
+    ADD CONSTRAINT administrative_action_proofs_secret_hash_key UNIQUE (secret_hash);
+
+
+--
+--
+
+ALTER TABLE public.administrative_audit_events
+    ADD CONSTRAINT administrative_audit_actor_role_shape_check CHECK ((((actor_kind = 'user'::text) AND (actor_effective_role IS NOT NULL) AND (actor_effective_role = ANY (ARRAY['user'::text, 'support'::text, 'admin'::text, 'owner'::text]))) OR ((actor_kind = 'private_provisioner'::text) AND (actor_effective_role IS NULL)))) NOT VALID;
+
+
+--
+--
+
+ALTER TABLE public.administrative_audit_events
+    ADD CONSTRAINT administrative_audit_effect_shape_check CHECK (((outcome <> 'success'::text) OR
+CASE action
+    WHEN 'user_suspended'::text THEN ((before_status IS NOT NULL) AND (before_status = 'active'::text) AND (after_status IS NOT NULL) AND (after_status = 'suspended'::text) AND (target_session_id IS NULL) AND (before_session_state IS NULL) AND (after_session_state IS NULL))
+    WHEN 'user_disabled'::text THEN ((before_status IS NOT NULL) AND (before_status = 'active'::text) AND (after_status IS NOT NULL) AND (after_status = 'disabled'::text) AND (target_session_id IS NULL) AND (before_session_state IS NULL) AND (after_session_state IS NULL))
+    WHEN 'user_reactivated'::text THEN ((before_status IS NOT NULL) AND (before_status = ANY (ARRAY['disabled'::text, 'suspended'::text])) AND (after_status IS NOT NULL) AND (after_status = 'active'::text) AND (target_session_id IS NULL) AND (before_session_state IS NULL) AND (after_session_state IS NULL))
+    WHEN 'sessions_revoked'::text THEN ((target_session_id IS NOT NULL) AND (before_session_state IS NOT NULL) AND (before_session_state = 'live'::text) AND (after_session_state IS NOT NULL) AND (after_session_state = 'revoked'::text) AND (before_status IS NULL) AND (after_status IS NULL))
+    ELSE ((before_status IS NULL) AND (after_status IS NULL) AND (target_session_id IS NULL) AND (before_session_state IS NULL) AND (after_session_state IS NULL))
+END)) NOT VALID;
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_audit_events
+    ADD CONSTRAINT administrative_audit_events_pkey PRIMARY KEY (event_id);
+
+
+--
+--
+
+ALTER TABLE public.administrative_audit_events
+    ADD CONSTRAINT administrative_audit_success_actor_check CHECK (((outcome <> 'success'::text) OR (action = 'owner_provisioned'::text) OR ((actor_kind = 'user'::text) AND (actor_user_id IS NOT NULL) AND (actor_user_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (actor_session_id IS NOT NULL) AND (actor_session_id <> '00000000-0000-0000-0000-000000000000'::uuid)))) NOT VALID;
 
 
 --
@@ -428,6 +940,27 @@ ALTER TABLE ONLY public.oauth_accounts
 
 ALTER TABLE ONLY public.oauth_states
     ADD CONSTRAINT oauth_states_pkey PRIMARY KEY (id);
+
+
+--
+--
+
+ALTER TABLE ONLY public.owner_assignment
+    ADD CONSTRAINT owner_assignment_audit_event_id_key UNIQUE (audit_event_id);
+
+
+--
+--
+
+ALTER TABLE ONLY public.owner_assignment
+    ADD CONSTRAINT owner_assignment_pkey PRIMARY KEY (singleton);
+
+
+--
+--
+
+ALTER TABLE ONLY public.owner_assignment
+    ADD CONSTRAINT owner_assignment_user_id_key UNIQUE (user_id);
 
 
 --
@@ -540,6 +1073,24 @@ ALTER TABLE ONLY public.users
 
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+
+
+--
+--
+
+CREATE INDEX administrative_audit_events_correlation_id_idx ON public.administrative_audit_events USING btree (correlation_id);
+
+
+--
+--
+
+CREATE INDEX administrative_audit_events_happened_at_idx ON public.administrative_audit_events USING btree (happened_at DESC, event_id);
+
+
+--
+--
+
+CREATE INDEX administrative_audit_events_target_user_id_idx ON public.administrative_audit_events USING btree (target_user_id, happened_at DESC);
 
 
 --
@@ -749,6 +1300,42 @@ CREATE INDEX sessions_user_id_idx ON public.sessions USING btree (user_id);
 --
 --
 
+CREATE TRIGGER administrative_audit_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON public.administrative_audit_events FOR EACH STATEMENT EXECUTE FUNCTION public.reject_protected_rbac_history_change();
+
+
+--
+--
+
+CREATE TRIGGER administrative_audit_origin BEFORE INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.set_administrative_audit_origin();
+
+
+--
+--
+
+CREATE TRIGGER owner_assignment_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON public.owner_assignment FOR EACH STATEMENT EXECUTE FUNCTION public.reject_protected_rbac_history_change();
+
+
+--
+--
+
+CREATE TRIGGER owner_assignment_validate BEFORE INSERT ON public.owner_assignment FOR EACH ROW EXECUTE FUNCTION public.validate_owner_assignment();
+
+
+--
+--
+
+CREATE TRIGGER users_invalidate_administrative_security_epoch BEFORE UPDATE OF password_hash, totp_secret_encrypted, totp_enabled_at, administrative_security_epoch ON public.users FOR EACH ROW EXECUTE FUNCTION public.invalidate_administrative_security_epoch();
+
+
+--
+--
+
+CREATE TRIGGER users_protect_owner_identity BEFORE DELETE OR UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.protect_owner_user_identity();
+
+
+--
+--
+
 ALTER TABLE ONLY public.auth_challenges
     ADD CONSTRAINT auth_challenges_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
@@ -793,6 +1380,20 @@ ALTER TABLE ONLY public.email_verification_tokens
 
 ALTER TABLE ONLY public.oauth_accounts
     ADD CONSTRAINT oauth_accounts_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
+--
+
+ALTER TABLE ONLY public.owner_assignment
+    ADD CONSTRAINT owner_assignment_audit_event_id_fkey FOREIGN KEY (audit_event_id) REFERENCES public.administrative_audit_events(event_id) ON UPDATE RESTRICT ON DELETE RESTRICT;
+
+
+--
+--
+
+ALTER TABLE ONLY public.owner_assignment
+    ADD CONSTRAINT owner_assignment_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON UPDATE RESTRICT ON DELETE RESTRICT;
 
 
 --

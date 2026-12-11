@@ -1,7 +1,9 @@
 use std::net::IpAddr;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 
 use crate::common::authz;
@@ -19,6 +21,137 @@ use super::dto::{
     LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse, RevokeSessionResponse,
     SessionListItem, SessionListResponse, SessionResponse, TokenResponse,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimaryAuthenticationMethod {
+    Password,
+    Google,
+}
+
+impl PrimaryAuthenticationMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Google => "google",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "password" => Some(Self::Password),
+            "google" => Some(Self::Google),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedPrimaryAuthentication {
+    pub(crate) user_id: uuid::Uuid,
+    pub(crate) method: PrimaryAuthenticationMethod,
+    pub(crate) verified_at: DateTime<Utc>,
+    pub(crate) security_epoch: i64,
+}
+
+impl VerifiedPrimaryAuthentication {
+    pub(crate) fn from_user(
+        user: &users::repository::UserRow,
+        method: PrimaryAuthenticationMethod,
+        verified_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            user_id: user.id,
+            method,
+            verified_at,
+            security_epoch: user.administrative_security_epoch,
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        user_id: uuid::Uuid,
+        method: Option<String>,
+        verified_at: Option<DateTime<Utc>>,
+        security_epoch: Option<i64>,
+    ) -> Option<Self> {
+        let method = PrimaryAuthenticationMethod::from_str(method.as_deref()?)?;
+        let security_epoch = security_epoch.filter(|epoch| *epoch >= 0)?;
+        Some(Self {
+            user_id,
+            method,
+            verified_at: verified_at?,
+            security_epoch,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VerifiedSecondFactor {
+    Totp,
+    RecoveryCode,
+}
+
+impl VerifiedSecondFactor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+        }
+    }
+}
+
+/// Server-verified evidence for one user at a single security epoch
+#[derive(Debug)]
+pub(crate) struct VerifiedAuthentication {
+    user_id: uuid::Uuid,
+    primary: Option<VerifiedPrimaryAuthentication>,
+    second_factor: Option<(VerifiedSecondFactor, DateTime<Utc>)>,
+    security_epoch: i64,
+}
+
+impl VerifiedAuthentication {
+    fn matches_current_account(&self, user_id: uuid::Uuid, security_epoch: i64) -> bool {
+        self.user_id == user_id && self.security_epoch >= 0 && self.security_epoch == security_epoch
+    }
+
+    fn has_current_local_password_primary(&self, user_id: uuid::Uuid, security_epoch: i64) -> bool {
+        let Some(primary) = self.primary.as_ref() else {
+            return false;
+        };
+        let now = Utc::now();
+
+        self.matches_current_account(user_id, security_epoch)
+            && primary.user_id == user_id
+            && primary.method == PrimaryAuthenticationMethod::Password
+            && primary.security_epoch == security_epoch
+            && primary.verified_at <= now
+    }
+
+    pub(crate) fn primary(primary: VerifiedPrimaryAuthentication) -> Self {
+        Self {
+            user_id: primary.user_id,
+            primary: Some(primary),
+            second_factor: None,
+            security_epoch: primary.security_epoch,
+        }
+    }
+
+    pub(crate) fn factor(
+        user_id: uuid::Uuid,
+        primary: Option<VerifiedPrimaryAuthentication>,
+        factor: VerifiedSecondFactor,
+        verified_at: DateTime<Utc>,
+        security_epoch: i64,
+    ) -> Self {
+        let primary = primary
+            .filter(|proof| proof.user_id == user_id && proof.security_epoch == security_epoch);
+        Self {
+            user_id,
+            primary,
+            second_factor: Some((factor, verified_at)),
+            security_epoch,
+        }
+    }
+}
 
 pub(crate) fn create_token_response(
     state: &AppState,
@@ -49,6 +182,7 @@ pub(crate) fn create_token_response(
 pub(crate) async fn issue_session_and_tokens(
     state: &AppState,
     user: &users::repository::UserRow,
+    authentication: Option<VerifiedAuthentication>,
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<LoginResponse> {
@@ -61,7 +195,46 @@ pub(crate) async fn issue_session_and_tokens(
         .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
     authz::require_authentication_eligibility(&current_user)?;
 
+    let effective_role =
+        crate::modules::rbac::repository::find_effective_role(&mut *tx, current_user.id)
+            .await?
+            .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+    if matches!(
+        effective_role,
+        crate::modules::rbac::policy::EffectiveRole::Owner
+            | crate::modules::rbac::policy::EffectiveRole::Admin
+            | crate::modules::rbac::policy::EffectiveRole::Support
+    ) && !authentication.as_ref().is_some_and(|evidence| {
+        evidence.has_current_local_password_primary(
+            current_user.id,
+            current_user.administrative_security_epoch,
+        )
+    }) {
+        return Err(AppError::Authentication("invalid credentials".into()));
+    }
+
     let session = sessions::repository::create_session(&mut *tx, current_user.id, ua, ip).await?;
+
+    if let Some(authentication) = authentication.filter(|authentication| {
+        authentication
+            .matches_current_account(current_user.id, current_user.administrative_security_epoch)
+    }) {
+        sessions::repository::record_authentication(
+            &mut *tx,
+            session.id,
+            current_user.id,
+            authentication.primary.map(|proof| proof.method.as_str()),
+            authentication.primary.map(|proof| proof.verified_at),
+            authentication
+                .second_factor
+                .map(|(factor, _)| factor.as_str()),
+            authentication
+                .second_factor
+                .map(|(_, verified_at)| verified_at),
+            authentication.security_epoch,
+        )
+        .await?;
+    }
 
     let raw_refresh = tokens::generate_refresh_token();
     let token_hash = tokens::hash_refresh_token(&raw_refresh);
@@ -332,6 +505,12 @@ pub async fn login(
         return Err(AppError::Authentication("invalid credentials".into()));
     }
 
+    let primary = VerifiedPrimaryAuthentication::from_user(
+        &user,
+        PrimaryAuthenticationMethod::Password,
+        Utc::now(),
+    );
+
     // Password proof succeeded, but a non-active account cannot continue to
     // any challenge or session-issuance branch.
     authz::require_authentication_eligibility(&user)?;
@@ -354,6 +533,17 @@ pub async fn login(
             Utc::now() + Duration::minutes(15),
         )
         .await?;
+        if primary.security_epoch == locked_user.administrative_security_epoch {
+            two_factor::repository::record_challenge_primary_authentication(
+                &mut *challenge_tx,
+                challenge.id,
+                primary.user_id,
+                primary.method.as_str(),
+                primary.verified_at,
+                primary.security_epoch,
+            )
+            .await?;
+        }
         challenge_tx.commit().await?;
 
         let metadata = json!({
@@ -393,8 +583,13 @@ pub async fn login(
         crate::modules::two_factor::repository::get_user_totp_status(&state.db, user.id).await?;
     if totp_status.is_some() {
         let (challenge_id, challenge_type) =
-            crate::modules::two_factor::service::create_login_challenge(
-                state, user.id, ip_address, user_agent,
+            crate::modules::two_factor::service::create_login_challenge_with_primary(
+                state,
+                user.id,
+                crate::modules::two_factor::service::LoginChallengeMethod::Password,
+                Some(&primary),
+                ip_address,
+                user_agent,
             )
             .await?;
 
@@ -428,7 +623,14 @@ pub async fn login(
         });
     }
 
-    let response = issue_session_and_tokens(state, &user, ip_address, user_agent).await?;
+    let response = issue_session_and_tokens(
+        state,
+        &user,
+        Some(VerifiedAuthentication::primary(primary)),
+        ip_address,
+        user_agent,
+    )
+    .await?;
     let session_id = response
         .session
         .as_ref()
@@ -454,12 +656,86 @@ pub async fn login(
     Ok(response)
 }
 
+#[cfg(test)]
+pub(crate) struct RefreshCommitTestControl {
+    service_attempts: AtomicUsize,
+    commit_attempts: AtomicUsize,
+    acknowledgment_losses: AtomicUsize,
+    lose_next_acknowledgment: AtomicBool,
+}
+
+#[cfg(test)]
+impl RefreshCommitTestControl {
+    pub(crate) fn lose_next_acknowledgment() -> Self {
+        Self {
+            service_attempts: AtomicUsize::new(0),
+            commit_attempts: AtomicUsize::new(0),
+            acknowledgment_losses: AtomicUsize::new(0),
+            lose_next_acknowledgment: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn observed_counts(&self) -> (usize, usize, usize) {
+        (
+            self.service_attempts.load(Ordering::SeqCst),
+            self.commit_attempts.load(Ordering::SeqCst),
+            self.acknowledgment_losses.load(Ordering::SeqCst),
+        )
+    }
+}
+
+enum RefreshCommitMode<'a> {
+    Normal(std::marker::PhantomData<&'a ()>),
+    #[cfg(test)]
+    SimulateAcknowledgmentLoss(&'a RefreshCommitTestControl),
+}
+
 pub async fn refresh(
     state: &AppState,
     req: RefreshRequest,
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<TokenResponse> {
+    refresh_with_commit_mode(
+        state,
+        req,
+        ip_address,
+        user_agent,
+        RefreshCommitMode::Normal(std::marker::PhantomData),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn refresh_with_test_commit_control(
+    state: &AppState,
+    req: RefreshRequest,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    control: &RefreshCommitTestControl,
+) -> AppResult<TokenResponse> {
+    refresh_with_commit_mode(
+        state,
+        req,
+        ip_address,
+        user_agent,
+        RefreshCommitMode::SimulateAcknowledgmentLoss(control),
+    )
+    .await
+}
+
+async fn refresh_with_commit_mode(
+    state: &AppState,
+    req: RefreshRequest,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    _commit_mode: RefreshCommitMode<'_>,
+) -> AppResult<TokenResponse> {
+    #[cfg(test)]
+    if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+        control.service_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+
     if req.refresh_token.len() != RAW_REFRESH_TOKEN_LEN {
         return Err(AppError::Authentication("invalid refresh token".into()));
     }
@@ -545,13 +821,29 @@ pub async fn refresh(
 
         // Another request already consumed (or revoked) this token.
         // Perform reuse detection atomically inside the transaction.
-        let _ = refresh_tokens::repository::set_reuse_detected(&mut *tx, token.id).await;
-        let _ = sessions::repository::revoke_session(&mut *tx, token.session_id).await;
-        let _ =
-            refresh_tokens::repository::revoke_all_tokens_for_session(&mut *tx, token.session_id)
-                .await;
+        refresh_tokens::repository::set_reuse_detected(&mut *tx, token.id).await?;
+        sessions::repository::revoke_session(&mut *tx, token.session_id).await?;
+        refresh_tokens::repository::revoke_all_tokens_for_session(&mut *tx, token.session_id)
+            .await?;
 
+        #[cfg(test)]
+        if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+            control.commit_attempts.fetch_add(1, Ordering::SeqCst);
+        }
         tx.commit().await?;
+
+        #[cfg(test)]
+        if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+            if control
+                .lose_next_acknowledgment
+                .swap(false, Ordering::SeqCst)
+            {
+                control.acknowledgment_losses.fetch_add(1, Ordering::SeqCst);
+                return Err(AppError::Internal(
+                    "refresh transaction commit outcome is unknown".into(),
+                ));
+            }
+        }
 
         // Security event — best-effort, outside the transaction so a
         // failure here does not roll back the reuse-detection writes.
@@ -1146,6 +1438,200 @@ pub async fn change_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrative_assurance_rejects_incomplete_or_invalid_primary_proofs() {
+        let user_id = uuid::Uuid::new_v4();
+        let verified_at = Utc::now();
+        for (method, time, epoch) in [
+            (None, Some(verified_at), Some(2)),
+            (Some("password"), None, Some(2)),
+            (Some("password"), Some(verified_at), None),
+            (Some("password"), Some(verified_at), Some(-1)),
+            (Some("unknown"), Some(verified_at), Some(2)),
+            (Some("PASSWORD"), Some(verified_at), Some(2)),
+        ] {
+            assert!(VerifiedPrimaryAuthentication::from_persisted(
+                user_id,
+                method.map(str::to_owned),
+                time,
+                epoch,
+            )
+            .is_none());
+        }
+
+        for (method, expected) in [
+            ("password", PrimaryAuthenticationMethod::Password),
+            ("google", PrimaryAuthenticationMethod::Google),
+        ] {
+            let proof = VerifiedPrimaryAuthentication::from_persisted(
+                user_id,
+                Some(method.to_owned()),
+                Some(verified_at),
+                Some(2),
+            )
+            .expect("complete recognized proof");
+            assert_eq!(proof.user_id, user_id);
+            assert_eq!(proof.method, expected);
+            assert_eq!(proof.verified_at, verified_at);
+            assert_eq!(proof.security_epoch, 2);
+        }
+    }
+
+    #[test]
+    fn administrative_assurance_binds_factor_to_primary_user_and_epoch() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let primary_time = Utc::now() - Duration::minutes(1);
+        let factor_time = Utc::now();
+        let primary = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Password,
+            verified_at: primary_time,
+            security_epoch: 4,
+        };
+
+        let matching = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            4,
+        );
+        let retained = matching.primary.expect("matching primary proof");
+        assert_eq!(retained.method, PrimaryAuthenticationMethod::Password);
+        assert_eq!(retained.verified_at, primary_time);
+        assert_eq!(retained.security_epoch, 4);
+        let (factor, at) = matching.second_factor.expect("verified TOTP proof");
+        assert_eq!(factor.as_str(), "totp");
+        assert_eq!(at, factor_time);
+
+        for (proof, epoch) in [
+            (
+                VerifiedPrimaryAuthentication {
+                    user_id: other_user,
+                    ..primary
+                },
+                4,
+            ),
+            (primary, 5),
+        ] {
+            let unrelated = VerifiedAuthentication::factor(
+                user_id,
+                Some(proof),
+                VerifiedSecondFactor::Totp,
+                factor_time,
+                epoch,
+            );
+            assert!(unrelated.primary.is_none());
+            assert_eq!(unrelated.user_id, user_id);
+            assert_eq!(unrelated.security_epoch, epoch);
+            assert_eq!(
+                unrelated.second_factor.expect("factor proof").1,
+                factor_time
+            );
+        }
+
+        let recovery = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::RecoveryCode,
+            factor_time,
+            4,
+        );
+        let (recovery_factor, recovery_at) = recovery.second_factor.expect("recovery proof");
+        assert_eq!(recovery_factor.as_str(), "recovery_code");
+        assert_ne!(recovery_factor.as_str(), factor.as_str());
+        assert_eq!(recovery_at, factor_time);
+    }
+
+    #[test]
+    fn administrative_assurance_issuance_requires_exact_current_account_epoch() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let now = Utc::now();
+        let primary = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Google,
+            verified_at: now,
+            security_epoch: 9,
+        };
+        let authentication = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::Totp,
+            now,
+            9,
+        );
+        assert!(authentication.matches_current_account(user_id, 9));
+        assert!(!authentication.matches_current_account(other_user, 9));
+        assert!(!authentication.matches_current_account(user_id, 10));
+        assert!(!authentication.matches_current_account(user_id, -1));
+
+        let invalid_epoch =
+            VerifiedAuthentication::factor(user_id, None, VerifiedSecondFactor::Totp, now, -1);
+        assert!(!invalid_epoch.matches_current_account(user_id, -1));
+    }
+
+    #[test]
+    fn privileged_session_issuance_requires_current_local_password_primary() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let primary_time = Utc::now() - Duration::minutes(1);
+        let factor_time = Utc::now();
+        let password = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Password,
+            verified_at: primary_time,
+            security_epoch: 12,
+        };
+        let google = VerifiedPrimaryAuthentication {
+            method: PrimaryAuthenticationMethod::Google,
+            ..password
+        };
+
+        let local_totp = VerifiedAuthentication::factor(
+            user_id,
+            Some(password),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(local_totp.has_current_local_password_primary(user_id, 12));
+
+        let google_totp = VerifiedAuthentication::factor(
+            user_id,
+            Some(google),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(!google_totp.has_current_local_password_primary(user_id, 12));
+
+        let password_only = VerifiedAuthentication::primary(password);
+        assert!(password_only.has_current_local_password_primary(user_id, 12));
+
+        let recovery = VerifiedAuthentication::factor(
+            user_id,
+            Some(password),
+            VerifiedSecondFactor::RecoveryCode,
+            factor_time,
+            12,
+        );
+        assert!(recovery.has_current_local_password_primary(user_id, 12));
+
+        assert!(!local_totp.has_current_local_password_primary(user_id, 13));
+        assert!(!local_totp.has_current_local_password_primary(other_user, 12));
+
+        let missing_primary = VerifiedAuthentication::factor(
+            user_id,
+            None,
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(!missing_primary.has_current_local_password_primary(user_id, 12));
+    }
 
     // ── Guard-clause tests (no database needed) ──────────────────
 

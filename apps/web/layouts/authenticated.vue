@@ -344,10 +344,9 @@ function openMobileSidebar(): void {
 
 <template>
   <UDashboardGroup class="app-dashboard">
-    <LazyNavSidebar
+    <NavSidebar
       v-model:collapsed="collapsed"
       v-model:open="mobileOpen"
-      hydrate-on-idle
       @mobile-after-leave="restoreMobileFocus"
     />
 
@@ -367,6 +366,7 @@ function openMobileSidebar(): void {
               square
               class="min-h-11 min-w-11 desktop:hidden"
               aria-label="Open navigation menu"
+              :disabled="!mounted"
               @click="openMobileSidebar"
             />
             <UDashboardSidebarCollapse

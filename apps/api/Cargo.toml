@@ -2,7 +2,7 @@
 name = "api"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 
 [dependencies]
 axum = "0.8"
@@ -36,3 +36,4 @@ utoipa-swagger-ui = { version = "9", features = ["axum"] }
 tower_governor = "0.8"
 governor = "0.10"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "hostname"] }
+libc = "0.2"

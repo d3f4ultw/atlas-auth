@@ -679,6 +679,22 @@ pub(crate) async fn challenge_verify_handler(
 /// still valid (not expired, not consumed).
 ///
 /// READ-ONLY — no rate limiter, no auth, no side effects.
+#[utoipa::path(
+    post,
+    path = "/auth/challenge/status",
+    tag = "2fa",
+    summary = "Check challenge status",
+    description = "Read-only lookup by opaque challenge token. A valid email-verification login challenge may also return its type and email.",
+    request_body(
+        content = crate::modules::openapi::dto::ChallengeStatusRequest,
+        description = "Challenge token to inspect"
+    ),
+    responses(
+        (status = 200, description = "Challenge status; invalid, expired, or consumed tokens return valid=false", body = crate::modules::openapi::dto::ChallengeStatusApiResponse),
+        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
+    )
+)]
 async fn challenge_status_handler(
     State(state): State<AppState>,
     Json(body): Json<dto::ChallengeStatusRequest>,

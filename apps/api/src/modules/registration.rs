@@ -269,6 +269,23 @@ pub(crate) fn continuation_resend_router() -> Router<AppState> {
     )
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/registration-continuation/status",
+    tag = "auth",
+    summary = "Check registration continuation status",
+    description = "Checks whether the opaque registration continuation is still valid. Unknown, malformed, and expired secrets return valid=false.",
+    request_body(
+        content = crate::modules::openapi::dto::RegistrationContinuationRequest,
+        description = "Registration continuation secret"
+    ),
+    responses(
+        (status = 200, description = "Continuation status", body = crate::modules::openapi::dto::RegistrationContinuationStatusApiResponse),
+        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
+    )
+)]
 async fn status_handler(
     State(state): State<AppState>,
     Json(request): Json<ContinuationRequest>,
@@ -278,6 +295,26 @@ async fn status_handler(
     )))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/registration-continuation/verify",
+    tag = "auth",
+    summary = "Verify a registration continuation",
+    description = "Verifies the email code associated with the registration continuation. The successful response follows the standard login contract and may contain a session or a two-factor challenge.",
+    request_body(
+        content = crate::modules::openapi::dto::RegistrationContinuationVerifyRequest,
+        description = "Registration continuation secret and email verification code"
+    ),
+    responses(
+        (status = 200, description = "Email verification accepted; standard login response returned", body = crate::modules::openapi::dto::LoginApiResponse),
+        (status = 400, description = "Invalid, expired, or already used verification code", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 403, description = "The account is not eligible for this verification flow", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 404, description = "User not found", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
+    )
+)]
 async fn verify_handler(
     State(state): State<AppState>,
     axum::extract::Extension(ip): axum::extract::Extension<
@@ -298,6 +335,23 @@ async fn verify_handler(
     Ok(Json(crate::common::response::ApiResponse::ok(login)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/registration-continuation/resend",
+    tag = "auth",
+    summary = "Request registration verification email resend",
+    description = "Queues a generic resend request. The accepted response does not disclose whether the continuation secret identifies a pending registration.",
+    request_body(
+        content = crate::modules::openapi::dto::RegistrationContinuationRequest,
+        description = "Registration continuation secret"
+    ),
+    responses(
+        (status = 200, description = "Resend request accepted", body = crate::modules::openapi::dto::RegistrationContinuationAcceptedApiResponse),
+        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
+    )
+)]
 async fn resend_handler(
     State(state): State<AppState>,
     Json(request): Json<ContinuationRequest>,
@@ -468,8 +522,8 @@ async fn process_registration_claim(state: &AppState, claim: RegistrationClaim) 
 
     let name = format!("{first_name} {last_name}");
     let user_id = sqlx::query_scalar::<_, Uuid>(
-        "INSERT INTO users (id, email, password_hash, first_name, last_name, name, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'active') \
+        "INSERT INTO users (id, email, password_hash, first_name, last_name, name, status, role) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', 'user') \
          ON CONFLICT (email) DO NOTHING RETURNING id",
     )
     .bind(Uuid::new_v4())

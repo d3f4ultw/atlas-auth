@@ -1,0 +1,229 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { test } from 'node:test'
+
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const validatorPath = path.join(repositoryRoot, 'scripts/validate-development-env')
+
+function validApi(overrides = {}) {
+  return {
+    APP_ENV: 'development',
+    DATABASE_URL: 'postgresql://127.0.0.1:5432/atlas_auth_test',
+    CORS_ALLOWED_ORIGINS: 'http://localhost:3001',
+    JWT_ACCESS_SECRET: 'synthetic-local-fixture',
+    EMAIL_PROVIDER: 'smtp',
+    EMAIL_FROM: 'no-reply@atlas.test',
+    SMTP_HOST: '127.0.0.1',
+    SMTP_PORT: '1025',
+    SMTP_TLS_MODE: 'none',
+    ...overrides,
+  }
+}
+
+function validWeb() {
+  return {
+    APP_ENV: 'development',
+    NUXT_PUBLIC_WEB_URL: 'http://localhost:3001',
+    AUTH_ORIGIN: 'http://localhost:3001/api/auth',
+    NUXT_AUTH_SERVER_BASE_URL: 'http://127.0.0.1:3000',
+    NUXT_WEB_DB_URL: 'postgresql://127.0.0.1:5432/atlas_web_test',
+    NUXT_SECRET: 'synthetic-local-fixture',
+    NUXT_AUTH_CHALLENGE_COOKIE_NAME: 'atlas.test.challenge',
+    NUXT_SENSITIVE_REAUTH_COOKIE_NAME: 'atlas.test.reauth',
+  }
+}
+
+function serializeEnv(values) {
+  return Object.entries(values)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n') + '\n'
+}
+
+function runValidation(apiOverrides = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-smtp-validator-'))
+  const apiEnv = path.join(directory, 'api.env')
+  const webEnv = path.join(directory, 'web.env')
+  fs.writeFileSync(apiEnv, serializeEnv(validApi(apiOverrides)))
+  fs.writeFileSync(webEnv, serializeEnv(validWeb()))
+
+  try {
+    const result = spawnSync(process.execPath, [
+      validatorPath,
+      '--mode', 'linux-native',
+      '--api-env', apiEnv,
+      '--web-env', webEnv,
+    ], {
+      cwd: repositoryRoot,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    return {
+      status: result.status,
+      output: `${result.stdout || ''}${result.stderr || ''}`,
+      error: result.error,
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test('accepts development loopback plaintext without SMTP credentials', () => {
+  const result = runValidation()
+
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.output)
+  assert.match(result.output, /validation passed/)
+})
+
+test('accepts explicit empty credentials and normalizes the SMTP provider name', () => {
+  const result = runValidation({
+    EMAIL_PROVIDER: ' SMTP ',
+    SMTP_USER: '',
+    SMTP_PASS: '',
+  })
+
+  assert.equal(result.status, 0, result.output)
+})
+
+test('accepts IPv6 loopback plaintext', () => {
+  const result = runValidation({ SMTP_HOST: '::1' })
+
+  assert.equal(result.status, 0, result.output)
+})
+
+test('rejects plaintext SMTP outside exact development APP_ENV', () => {
+  for (const APP_ENV of ['staging', 'production', 'Development']) {
+    const result = runValidation({ APP_ENV })
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /SMTP_TLS_MODE=none requires API APP_ENV exactly development/)
+  }
+})
+
+test('rejects hostnames and non-loopback addresses for plaintext SMTP', () => {
+  for (const SMTP_HOST of ['localhost', '192.0.2.10', '0.0.0.0']) {
+    const result = runValidation({ SMTP_HOST })
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /SMTP_TLS_MODE=none requires SMTP_HOST to be a literal loopback IP address/)
+  }
+})
+
+test('rejects SMTP credentials in plaintext mode', () => {
+  for (const overrides of [
+    { SMTP_USER: 'test-user' },
+    { SMTP_PASS: 'test-pass' },
+  ]) {
+    const result = runValidation(overrides)
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /must be absent or empty when SMTP_TLS_MODE=none/)
+  }
+})
+
+test('rejects explicit legacy TLS flags with SMTP_TLS_MODE=none', () => {
+  for (const SMTP_SECURE of ['true', 'false']) {
+    const result = runValidation({ SMTP_SECURE })
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /SMTP_TLS_MODE=none must not be combined with SMTP_SECURE/)
+  }
+})
+
+test('accepts matching explicit TLS modes and legacy flags', () => {
+  const cases = [
+    { SMTP_TLS_MODE: 'implicit', SMTP_SECURE: 'true' },
+    { SMTP_TLS_MODE: 'starttls', SMTP_SECURE: 'false' },
+    { SMTP_TLS_MODE: '"  StArTtLs  "', SMTP_SECURE: 'false' },
+  ]
+
+  for (const overrides of cases) {
+    const result = runValidation({
+      ...overrides,
+      SMTP_USER: 'test-user',
+      SMTP_PASS: 'test-pass',
+    })
+
+    assert.equal(result.status, 0, result.output)
+  }
+})
+
+test('normalizes SMTP_TLS_MODE case and surrounding whitespace', () => {
+  const starttls = runValidation({
+    SMTP_TLS_MODE: '"  StArTtLs  "',
+    SMTP_USER: 'test-user',
+    SMTP_PASS: 'test-pass',
+  })
+  const plaintext = runValidation({ SMTP_TLS_MODE: '" NoNe "' })
+
+  assert.equal(starttls.status, 0, starttls.output)
+  assert.equal(plaintext.status, 0, plaintext.output)
+})
+
+test('rejects conflicting explicit TLS modes and legacy flags', () => {
+  for (const overrides of [
+    { SMTP_TLS_MODE: 'implicit', SMTP_SECURE: 'false' },
+    { SMTP_TLS_MODE: 'starttls', SMTP_SECURE: 'true' },
+  ]) {
+    const result = runValidation({
+      ...overrides,
+      SMTP_USER: 'test-user',
+      SMTP_PASS: 'test-pass',
+    })
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /SMTP_TLS_MODE conflicts with SMTP_SECURE/)
+  }
+})
+
+test('preserves legacy implicit and STARTTLS modes when the new mode is absent', () => {
+  for (const SMTP_SECURE of ['true', 'false']) {
+    const result = runValidation({
+      SMTP_TLS_MODE: undefined,
+      SMTP_SECURE,
+      SMTP_USER: 'test-user',
+      SMTP_PASS: 'test-pass',
+    })
+
+    assert.equal(result.status, 0, result.output)
+  }
+})
+
+test('rejects invalid SMTP_TLS_MODE and SMTP_SECURE values', () => {
+  for (const overrides of [
+    { SMTP_TLS_MODE: '' },
+    { SMTP_TLS_MODE: 'opportunistic' },
+    { SMTP_TLS_MODE: undefined, SMTP_SECURE: 'yes' },
+  ]) {
+    const result = runValidation(overrides)
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, /SMTP_TLS_MODE must be implicit, starttls, or none|SMTP_SECURE must be exactly true or false/)
+  }
+})
+
+test('requires sender, host, and port for SMTP mode', () => {
+  for (const key of ['EMAIL_FROM', 'SMTP_HOST', 'SMTP_PORT']) {
+    const result = runValidation({ [key]: undefined })
+
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, new RegExp(`${key}\\) is missing or empty`))
+  }
+})
+
+test('preserves credential requirements for secure SMTP modes', () => {
+  const result = runValidation({
+    SMTP_TLS_MODE: 'implicit',
+    SMTP_USER: undefined,
+    SMTP_PASS: undefined,
+  })
+
+  assert.notEqual(result.status, 0)
+  assert.match(result.output, /SMTP username \(SMTP_USER\) is missing or empty/)
+  assert.match(result.output, /SMTP password \(SMTP_PASS\) is missing or empty/)
+})
