@@ -1,4 +1,5 @@
 -- Do not discard security state that has been used after this migration
+LOCK TABLE public.users, public.sessions, public.auth_challenges IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
     IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
@@ -7,9 +8,6 @@ BEGIN
             MESSAGE = 'administrative assurance rollback requires READ COMMITTED isolation';
     END IF;
 
-    LOCK TABLE public.users IN ACCESS EXCLUSIVE MODE;
-    LOCK TABLE public.sessions IN ACCESS EXCLUSIVE MODE;
-    LOCK TABLE public.auth_challenges IN ACCESS EXCLUSIVE MODE;
 
     IF EXISTS (SELECT 1 FROM public.users WHERE administrative_security_epoch <> 0)
        OR EXISTS (

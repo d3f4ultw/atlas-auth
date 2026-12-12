@@ -176,10 +176,22 @@ async fn real_client_ip_middleware_rejects_untrusted_peers_generically() {
         .expect("middleware response");
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
     let body = to_bytes(response.into_body(), 1024)
         .await
         .expect("read middleware response");
-    assert_eq!(&body[..], b"internal server error");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("read JSON error response"),
+        serde_json::json!({
+            "error": { "code": "internal", "message": "An internal error occurred" }
+        })
+    );
 }
 
 #[tokio::test]

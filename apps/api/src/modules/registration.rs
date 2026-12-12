@@ -22,7 +22,9 @@ use crate::{
     },
     modules::{
         auth::dto::{LoginResponse, RegisterResponse},
-        email_verification, two_factor,
+        email_verification,
+        openapi::dto::ErrorResponse,
+        two_factor,
     },
     AppState,
 };
@@ -281,7 +283,10 @@ pub(crate) fn continuation_resend_router() -> Router<AppState> {
     ),
     responses(
         (status = 200, description = "Continuation status", body = crate::modules::openapi::dto::RegistrationContinuationStatusApiResponse),
-        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 400, description = "Malformed JSON body", body = String, content_type = "text/plain"),
+        (status = 413, description = "Request body exceeds the JSON extractor limit", body = String, content_type = "text/plain"),
+        (status = 415, description = "Missing or unsupported application/json Content-Type", body = String, content_type = "text/plain"),
+        (status = 422, description = "Valid JSON could not be deserialized", body = String, content_type = "text/plain"),
         (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
     )
@@ -300,17 +305,20 @@ async fn status_handler(
     path = "/auth/registration-continuation/verify",
     tag = "auth",
     summary = "Verify a registration continuation",
-    description = "Verifies the email code associated with the registration continuation. The successful response follows the standard login contract and may contain a session or a two-factor challenge.",
+    description = "Verifies the email code associated with the registration continuation. On success, returns the standard login response with a session and tokens.",
     request_body(
         content = crate::modules::openapi::dto::RegistrationContinuationVerifyRequest,
         description = "Registration continuation secret and email verification code"
     ),
     responses(
         (status = 200, description = "Email verification accepted; standard login response returned", body = crate::modules::openapi::dto::LoginApiResponse),
-        (status = 400, description = "Invalid, expired, or already used verification code", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 400, description = "Malformed JSON body (text/plain) or invalid, expired, or already used verification code (application/json)", content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 401, description = "Email verification succeeded, but no session was issued. This can happen when a privileged account lacks current local-password proof. Log in separately; do not resend the verification code.", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 403, description = "The account is not eligible for this verification flow", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 404, description = "User not found", body = crate::modules::openapi::dto::ErrorResponse),
-        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 413, description = "Request body exceeds the JSON extractor limit", body = String, content_type = "text/plain"),
+        (status = 415, description = "Missing or unsupported application/json Content-Type", body = String, content_type = "text/plain"),
+        (status = 422, description = "Valid JSON could not be deserialized", body = String, content_type = "text/plain"),
         (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
     )
@@ -347,7 +355,10 @@ async fn verify_handler(
     ),
     responses(
         (status = 200, description = "Resend request accepted", body = crate::modules::openapi::dto::RegistrationContinuationAcceptedApiResponse),
-        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 400, description = "Malformed JSON body", body = String, content_type = "text/plain"),
+        (status = 413, description = "Request body exceeds the JSON extractor limit", body = String, content_type = "text/plain"),
+        (status = 415, description = "Missing or unsupported application/json Content-Type", body = String, content_type = "text/plain"),
+        (status = 422, description = "Valid JSON could not be deserialized", body = String, content_type = "text/plain"),
         (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
     )
@@ -359,6 +370,135 @@ async fn resend_handler(
     Ok(Json(crate::common::response::ApiResponse::ok(
         enqueue_resend(&state, &request.continuation_secret).await?,
     )))
+}
+
+#[cfg(test)]
+mod continuation_json_http_tests {
+    use std::net::SocketAddr;
+
+    use axum::{
+        body::{to_bytes, Body},
+        extract::ConnectInfo,
+        http::{header::CONTENT_TYPE, HeaderValue, Request, StatusCode},
+        response::Response,
+        Router,
+    };
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    use crate::{common::email::DynEmailSender, config::AppConfig, AppState};
+
+    const STATUS_PATH: &str = "/auth/registration-continuation/status";
+    const VERIFY_PATH: &str = "/auth/registration-continuation/verify";
+    const RESEND_PATH: &str = "/auth/registration-continuation/resend";
+    const CONTINUATION_PATHS: [&str; 3] = [STATUS_PATH, VERIFY_PATH, RESEND_PATH];
+
+    fn test_app() -> Router {
+        let pool = PgPoolOptions::new()
+            .min_connections(0)
+            .connect_lazy("postgres://test:test@127.0.0.1/registration_rejection_tests")
+            .expect("valid lazy test database URL");
+        let state = AppState::new(
+            AppConfig::default(),
+            pool,
+            None,
+            reqwest::Client::new(),
+            DynEmailSender::Disabled,
+        );
+
+        crate::build_app(state)
+    }
+
+    fn request(
+        path: &str,
+        body: impl Into<Body>,
+        content_type: Option<&'static str>,
+    ) -> Request<Body> {
+        let mut request = Request::post(path)
+            .body(body.into())
+            .expect("valid continuation request");
+        if let Some(content_type) = content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41_001))));
+        request
+    }
+
+    async fn assert_plain_text_rejection(response: Response, status: StatusCode) {
+        assert_eq!(response.status(), status);
+        let media_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        assert_eq!(media_type, Some("text/plain"));
+
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("extractor rejection body is readable");
+        assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn continuation_json_extractor_rejections_match_documented_http_responses() {
+        let app = test_app();
+
+        for path in CONTINUATION_PATHS {
+            for (body, content_type, status) in [
+                (
+                    Body::from("{}"),
+                    Some("application/json"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (
+                    Body::from("{"),
+                    Some("application/json"),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (Body::from("{}"), None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+                (
+                    Body::from(vec![b' '; 1024 * 1024 + 1]),
+                    Some("application/json"),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(request(path, body, content_type))
+                    .await
+                    .expect("continuation request completes");
+                assert_plain_text_rejection(response, status).await;
+            }
+        }
+
+        let business_error = app
+            .oneshot(request(
+                VERIFY_PATH,
+                Body::from(r#"{"continuation_secret":"short","code":"123456"}"#),
+                Some("application/json"),
+            ))
+            .await
+            .expect("verification request completes");
+        assert_eq!(business_error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            business_error
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next()),
+            Some("application/json")
+        );
+        let body = to_bytes(business_error.into_body(), 1024)
+            .await
+            .expect("business error body is readable");
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).expect("business error is JSON");
+        assert_eq!(body["error"]["code"], "validation");
+    }
 }
 
 /// Both workers use short committed leases, then perform work without holding

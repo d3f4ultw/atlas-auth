@@ -1973,6 +1973,7 @@ async fn real_private_owner_cli_rejects_sessions_and_maintain_access() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn real_isolated_provisioning_contract() {
     let same = Database::connect("SAME").await;
     let different = Database::connect("DIFFERENT").await;
@@ -2780,10 +2781,20 @@ async fn real_owner_self_service_authentication_password_and_sessions() {
     const TEST_PASSWORD: &str = "Local-Test-Password-42";
     const TEST_CHANGED_PASSWORD: &str = "Changed-Test-Password-43";
 
-    let db = Database::connect("AUTHENTICATED").await;
+    let self_service_database = env::var("RBAC_TEST_OWNER_SELF_SERVICE_DATABASE_NAME")
+        .expect("explicit isolated self-service database name required");
+    let authenticated_database = env::var("RBAC_TEST_OWNER_AUTHENTICATED_DATABASE_NAME")
+        .expect("explicit authenticated database name required to check isolation");
+    assert_ne!(
+        self_service_database,
+        authenticated_database,
+        "Owner self-service and authenticated CLI tests require distinct databases"
+    );
+
+    let db = Database::connect("SELF_SERVICE").await;
     privileges(&db).await;
     let user = authenticated_local_password_totp_candidate(&db).await;
-    let provisioner_url = env::var("RBAC_TEST_OWNER_AUTHENTICATED_PROVISIONER_DATABASE_URL")
+    let provisioner_url = env::var("RBAC_TEST_OWNER_SELF_SERVICE_PROVISIONER_DATABASE_URL")
         .expect("isolated private provisioner URL required");
     let correlation_id = Uuid::new_v4();
     let output = run_private_owner_cli(user, correlation_id, &provisioner_url, false).await;

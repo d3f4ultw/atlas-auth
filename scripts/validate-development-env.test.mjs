@@ -72,6 +72,100 @@ function runValidation(apiOverrides = {}) {
   }
 }
 
+function runContainerValidation(deploymentOverrides = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-compose-validator-'))
+  const apiEnv = path.join(directory, 'api.env')
+  const webEnv = path.join(directory, 'web.env')
+  const deploymentEnv = path.join(directory, 'deployment.env')
+  fs.writeFileSync(apiEnv, serializeEnv(validApi()))
+  fs.writeFileSync(webEnv, serializeEnv(validWeb()))
+  fs.writeFileSync(deploymentEnv, serializeEnv({
+    DEV_PROJECT_NAME: 'fixture-development',
+    DEV_NETWORK_NAME: 'fixture-network',
+    DEV_WEB_PORT: '3101',
+    DEV_API_PORT: '3100',
+    DEV_AUTH_POSTGRES_PORT: '15433',
+    DEV_WEB_POSTGRES_PORT: '15434',
+    DEV_AUTH_POSTGRES_VOLUME: 'fixture-auth-volume',
+    DEV_WEB_POSTGRES_VOLUME: 'fixture-web-volume',
+    DEV_AUTH_POSTGRES_DB: 'fixture_auth',
+    DEV_AUTH_POSTGRES_USER: 'fixture_admin',
+    DEV_AUTH_POSTGRES_PASSWORD: 'fixture-bootstrap-secret',
+    DEV_AUTH_RUNTIME_PASSWORD: 'fixture-runtime-secret',
+    DEV_WEB_POSTGRES_DB: 'fixture_web',
+    DEV_WEB_POSTGRES_USER: 'fixture_web',
+    DEV_WEB_POSTGRES_PASSWORD: 'fixture-web-secret',
+    ...deploymentOverrides,
+  }))
+
+  try {
+    const result = spawnSync(process.execPath, [
+      validatorPath,
+      '--mode', 'local-container',
+      '--api-env', apiEnv,
+      '--web-env', webEnv,
+      '--deployment-env', deploymentEnv,
+    ], { cwd: repositoryRoot, encoding: 'utf8', timeout: 5000 })
+    return { status: result.status, output: `${result.stdout || ''}${result.stderr || ''}`, error: result.error }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test('accepts separate Auth bootstrap and runtime passwords in container mode', () => {
+  const result = runContainerValidation()
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.output)
+})
+
+test('uses the Compose default Auth database when no database is configured', () => {
+  const result = runContainerValidation({ DEV_AUTH_POSTGRES_DB: undefined })
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.output)
+})
+
+test('pins Compose Auth connections to the public schema and migrator owner', () => {
+  const source = fs.readFileSync(path.join(repositoryRoot, 'compose.development.yaml'), 'utf8')
+  function serviceOptions(name) {
+    const service = source.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][a-z0-9-]*:\\n|^networks:\\n)`, 'm'))
+    assert.ok(service, `missing ${name} service`)
+    const connection = service[1].match(/^\s+DATABASE_URL:\s*"([^"]+)"/m)
+    assert.ok(connection, `missing ${name} DATABASE_URL`)
+    const interpolated = connection[1].replace(/\$\{[^}]+\}/g, 'fixture')
+    return new URL(interpolated).searchParams.getAll('options')
+  }
+  assert.deepEqual(serviceOptions('api'), ['-c search_path=public'])
+  assert.deepEqual(serviceOptions('auth-db-migrate'), ['-c role=atlas_auth_owner -c search_path=public'])
+})
+
+test('requires a runtime password distinct from the bootstrap password', () => {
+  const missing = runContainerValidation({ DEV_AUTH_RUNTIME_PASSWORD: '' })
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.output, /DEV_AUTH_RUNTIME_PASSWORD\) is missing or empty/)
+
+  const reused = runContainerValidation({ DEV_AUTH_RUNTIME_PASSWORD: 'fixture-bootstrap-secret' })
+  assert.notEqual(reused.status, 0)
+  assert.match(reused.output, /DEV_AUTH_RUNTIME_PASSWORD must differ from DEV_AUTH_POSTGRES_PASSWORD/)
+})
+
+test('rejects URI-unsafe characters in Auth Compose passwords', () => {
+  for (const key of ['DEV_AUTH_POSTGRES_PASSWORD', 'DEV_AUTH_RUNTIME_PASSWORD']) {
+    for (const value of ['fixture#secret', 'fixture%secret', 'fixture/secret', 'fixture secret']) {
+      const result = runContainerValidation({ [key]: value })
+      assert.notEqual(result.status, 0)
+      assert.match(result.output, new RegExp(`${key} must contain only ASCII letters, digits, and -\\._~`))
+    }
+  }
+})
+
+test('rejects URI-unsafe characters in the Auth bootstrap user and database', () => {
+  for (const key of ['DEV_AUTH_POSTGRES_USER', 'DEV_AUTH_POSTGRES_DB']) {
+    const result = runContainerValidation({ [key]: 'fixture/name' })
+    assert.notEqual(result.status, 0)
+    assert.match(result.output, new RegExp(`${key} must contain only ASCII letters, digits, and -\\._~`))
+  }
+})
+
 test('accepts development loopback plaintext without SMTP credentials', () => {
   const result = runValidation()
 

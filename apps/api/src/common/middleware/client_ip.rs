@@ -10,6 +10,7 @@ use axum::{
 };
 use tower_governor::{key_extractor::KeyExtractor, GovernorError};
 
+use crate::common::errors::AppError;
 use crate::config::{parse_canonical_ip, ClientIpConfig, ClientIpMode};
 
 const AUTH_CLIENT_IP_HEADER: http::header::HeaderName =
@@ -78,11 +79,7 @@ pub async fn attach_canonical_client_ip(
             request.extensions_mut().insert(CanonicalClientIp::new(ip));
             next.run(request).await
         }
-        Err(_) => (
-            http::StatusCode::INTERNAL_SERVER_ERROR,
-            "internal server error",
-        )
-            .into_response(),
+        Err(_) => AppError::Internal("client IP resolution failed".into()).into_response(),
     }
 }
 

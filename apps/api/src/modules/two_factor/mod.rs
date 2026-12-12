@@ -690,8 +690,11 @@ pub(crate) async fn challenge_verify_handler(
         description = "Challenge token to inspect"
     ),
     responses(
-        (status = 200, description = "Challenge status; invalid, expired, or consumed tokens return valid=false", body = crate::modules::openapi::dto::ChallengeStatusApiResponse),
-        (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 200, description = "Challenge status; well-formed but unknown, expired, or consumed tokens return valid=false", body = crate::modules::openapi::dto::ChallengeStatusApiResponse),
+        (status = 400, description = "Malformed JSON body", body = String, content_type = "text/plain"),
+        (status = 413, description = "Request body exceeds the JSON extractor limit", body = String, content_type = "text/plain"),
+        (status = 415, description = "Missing or unsupported application/json Content-Type", body = String, content_type = "text/plain"),
+        (status = 422, description = "Valid JSON could not be deserialized, including a challenge_token that is not a UUID", body = String, content_type = "text/plain"),
         (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse)
     )
 )]
@@ -702,4 +705,100 @@ async fn challenge_status_handler(
     let token = *body.challenge_token.expose();
     let resp = service::check_challenge_status(&state, token).await?;
     Ok(ApiResponse::ok(resp))
+}
+
+#[cfg(test)]
+mod challenge_status_json_http_tests {
+    use std::net::SocketAddr;
+
+    use axum::{
+        body::{to_bytes, Body},
+        extract::ConnectInfo,
+        http::{header::CONTENT_TYPE, HeaderValue, Request, StatusCode},
+        response::Response,
+        Router,
+    };
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    use crate::{common::email::DynEmailSender, config::AppConfig, AppState};
+
+    const CHALLENGE_STATUS_PATH: &str = "/auth/challenge/status";
+
+    fn test_app() -> Router {
+        let pool = PgPoolOptions::new()
+            .min_connections(0)
+            .connect_lazy("postgres://test:test@127.0.0.1/challenge_status_rejection_tests")
+            .expect("valid lazy test database URL");
+        let state = AppState::new(
+            AppConfig::default(),
+            pool,
+            None,
+            reqwest::Client::new(),
+            DynEmailSender::Disabled,
+        );
+
+        crate::build_app(state)
+    }
+
+    fn request(body: impl Into<Body>, content_type: Option<&'static str>) -> Request<Body> {
+        let mut request = Request::post(CHALLENGE_STATUS_PATH)
+            .body(body.into())
+            .expect("valid challenge status request");
+        if let Some(content_type) = content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41_002))));
+        request
+    }
+
+    async fn assert_plain_text_rejection(response: Response, status: StatusCode) {
+        assert_eq!(response.status(), status);
+        let media_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        assert_eq!(media_type, Some("text/plain"));
+
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("extractor rejection body is readable");
+        assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn challenge_status_json_extractor_rejections_match_openapi() {
+        let app = test_app();
+
+        for (body, content_type, status) in [
+            (
+                Body::from("{"),
+                Some("application/json"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Body::from(r#"{"challenge_token":"not-a-uuid"}"#),
+                Some("application/json"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (Body::from("{}"), None, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (
+                Body::from(vec![b' '; 1024 * 1024 + 1]),
+                Some("application/json"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(body, content_type))
+                .await
+                .expect("challenge status request completes");
+            assert_plain_text_rejection(response, status).await;
+        }
+    }
 }
