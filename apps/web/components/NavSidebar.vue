@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from '@nuxt/ui'
+import { onMounted } from 'vue'
 import { clearAuthMe } from '~/composables/useAuthMe'
 import { clearTwoFactorStatus } from '~/composables/useSecurity'
 import { clearPreferences } from '~/composables/usePreferences'
@@ -141,8 +142,13 @@ function getLinks(state: 'collapsed' | 'expanded') {
 const { logout } = useWebAuth()
 const { signOut } = useAuth()
 const { startSigningOut, finishSigningOut } = useLogoutTransition()
+const isSidebarReady = ref(false)
 const isLoggingOut = ref(false)
 const logoutError = ref<string | null>(null)
+
+onMounted(() => {
+  isSidebarReady.value = true
+})
 
 async function onLogout() {
   if (isLoggingOut.value) return
@@ -311,7 +317,7 @@ async function onLogout() {
           :square="sidebarCollapsed"
           :aria-label="$t('profile.navigation.logout')"
           :loading="isLoggingOut"
-          :disabled="isLoggingOut"
+          :disabled="!isSidebarReady || isLoggingOut"
           block
           class="nav-footer-button"
           :class="{ 'is-expanded': !sidebarCollapsed }"

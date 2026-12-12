@@ -8,13 +8,16 @@
 // real-router/PostgreSQL cooldown QA matrix; splitting it would violate the
 // explicit two-file deliverable constraint.
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use api::common::email::DynEmailSender;
 use api::common::tokens::sha256_hex;
-use api::config::AppConfig;
+use api::config::{AppConfig, SmtpTlsMode};
 use api::modules::password_reset::repository;
 use api::{build_app, AppState};
 use axum::body::Body;
@@ -57,6 +60,51 @@ async fn try_pool() -> Option<PgPool> {
     Some(pool)
 }
 
+async fn validated_isolated_pools() -> auth_closure::TestPools {
+    assert_eq!(std::env::var("AUTH_CLOSURE_ISOLATED").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("RBAC_TEST_ISOLATED").as_deref(), Ok("1"));
+    let pools = auth_closure::try_pools(5)
+        .await
+        .expect("isolated setup and restricted runtime identities are required");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("inspect isolated PostgreSQL version");
+    assert!((190000..200000).contains(&version));
+    let owner_safe: bool = sqlx::query_scalar(
+        "SELECT NOT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole \
+         OR rolreplication OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname=current_user",
+    )
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect isolated owner role");
+    assert!(
+        owner_safe,
+        "fault setup requires a restricted NOLOGIN owner"
+    );
+    pools
+}
+
+async fn setup_pool(runtime: &PgPool) -> PgPool {
+    let pools = validated_isolated_pools().await;
+    let identity_sql = "SELECT current_database()::text, session_user::text, current_user::text, \
+                        inet_server_addr()::text, inet_server_port()";
+    let actual: (String, String, String, String, i32) = sqlx::query_as(identity_sql)
+        .fetch_one(runtime)
+        .await
+        .expect("read existing runtime database identity");
+    let expected: (String, String, String, String, i32) = sqlx::query_as(identity_sql)
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("read verified runtime database identity");
+    assert_eq!(
+        actual, expected,
+        "fault target differs from verified isolated runtime"
+    );
+    pools.runtime.close().await;
+    pools.setup
+}
+
 macro_rules! require_pool {
     () => {
         match try_pool().await {
@@ -83,6 +131,7 @@ struct TestTrigger {
     table: &'static str,
     trigger_name: String,
     function_name: String,
+    marker_name: Option<String>,
 }
 
 async fn create_local_user(pool: &PgPool) -> TestUser {
@@ -113,16 +162,25 @@ async fn create_google_only_user(pool: &PgPool) -> TestUser {
 }
 
 async fn cleanup_user(pool: &PgPool, user_id: Uuid) {
+    let isolated_setup_pool = if std::env::var("AUTH_CLOSURE_ISOLATED").as_deref() == Ok("1") {
+        Some(setup_pool(pool).await)
+    } else {
+        None
+    };
+    let cleanup_pool = isolated_setup_pool.as_ref().unwrap_or(pool);
     sqlx::query("DELETE FROM security_events WHERE user_id = $1")
         .bind(user_id)
-        .execute(pool)
+        .execute(cleanup_pool)
         .await
         .expect("cleanup password-reset security events");
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
-        .execute(pool)
+        .execute(cleanup_pool)
         .await
         .expect("cleanup password-reset test user");
+    if let Some(setup) = isolated_setup_pool {
+        setup.close().await;
+    }
 }
 
 fn log_config() -> AppConfig {
@@ -139,7 +197,7 @@ fn smtp_failure_config() -> AppConfig {
         email_from: "no-reply@example.com".to_string(),
         smtp_host: "127.0.0.1".to_string(),
         smtp_port: 1,
-        smtp_secure: false,
+        smtp_tls_mode: SmtpTlsMode::Starttls,
         ..AppConfig::default()
     }
 }
@@ -345,6 +403,8 @@ async fn install_test_trigger(
     when: String,
     function_body: &str,
 ) -> TestTrigger {
+    let setup = setup_pool(pool).await;
+    let mut transaction = setup.begin().await.expect("begin isolated fault setup");
     let suffix = Uuid::new_v4().simple().to_string();
     let trigger_name = format!("password_reset_test_trigger_{suffix}");
     let function_name = format!("password_reset_test_function_{suffix}");
@@ -355,7 +415,7 @@ async fn install_test_trigger(
          $password_reset_test$",
     );
     sqlx::query(&function_sql)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await
         .expect("create password-reset test trigger function");
     let trigger_sql = format!(
@@ -365,17 +425,24 @@ async fn install_test_trigger(
          EXECUTE FUNCTION public.{function_name}()",
     );
     sqlx::query(&trigger_sql)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await
         .expect("create password-reset test trigger");
+    transaction
+        .commit()
+        .await
+        .expect("commit isolated fault setup");
+    setup.close().await;
     TestTrigger {
         table,
         trigger_name,
         function_name,
+        marker_name: None,
     }
 }
 
 async fn remove_test_trigger(pool: &PgPool, trigger: TestTrigger) {
+    let setup = setup_pool(pool).await;
     let drop_trigger = format!(
         "DROP TRIGGER IF EXISTS {} ON {}",
         trigger.trigger_name, trigger.table
@@ -383,7 +450,7 @@ async fn remove_test_trigger(pool: &PgPool, trigger: TestTrigger) {
     let drop_function = format!("DROP FUNCTION IF EXISTS public.{}()", trigger.function_name);
 
     for attempt in 0..20 {
-        let mut connection = pool
+        let mut connection = setup
             .acquire()
             .await
             .expect("acquire connection to drop password-reset test trigger");
@@ -401,6 +468,15 @@ async fn remove_test_trigger(pool: &PgPool, trigger: TestTrigger) {
                     .execute(&mut *connection)
                     .await
                     .expect("drop password-reset test trigger function");
+                if let Some(marker_name) = &trigger.marker_name {
+                    let drop_marker = format!("DROP SEQUENCE public.{marker_name}");
+                    sqlx::query(&drop_marker)
+                        .execute(&mut *connection)
+                        .await
+                        .expect("drop password-reset test fault marker");
+                }
+                drop(connection);
+                setup.close().await;
                 return;
             }
             Err(err) if attempt < 19 => {
@@ -438,16 +514,85 @@ async fn install_password_update_failure_trigger(pool: &PgPool, user_id: Uuid) -
 }
 
 async fn install_session_revocation_failure_trigger(pool: &PgPool, user_id: Uuid) -> TestTrigger {
-    install_test_trigger(
+    let marker_name = format!("password_reset_fault_marker_{}", Uuid::new_v4().simple());
+    let setup = setup_pool(pool).await;
+    sqlx::query(&format!("CREATE SEQUENCE public.{marker_name}"))
+        .execute(&setup)
+        .await
+        .expect("create isolated reset fault marker");
+    sqlx::query(&format!(
+        "REVOKE ALL ON SEQUENCE public.{marker_name} FROM PUBLIC"
+    ))
+    .execute(&setup)
+    .await
+    .expect("restrict isolated reset fault marker");
+    setup.close().await;
+    let body = format!(
+        "BEGIN PERFORM pg_catalog.nextval('public.{marker_name}'::pg_catalog.regclass); \
+         RAISE EXCEPTION 'password-reset session revocation test failure'; RETURN NEW; END;"
+    );
+    let mut trigger = install_test_trigger(
         pool,
         "sessions",
         "revoked_at",
         format!(
             "OLD.user_id = '{user_id}'::uuid AND NEW.revoked_at IS DISTINCT FROM OLD.revoked_at"
         ),
-        "BEGIN RAISE EXCEPTION 'password-reset session revocation test failure'; RETURN NEW; END;",
+        &body,
     )
+    .await;
+    let setup = setup_pool(pool).await;
+    sqlx::query(&format!(
+        "ALTER FUNCTION public.{}() SECURITY DEFINER",
+        trigger.function_name
+    ))
+    .execute(&setup)
     .await
+    .expect("authorize only the isolated fault trigger to use its marker");
+    sqlx::query(&format!(
+        "ALTER FUNCTION public.{}() SET search_path = pg_catalog, pg_temp",
+        trigger.function_name
+    ))
+    .execute(&setup)
+    .await
+    .expect("restrict isolated fault function search path");
+    sqlx::query(&format!(
+        "REVOKE ALL ON FUNCTION public.{}() FROM PUBLIC",
+        trigger.function_name
+    ))
+    .execute(&setup)
+    .await
+    .expect("restrict isolated fault function");
+    setup.close().await;
+    let private: (bool, bool) = sqlx::query_as(
+        "SELECT has_function_privilege(current_user,$1::regprocedure,'EXECUTE'), \
+         has_sequence_privilege(current_user,$2::regclass,'USAGE,SELECT,UPDATE')",
+    )
+    .bind(format!("public.{}()", trigger.function_name))
+    .bind(format!("public.{marker_name}"))
+    .fetch_one(pool)
+    .await
+    .expect("check isolated fault marker privileges");
+    assert_eq!(private, (false, false));
+    trigger.marker_name = Some(marker_name);
+    trigger
+}
+
+async fn assert_reset_fault_fired(pool: &PgPool, trigger: &TestTrigger) {
+    let marker = trigger.marker_name.as_deref().expect("reset fault marker");
+    let setup = setup_pool(pool).await;
+    let values: (i64, bool) = sqlx::query_as(&format!(
+        "SELECT last_value, is_called FROM public.{marker}"
+    ))
+    .fetch_one(&setup)
+    .await
+    .expect("read isolated reset fault marker");
+    setup.close().await;
+    assert_eq!(
+        values,
+        (1, true),
+        "expected the designated reset fault exactly once"
+    );
 }
 
 async fn install_refresh_revocation_failure_trigger(
@@ -1673,8 +1818,19 @@ async fn password_update_database_error_rolls_back_token_consumption_and_state()
 
 #[tokio::test]
 async fn session_revocation_database_error_rolls_back_the_entire_reset() {
-    let pool = require_pool!();
+    let auth_closure::TestPools {
+        setup,
+        runtime: pool,
+    } = validated_isolated_pools().await;
+    setup.close().await;
     let user = create_local_user(&pool).await;
+    let original_epoch: i64 =
+        sqlx::query_scalar("SELECT administrative_security_epoch FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read reset fixture security epoch");
+    assert_eq!(original_epoch, 0);
     let code = "89898989";
     let (token_id, original_hash) = seed_confirm_state(&pool, user.id, code).await;
     let (session_id, refresh_token_id) = insert_session_with_refresh(&pool, user.id).await;
@@ -1689,11 +1845,18 @@ async fn session_revocation_database_error_rolls_back_the_entire_reset() {
         next_addr(),
     )
     .await;
+    assert_reset_fault_fired(&pool, &trigger).await;
     remove_test_trigger(&pool, trigger).await;
     let token_used = token_used_at(&pool, token_id).await;
     let current_hash = password_hash(&pool, user.id).await;
     let session_revoked = session_revoked_at(&pool, session_id).await;
     let refresh_revoked = refresh_token_revoked_at(&pool, refresh_token_id).await;
+    let current_epoch: i64 =
+        sqlx::query_scalar("SELECT administrative_security_epoch FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&pool)
+            .await
+            .expect("read rolled-back security epoch");
     let (cycle_count, locked_until) = read_cycle(&pool, user.id).await;
     let reservations = reservation_count(&pool, user.id).await;
     cleanup_user(&pool, user.id).await;
@@ -1701,6 +1864,7 @@ async fn session_revocation_database_error_rolls_back_the_entire_reset() {
     assert_internal_confirm(&result);
     assert!(token_used.is_none());
     assert_eq!(current_hash, original_hash);
+    assert_eq!(current_epoch, original_epoch);
     assert!(session_revoked.is_none());
     assert!(refresh_revoked.is_none());
     assert_eq!(cycle_count, 2);

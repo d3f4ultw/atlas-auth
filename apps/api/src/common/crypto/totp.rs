@@ -133,6 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn decrypt_modified_ciphertext_fails_authentication() {
+        let key = test_key();
+        let encrypted =
+            encrypt_totp_secret(&key, b"synthetic TOTP seed").expect("encrypt synthetic TOTP seed");
+        let mut bytes = hex::decode(encrypted).expect("decode encrypted fixture");
+        let last = bytes.last_mut().expect("encrypted output is non-empty");
+        *last ^= 1;
+
+        let result = decrypt_totp_secret(&key, &hex::encode(bytes));
+
+        assert!(matches!(result, Err(AppError::Internal(_))));
+    }
+
+    #[test]
     fn decrypt_bad_hex_fails() {
         let result = decrypt_totp_secret(&test_key(), "not-hex!!");
         assert!(

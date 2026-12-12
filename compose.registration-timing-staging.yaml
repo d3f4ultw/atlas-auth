@@ -1,10 +1,11 @@
 services:
   timing-auth-db:
     container_name: atlas-registration-timing-staging-auth-db
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     labels:
       atlas.scope: registration-timing-staging
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${TIMING_AUTH_POSTGRES_DB:-atlas_registration_timing}"
       POSTGRES_USER: "${TIMING_AUTH_POSTGRES_USER:-atlas_timing_staging}"
       POSTGRES_PASSWORD: "${TIMING_AUTH_POSTGRES_PASSWORD:?Set TIMING_AUTH_POSTGRES_PASSWORD}"
@@ -23,10 +24,11 @@ services:
 
   timing-web-db:
     container_name: atlas-registration-timing-staging-web-db
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     labels:
       atlas.scope: registration-timing-staging
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${TIMING_WEB_POSTGRES_DB:-atlas_registration_timing_web}"
       POSTGRES_USER: "${TIMING_WEB_POSTGRES_USER:-atlas_timing_web}"
       POSTGRES_PASSWORD: "${TIMING_WEB_POSTGRES_PASSWORD:?Set TIMING_WEB_POSTGRES_PASSWORD}"

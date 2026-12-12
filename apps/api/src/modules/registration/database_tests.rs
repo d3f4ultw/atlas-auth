@@ -11,13 +11,163 @@ use crate::{
 };
 use sqlx::{postgres::PgPoolOptions, PgPool};
 
-async fn test_pool() -> Option<PgPool> {
-    let url = std::env::var("REGISTRATION_OUTBOX_TEST_DATABASE_URL").ok()?;
-    PgPoolOptions::new()
+async fn test_pool() -> PgPool {
+    assert_eq!(
+        std::env::var("AUTH_CLOSURE_ISOLATED").as_deref(),
+        Ok("1"),
+        "isolated registration test mode is required"
+    );
+    assert_eq!(
+        std::env::var("RBAC_TEST_ISOLATED").as_deref(),
+        Ok("1"),
+        "isolated registration test consent is required"
+    );
+    for key in [
+        "PGHOST",
+        "PGHOSTADDR",
+        "PGPORT",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGDATABASE",
+        "PGOPTIONS",
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGPASSFILE",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+        "PGSSLCERT",
+        "PGSSLKEY",
+    ] {
+        assert!(
+            std::env::var_os(key).is_none(),
+            "ambient PostgreSQL routing or credentials are not permitted"
+        );
+    }
+
+    let expected_database = std::env::var("TEST_SETUP_DATABASE_NAME")
+        .unwrap_or_else(|_| panic!("isolated registration database name is required"));
+    assert!(
+        expected_database.starts_with("aa_rbac_closure_")
+            && expected_database.len() > "aa_rbac_closure_".len(),
+        "registration tests require a task-owned aa_rbac_closure_ database"
+    );
+    let expected_runtime_role = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE")
+        .unwrap_or_else(|_| panic!("isolated registration runtime role is required"));
+    let url = std::env::var("REGISTRATION_OUTBOX_TEST_DATABASE_URL")
+        .unwrap_or_else(|_| panic!("explicit isolated registration database URL is required"));
+    let parsed = reqwest::Url::parse(&url)
+        .unwrap_or_else(|_| panic!("invalid isolated registration database URL"));
+    assert!(
+        matches!(parsed.scheme(), "postgres" | "postgresql"),
+        "invalid isolated registration database URL scheme"
+    );
+    assert!(
+        matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")),
+        "isolated registration endpoint must be loopback"
+    );
+    let port = parsed
+        .port()
+        .filter(|port| *port != 0)
+        .expect("isolated registration endpoint requires an explicit port");
+    assert_eq!(
+        parsed.path(),
+        format!("/{expected_database}"),
+        "isolated registration database mismatch"
+    );
+    assert_eq!(
+        parsed.username(),
+        expected_runtime_role.as_str(),
+        "isolated registration runtime role mismatch"
+    );
+    assert!(
+        parsed
+            .password()
+            .is_some_and(|password| !password.is_empty())
+            && parsed.fragment().is_none(),
+        "invalid isolated registration database URL"
+    );
+    let mut seen_ssl = false;
+    for (name, value) in parsed.query_pairs() {
+        assert!(
+            name == "sslmode" && value == "disable" && !seen_ssl,
+            "unsupported isolated registration URL option"
+        );
+        seen_ssl = true;
+    }
+    let options: sqlx::postgres::PgConnectOptions = url
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid isolated registration database URL"));
+    assert_eq!(options.get_database(), Some(expected_database.as_str()));
+    assert_eq!(options.get_username(), expected_runtime_role.as_str());
+    assert_eq!(options.get_port(), port);
+
+    let pool = PgPoolOptions::new()
         .max_connections(8)
-        .connect(&url)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options.options([("statement_timeout", "10000"), ("lock_timeout", "3000")]))
         .await
-        .ok()
+        .unwrap_or_else(|_| panic!("isolated registration database connection failed"));
+    let (actual_database, session_user, current_user): (String, String, String) =
+        sqlx::query_as("SELECT current_database(), session_user, current_user")
+            .fetch_one(&pool)
+            .await
+            .expect("verify isolated registration database identity");
+    assert_eq!(actual_database, expected_database);
+    assert_eq!(session_user, expected_runtime_role);
+    assert_eq!(current_user, expected_runtime_role);
+    let restricted: bool = sqlx::query_scalar(
+        r#"SELECT current_user = session_user
+             AND r.rolcanlogin
+             AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb
+                      OR r.rolreplication OR r.rolbypassrls)
+             AND NOT has_database_privilege(current_user, current_database(), 'CREATE,TEMPORARY')
+             AND NOT has_schema_privilege(current_user, 'public', 'CREATE')
+             AND NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_roles other
+                 WHERE other.oid <> r.oid
+                   AND (pg_catalog.pg_has_role(r.oid, other.oid, 'MEMBER')
+                        OR pg_catalog.pg_has_role(r.oid, other.oid, 'SET'))
+             )
+             AND NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_database d
+                 WHERE d.datname = current_database() AND d.datdba = r.oid
+             )
+             AND NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_namespace n
+                 WHERE n.nspname = 'public' AND n.nspowner = r.oid
+             )
+             AND NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_class c
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public' AND c.relowner = r.oid
+             )
+             AND NOT EXISTS (
+                 SELECT FROM pg_catalog.pg_proc p
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = 'public' AND p.proowner = r.oid
+             )
+             AND NOT has_table_privilege(current_user, 'public.owner_assignment',
+                                         'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
+             AND NOT has_any_column_privilege(current_user, 'public.owner_assignment',
+                                              'INSERT,UPDATE,REFERENCES')
+             AND NOT has_table_privilege(current_user, 'public.administrative_audit_events',
+                                         'UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES,MAINTAIN')
+             AND NOT has_any_column_privilege(current_user, 'public.administrative_audit_events',
+                                              'UPDATE,REFERENCES')
+             AND NOT has_function_privilege(current_user, 'public.provision_owner(uuid,uuid)', 'EXECUTE')
+             AND NOT has_function_privilege(current_user, 'public.owner_provisioning_status(uuid)', 'EXECUTE')
+             AND NOT has_function_privilege(current_user, 'public.owner_password_hash_is_usable(text)', 'EXECUTE')
+           FROM pg_catalog.pg_roles r
+           WHERE r.rolname = current_user"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("verify isolated registration runtime privileges");
+    assert!(
+        restricted,
+        "isolated registration runtime role is not restricted"
+    );
+    pool
 }
 
 fn test_state(pool: &PgPool, provider: &str, encryption_key: Option<&str>) -> AppState {
@@ -76,11 +226,9 @@ async fn decrypt_claim(state: &AppState, claim: &OutboxClaim) -> EncryptedEmailP
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn intake_duplicate_real_outbox_resend_and_verified_session_flow() {
-    let Some(pool) = test_pool().await else {
-        eprintln!("skipping registration outbox test: REGISTRATION_OUTBOX_TEST_DATABASE_URL is unavailable");
-        return;
-    };
+    let pool = test_pool().await;
     let state = test_state(&pool, "log", None);
     let duplicate_email = format!("duplicate-{}@example.test", Uuid::new_v4());
     let fresh_email = format!("fresh-{}@example.test", Uuid::new_v4());
@@ -131,6 +279,14 @@ async fn intake_duplicate_real_outbox_resend_and_verified_session_flow() {
         let claim = claim_registration(&state).await.unwrap().unwrap();
         process_registration_claim(&state, claim).await.unwrap();
     }
+    assert_eq!(
+        repository::find_user_by_email(&pool, &fresh_email)
+            .await
+            .unwrap()
+            .unwrap()
+            .role,
+        crate::modules::rbac::policy::AssignedRole::User
+    );
     let duplicate_status = status(&state, &duplicate_response.continuation_secret)
         .await
         .unwrap();
@@ -235,6 +391,14 @@ async fn intake_duplicate_real_outbox_resend_and_verified_session_flow() {
     assert!(login.tokens.is_some());
     assert!(login.session.is_some());
     assert_eq!(
+        repository::find_user_by_email(&pool, &fresh_email)
+            .await
+            .unwrap()
+            .unwrap()
+            .role,
+        crate::modules::rbac::policy::AssignedRole::User
+    );
+    assert_eq!(
         count(
             &pool,
             "SELECT COUNT(*) FROM sessions WHERE user_id = (SELECT id FROM users WHERE email = $1)",
@@ -265,11 +429,9 @@ async fn intake_duplicate_real_outbox_resend_and_verified_session_flow() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn transaction_rollback_lease_recovery_concurrent_duplicate_and_smtp_retry() {
-    let Some(pool) = test_pool().await else {
-        eprintln!("skipping registration worker test: REGISTRATION_OUTBOX_TEST_DATABASE_URL is unavailable");
-        return;
-    };
+    let pool = test_pool().await;
     let valid_state = test_state(&pool, "log", None);
     let bad_key_state = test_state(&pool, "log", Some("not-a-key"));
     let rollback_email = format!("rollback-{}@example.test", Uuid::new_v4());
@@ -453,13 +615,9 @@ async fn transaction_rollback_lease_recovery_concurrent_duplicate_and_smtp_retry
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn resend_origins_share_generation_cooldown_and_pending_retry_state() {
-    let Some(pool) = test_pool().await else {
-        eprintln!(
-            "skipping resend generation test: REGISTRATION_OUTBOX_TEST_DATABASE_URL is unavailable"
-        );
-        return;
-    };
+    let pool = test_pool().await;
     let state = test_state(&pool, "log", None);
     let email = format!("resend-race-{}@example.test", Uuid::new_v4());
     let password_hash = hash_password("resend-race-password").unwrap();
@@ -579,11 +737,9 @@ async fn resend_origins_share_generation_cooldown_and_pending_retry_state() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn resend_finalization_observes_newer_generation_and_verified_state() {
-    let Some(pool) = test_pool().await else {
-        eprintln!("skipping resend finalization test: REGISTRATION_OUTBOX_TEST_DATABASE_URL is unavailable");
-        return;
-    };
+    let pool = test_pool().await;
     let state = test_state(&pool, "log", None);
     let email = format!("resend-finalize-{}@example.test", Uuid::new_v4());
     let password_hash = hash_password("resend-finalize-password").unwrap();

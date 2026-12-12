@@ -2,6 +2,7 @@
 'use strict'
 
 const fs = require('node:fs')
+const net = require('node:net')
 const { URL } = require('node:url')
 
 const MODES = new Set([
@@ -117,11 +118,7 @@ if (sensitiveReauthCookie && !/^[A-Za-z0-9._-]+$/.test(sensitiveReauthCookie)) {
 
 requiredValue(api, 'JWT_ACCESS_SECRET', 'JWT access secret')
 requiredValue(web, 'NUXT_SECRET', 'Nuxt/Auth.js secret')
-if (api.EMAIL_PROVIDER === 'smtp') {
-  for (const key of ['EMAIL_FROM', 'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS']) {
-    requiredValue(api, key, `SMTP setting ${key}`)
-  }
-}
+validateSmtpConfiguration(api, apiAppEnv)
 
 if (mode === 'local-https' && webUrl && webUrl.protocol !== 'https:') {
   errors.push('local-https mode requires an https Web URL')
@@ -148,6 +145,24 @@ if (mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare
     'DEV_WEB_POSTGRES_VOLUME',
   ]) {
     requiredValue(deployment, key, `development deployment setting ${key}`)
+  }
+  const authPassword = requiredValue(deployment, 'DEV_AUTH_POSTGRES_PASSWORD', 'Auth PostgreSQL bootstrap password')
+  const runtimePassword = requiredValue(deployment, 'DEV_AUTH_RUNTIME_PASSWORD', 'Auth PostgreSQL runtime password')
+  for (const [key, password] of [
+    ['DEV_AUTH_POSTGRES_PASSWORD', authPassword],
+    ['DEV_AUTH_RUNTIME_PASSWORD', runtimePassword],
+  ]) {
+    if (password && !/^[A-Za-z0-9._~-]+$/.test(password)) {
+      errors.push(`${key} must contain only ASCII letters, digits, and -._~`)
+    }
+  }
+  for (const key of ['DEV_AUTH_POSTGRES_USER', 'DEV_AUTH_POSTGRES_DB']) {
+    if (deployment[key] && !/^[A-Za-z0-9._~-]+$/.test(deployment[key])) {
+      errors.push(`${key} must contain only ASCII letters, digits, and -._~`)
+    }
+  }
+  if (authPassword && runtimePassword && authPassword === runtimePassword) {
+    errors.push('DEV_AUTH_RUNTIME_PASSWORD must differ from DEV_AUTH_POSTGRES_PASSWORD')
   }
   validateDevelopmentPorts(deployment)
 }
@@ -238,6 +253,84 @@ function requiredValue(values, key, label) {
   return value
 }
 
+function validateSmtpConfiguration(api, apiAppEnv) {
+  const hasTlsMode = Object.prototype.hasOwnProperty.call(api, 'SMTP_TLS_MODE')
+  const hasLegacySecure = Object.prototype.hasOwnProperty.call(api, 'SMTP_SECURE')
+  let tlsMode = 'implicit'
+  let modeValid = true
+  let legacyMode
+
+  if (hasTlsMode) {
+    const explicitMode = api.SMTP_TLS_MODE.trim().toLowerCase()
+    if (!['implicit', 'starttls', 'none'].includes(explicitMode)) {
+      errors.push('SMTP_TLS_MODE must be implicit, starttls, or none (case-insensitive; surrounding whitespace is ignored)')
+      modeValid = false
+    } else {
+      tlsMode = explicitMode
+    }
+  }
+
+  if (hasLegacySecure) {
+    if (api.SMTP_SECURE === 'true') legacyMode = 'implicit'
+    else if (api.SMTP_SECURE === 'false') legacyMode = 'starttls'
+    else {
+      errors.push('SMTP_SECURE must be exactly true or false')
+      modeValid = false
+    }
+  }
+
+  if (!hasTlsMode && legacyMode) {
+    tlsMode = legacyMode
+  } else if (hasTlsMode && hasLegacySecure) {
+    if (tlsMode === 'none') {
+      errors.push('SMTP_TLS_MODE=none must not be combined with SMTP_SECURE; remove the legacy setting')
+      modeValid = false
+    } else if (legacyMode && tlsMode !== legacyMode) {
+      errors.push('SMTP_TLS_MODE conflicts with SMTP_SECURE; use implicit with true or starttls with false')
+      modeValid = false
+    }
+  }
+
+  const plainLocalMode = modeValid && hasTlsMode && tlsMode === 'none'
+  const smtpEnabled = typeof api.EMAIL_PROVIDER === 'string'
+    && api.EMAIL_PROVIDER.trim().toLowerCase() === 'smtp'
+
+  if (smtpEnabled || plainLocalMode) {
+    requiredValue(api, 'EMAIL_FROM', 'SMTP sender address')
+    requiredValue(api, 'SMTP_HOST', 'SMTP host')
+    requiredValue(api, 'SMTP_PORT', 'SMTP port')
+  }
+
+  if (plainLocalMode) {
+    if (apiAppEnv !== 'development') {
+      errors.push('SMTP_TLS_MODE=none requires API APP_ENV exactly development')
+    }
+    if (api.SMTP_HOST !== undefined && !isLiteralLoopbackIp(api.SMTP_HOST)) {
+      errors.push('SMTP_TLS_MODE=none requires SMTP_HOST to be a literal loopback IP address')
+    }
+    for (const key of ['SMTP_USER', 'SMTP_PASS']) {
+      if (api[key] !== undefined && api[key] !== '') {
+        errors.push(`${key} must be absent or empty when SMTP_TLS_MODE=none`)
+      }
+    }
+  } else if (smtpEnabled) {
+    requiredValue(api, 'SMTP_USER', 'SMTP username')
+    requiredValue(api, 'SMTP_PASS', 'SMTP password')
+  }
+}
+
+function isLiteralLoopbackIp(value) {
+  const family = net.isIP(value)
+  if (family === 4) return Number(value.split('.')[0]) === 127
+  if (family !== 6) return false
+
+  try {
+    return new URL(`http://[${value}]/`).hostname.toLowerCase() === '[::1]'
+  } catch {
+    return false
+  }
+}
+
 function requiredUrl(values, key, label, database = false) {
   const value = requiredValue(values, key, label)
   if (!value) return undefined
@@ -309,8 +402,9 @@ function applyComposeOverrides(web, api, deployment) {
   if (deployment.DEV_WEB_POSTGRES_USER && deployment.DEV_WEB_POSTGRES_PASSWORD && deployment.DEV_WEB_POSTGRES_DB) {
     web.NUXT_WEB_DB_URL = `postgresql://${deployment.DEV_WEB_POSTGRES_USER}:${deployment.DEV_WEB_POSTGRES_PASSWORD}@web-postgres-dev:5432/${deployment.DEV_WEB_POSTGRES_DB}`
   }
-  if (deployment.DEV_AUTH_POSTGRES_USER && deployment.DEV_AUTH_POSTGRES_PASSWORD && deployment.DEV_AUTH_POSTGRES_DB) {
-    api.DATABASE_URL = `postgresql://${deployment.DEV_AUTH_POSTGRES_USER}:${deployment.DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${deployment.DEV_AUTH_POSTGRES_DB}`
+  if (deployment.DEV_AUTH_RUNTIME_PASSWORD) {
+    const authDatabase = deployment.DEV_AUTH_POSTGRES_DB || 'atlas_auth_dev'
+    api.DATABASE_URL = `postgresql://atlas_auth_compose_runtime:${deployment.DEV_AUTH_RUNTIME_PASSWORD}@auth-postgres-dev:5432/${authDatabase}?options=-c%20search_path%3Dpublic`
   }
 }
 
@@ -320,6 +414,11 @@ function validateDatabaseTarget(url, label, mode, serviceName) {
   const container = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
   if (container && host !== serviceName) {
     errors.push(`${label} must use the development service ${serviceName} in container mode`)
+  }
+  if (container && serviceName === 'auth-postgres-dev'
+      && (url.searchParams.getAll('options').length !== 1
+          || url.searchParams.get('options') !== '-c search_path=public')) {
+    errors.push(`${label} must use the public schema search path in container mode`)
   }
   if (!container && (host === 'auth-postgres-dev' || host === 'web-postgres-dev')) {
     errors.push(`${label} uses container-only database DNS in a native mode`)

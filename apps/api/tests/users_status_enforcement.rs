@@ -4,9 +4,13 @@
 //! when DATABASE_URL is not configured or the development database is not
 //! reachable, matching the repository's other focused auth tests.
 
+#[path = "support/auth_closure.rs"]
+mod auth_closure;
+
+use auth_closure::{try_pools, TestPools};
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::Duration;
 
 use api::common::crypto::{hash_password, verify_password};
 use api::common::email::DynEmailSender;
@@ -31,23 +35,6 @@ fn next_addr() -> SocketAddr {
         IpAddr::V4(Ipv4Addr::new(10, 4, 0, 1)),
         NEXT_PORT.fetch_add(1, Ordering::Relaxed),
     )
-}
-
-fn database_url() -> Option<String> {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL").ok()
-}
-
-async fn try_pool() -> Option<PgPool> {
-    let url = database_url()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .acquire_timeout(Duration::from_secs(3))
-        .connect(&url)
-        .await
-        .ok()?;
-    sqlx::query("SELECT 1").execute(&pool).await.ok()?;
-    Some(pool)
 }
 
 fn test_config() -> AppConfig {
@@ -200,7 +187,11 @@ async fn login(
 
 #[tokio::test]
 async fn exact_active_status_allows_login_and_every_other_value_fails_closed() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(8).await
+    else {
         eprintln!("skipping users.status test: DATABASE_URL is unset or unavailable");
         return;
     };
@@ -213,21 +204,17 @@ async fn exact_active_status_allows_login_and_every_other_value_fails_closed() {
         "unknown",
     ] {
         let (user_id, email, password) = insert_user(&pool, status_value, true).await;
-        let app = test_app(&pool, test_config());
+        let app = test_app(&runtime_pool, test_config());
         let (status, body, artifacts) = login(&app, &email, &password).await;
         let counts = account_counts(&pool, user_id).await;
 
         if status_value == "active" {
-            assert_eq!(status, StatusCode::OK, "active login body: {body}");
+            assert_eq!(status, StatusCode::OK, "active login body");
             assert!(artifacts.is_some());
             assert_eq!(counts.0, 1, "active login must create one session");
             assert_eq!(counts.1, 1, "active login must create one refresh token");
         } else {
-            assert_eq!(
-                status,
-                StatusCode::UNAUTHORIZED,
-                "status={status_value}: {body}"
-            );
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "status={status_value}");
             assert!(body["error"]["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("invalid credentials")));
@@ -245,17 +232,21 @@ async fn exact_active_status_allows_login_and_every_other_value_fails_closed() {
 
 #[tokio::test]
 async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(8).await
+    else {
         eprintln!("skipping users.status test: DATABASE_URL is unset or unavailable");
         return;
     };
     let config = test_config();
     let (user_id, email, password) = insert_user(&pool, "active", true).await;
-    let app = test_app(&pool, config);
-    let (status, body, artifacts) = login(&app, &email, &password).await;
-    assert_eq!(status, StatusCode::OK, "login body: {body}");
+    let app = test_app(&runtime_pool, config);
+    let (status, _body, artifacts) = login(&app, &email, &password).await;
+    assert_eq!(status, StatusCode::OK, "login body");
     let artifacts = artifacts.expect("active login artifacts");
-    let other_session = sessions::repository::create_session(&pool, user_id, None, None)
+    let other_session = sessions::repository::create_session(&runtime_pool, user_id, None, None)
         .await
         .expect("create second session");
     let before = account_counts(&pool, user_id).await;
@@ -281,7 +272,7 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         json!({"action":"access_two_factor_management"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "sensitive start body: {body}");
+    assert_eq!(status, StatusCode::OK, "sensitive start body");
     let sensitive_challenge = body["data"]["challenge_id"]
         .as_str()
         .expect("sensitive challenge id")
@@ -337,7 +328,7 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
             body,
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}: {body}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
         assert!(!body.to_string().contains("disabled"));
     }
 
@@ -346,7 +337,7 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
     let sensitive_used_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT used_at FROM sensitive_reauth_challenges WHERE id = $1")
             .bind(sensitive_challenge_id)
-            .fetch_one(&pool)
+            .fetch_one(&runtime_pool)
             .await
             .expect("read pending sensitive challenge state");
     assert!(
@@ -362,7 +353,7 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         json!({"refresh_token":artifacts.refresh_token}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "refresh body: {body}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "refresh body");
     assert!(body["error"]["message"]
         .as_str()
         .is_some_and(|message| message.contains("invalid refresh token")));
@@ -386,8 +377,8 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "revoke body: {body}");
-    assert_eq!(body["data"]["revoked"], true);
+    assert_eq!(status, StatusCode::OK, "revoke body");
+    assert!(body["data"]["revoked"] == true, "unexpected response field");
 
     // Reactivation resumes an unexpired, unrevoked session in the live-only
     // model, so verify it before exercising logout cleanup in a later test.
@@ -396,7 +387,7 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         .execute(&pool)
         .await
         .expect("reactivate fixture");
-    let (status, body) = call(
+    let (status, _body) = call(
         app,
         "GET",
         "/auth/me",
@@ -404,29 +395,33 @@ async fn status_transition_denies_live_access_refresh_and_sensitive_paths() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reactivated /me body: {body}");
-    let (status, body) = call(
-        test_app(&pool, test_config()),
+    assert_eq!(status, StatusCode::OK, "reactivated /me body");
+    let (status, _body) = call(
+        test_app(&runtime_pool, test_config()),
         "POST",
         "/auth/refresh",
         None,
         json!({"refresh_token":artifacts.refresh_token}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reactivated refresh body: {body}");
+    assert_eq!(status, StatusCode::OK, "reactivated refresh body");
 
     cleanup_user(&pool, user_id).await;
 }
 
 #[tokio::test]
 async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(8).await
+    else {
         eprintln!("skipping users.status test: DATABASE_URL is unset or unavailable");
         return;
     };
     let (user_id, email, password) = insert_user(&pool, "locked", false).await;
     let challenge = two_factor::repository::create_challenge(
-        &pool,
+        &runtime_pool,
         user_id,
         "email_verification_login",
         chrono::Utc::now() + chrono::Duration::minutes(15),
@@ -434,7 +429,7 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
     .await
     .expect("create verification challenge");
     api::modules::email_verification::repository::insert_token(
-        &pool,
+        &runtime_pool,
         user_id,
         &sha256_hex("12345678"),
         1,
@@ -450,7 +445,7 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
     .fetch_one(&pool)
     .await
     .expect("create reset token");
-    let app = test_app(&pool, test_config());
+    let app = test_app(&runtime_pool, test_config());
     let before = account_counts(&pool, user_id).await;
 
     // Duplicate registration remains the existing neutral response and must
@@ -468,11 +463,33 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "duplicate register body: {body}");
     assert_eq!(
-        body["data"]["message"],
-        "If this email can be registered, the next steps have been initiated."
+        status,
+        StatusCode::OK,
+        "duplicate registration intake failed"
     );
+    let root = body.as_object().expect("registration response object");
+    assert_eq!(
+        root.len(),
+        2,
+        "registration response must contain only its envelope"
+    );
+    assert!(body["status"] == "ok", "unexpected response field");
+    let data = body["data"]
+        .as_object()
+        .expect("registration response data object");
+    assert_eq!(
+        data.len(),
+        1,
+        "registration must return only a continuation"
+    );
+    let continuation_secret = data["continuation_secret"]
+        .as_str()
+        .expect("registration continuation must be a string");
+    assert_eq!(continuation_secret.len(), 64);
+    assert!(continuation_secret
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit()));
     assert!(body["data"].get("challenge_token").is_none());
     assert_eq!(account_counts(&pool, user_id).await, before);
     let stored_status: String = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
@@ -490,8 +507,8 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         json!({"challenge_token":challenge.id}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "challenge status body: {body}");
-    assert_eq!(body["data"]["valid"], false);
+    assert_eq!(status, StatusCode::OK, "challenge status body");
+    assert!(body["data"]["valid"] == false, "unexpected response field");
     assert!(body["data"].get("email").is_none());
 
     for (uri, body) in [
@@ -505,11 +522,11 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         ),
     ] {
         let (status, response_body) = call(app.clone(), "POST", uri, None, body).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response_body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
         assert!(!response_body.to_string().contains("locked"));
     }
 
-    let (status, body) = call(
+    let (status, _body) = call(
         app.clone(),
         "POST",
         "/auth/password-reset/request",
@@ -517,7 +534,7 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         json!({"email":email}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reset request body: {body}");
+    assert_eq!(status, StatusCode::OK, "reset request body");
     assert_eq!(account_counts(&pool, user_id).await.3, before.3);
 
     let (status, body) = call(
@@ -528,10 +545,10 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         json!({"email":email,"code":"12345678"}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "reset verify body: {body}");
-    assert_eq!(body["data"]["valid"], false);
+    assert_eq!(status, StatusCode::OK, "reset verify body");
+    assert!(body["data"]["valid"] == false, "unexpected response field");
 
-    let (status, body) = call(
+    let (status, _body) = call(
         app,
         "POST",
         "/auth/password-reset/confirm",
@@ -539,11 +556,7 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
         json!({"email":email,"code":"12345678","new_password":"ChangedStatus-Aa1!"}),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "reset confirm body: {body}"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "reset confirm body");
 
     let used_at: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT used_at FROM password_reset_tokens WHERE id = $1")
@@ -572,13 +585,17 @@ async fn non_active_recovery_proofs_do_not_issue_or_mutate_credentials() {
 
 #[tokio::test]
 async fn user_status_change_does_not_affect_another_user() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(8).await
+    else {
         eprintln!("skipping users.status test: DATABASE_URL is unset or unavailable");
         return;
     };
     let (user_a, email_a, password_a) = insert_user(&pool, "active", true).await;
     let (user_b, email_b, password_b) = insert_user(&pool, "active", true).await;
-    let app = test_app(&pool, test_config());
+    let app = test_app(&runtime_pool, test_config());
     let (status, _, a) = login(&app, &email_a, &password_a).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, b) = login(&app, &email_b, &password_b).await;
@@ -592,7 +609,7 @@ async fn user_status_change_does_not_affect_another_user() {
         .expect("deactivate user A");
 
     let a = a.expect("user A login artifacts");
-    let (status, body) = call(
+    let (status, _body) = call(
         app.clone(),
         "GET",
         "/auth/me",
@@ -600,9 +617,9 @@ async fn user_status_change_does_not_affect_another_user() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "user A /me body: {body}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "user A /me body");
 
-    let (status, body) = call(
+    let (status, _body) = call(
         app.clone(),
         "GET",
         "/auth/me",
@@ -610,11 +627,11 @@ async fn user_status_change_does_not_affect_another_user() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "user B /me body: {body}");
-    let (status, body, _) = login(&app, &email_b, &password_b).await;
-    assert_eq!(status, StatusCode::OK, "user B relogin body: {body}");
+    assert_eq!(status, StatusCode::OK, "user B /me body");
+    let (status, _body, _) = login(&app, &email_b, &password_b).await;
+    assert_eq!(status, StatusCode::OK, "user B relogin body");
 
-    let (status, body) = call(
+    let (status, _body) = call(
         app,
         "POST",
         "/auth/refresh",
@@ -622,7 +639,7 @@ async fn user_status_change_does_not_affect_another_user() {
         json!({"refresh_token":b.refresh_token}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "user B refresh body: {body}");
+    assert_eq!(status, StatusCode::OK, "user B refresh body");
 
     cleanup_user(&pool, user_a).await;
     cleanup_user(&pool, user_b).await;
@@ -630,23 +647,27 @@ async fn user_status_change_does_not_affect_another_user() {
 
 #[tokio::test]
 async fn non_active_logout_and_session_revocation_remain_cleanup_only() {
-    let Some(pool) = try_pool().await else {
+    let Some(TestPools {
+        setup: pool,
+        runtime: runtime_pool,
+    }) = try_pools(8).await
+    else {
         eprintln!("skipping users.status test: DATABASE_URL is unset or unavailable");
         return;
     };
     let config = test_config();
     let jwt_secret = config.jwt_access_secret.clone();
     let (user_id, email, password) = insert_user(&pool, "active", true).await;
-    let app = test_app(&pool, config);
-    let (status, body, artifacts) = login(&app, &email, &password).await;
-    assert_eq!(status, StatusCode::OK, "login body: {body}");
+    let app = test_app(&runtime_pool, config);
+    let (status, _body, artifacts) = login(&app, &email, &password).await;
+    assert_eq!(status, StatusCode::OK, "login body");
     let artifacts = artifacts.expect("login artifacts");
-    let revoke_target = sessions::repository::create_session(&pool, user_id, None, None)
+    let revoke_target = sessions::repository::create_session(&runtime_pool, user_id, None, None)
         .await
         .expect("create revocation target");
     let raw_cleanup_refresh = api::common::tokens::generate_refresh_token();
     let cleanup_refresh = refresh_tokens::repository::create_refresh_token(
-        &pool,
+        &runtime_pool,
         revoke_target.id,
         &hash_refresh_token(&raw_cleanup_refresh),
         revoke_target.id,
@@ -672,10 +693,10 @@ async fn non_active_logout_and_session_revocation_remain_cleanup_only() {
         Value::Null,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "revocation body: {body}");
-    assert_eq!(body["data"]["revoked"], true);
+    assert_eq!(status, StatusCode::OK, "revocation body");
+    assert!(body["data"]["revoked"] == true, "unexpected response field");
 
-    let (status, body) = call(
+    let (status, _body) = call(
         app,
         "POST",
         "/auth/logout",
@@ -683,7 +704,7 @@ async fn non_active_logout_and_session_revocation_remain_cleanup_only() {
         json!({"refresh_token":raw_cleanup_refresh}),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "logout body: {body}");
+    assert_eq!(status, StatusCode::OK, "logout body");
     let revoked: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT revoked_at FROM refresh_tokens WHERE id = $1")
             .bind(cleanup_refresh.id)

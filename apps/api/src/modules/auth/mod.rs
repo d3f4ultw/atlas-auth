@@ -132,6 +132,8 @@ pub(crate) async fn refresh_handler(
         (status = 401, description = "Missing or invalid bearer token, or incorrect current password", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 403, description = "An active password-update access grant is required when 2FA is enabled", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 404, description = "User not found", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 429, description = "Too many requests", body = crate::modules::openapi::dto::ErrorResponse),
+        (status = 500, description = "Internal server error", body = crate::modules::openapi::dto::ErrorResponse),
         (status = 422, description = "Malformed request body", body = crate::modules::openapi::dto::ErrorResponse)
     )
 )]
