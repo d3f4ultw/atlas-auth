@@ -276,6 +276,29 @@ mod tests {
 
         let challenge_status = &paths["/auth/challenge/status"]["post"];
         assert!(challenge_status.get("security").is_none());
+        let challenge_status_responses = &challenge_status["responses"];
+        assert_eq!(
+            challenge_status_responses["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ChallengeStatusApiResponse"
+        );
+        assert!(challenge_status_responses["200"]["description"]
+            .as_str()
+            .expect("challenge status 200 description")
+            .contains("well-formed but unknown"));
+        for status in ["400", "413", "415", "422"] {
+            let content = challenge_status_responses[status]["content"]
+                .as_object()
+                .unwrap_or_else(|| panic!("challenge status {status} response content"));
+            assert_eq!(
+                content["text/plain"]["schema"]["type"], "string",
+                "challenge status {status} text body"
+            );
+            assert!(!content.contains_key("application/json"));
+        }
+        assert_eq!(
+            challenge_status_responses["500"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorResponse"
+        );
 
         let sensitive_start = &paths["/auth/2fa/sensitive/google/start"]["post"];
         assert!(sensitive_start["security"].as_array().is_some());
@@ -288,6 +311,75 @@ mod tests {
                         && parameter["required"] == true
                 })
             }));
+
+        let sensitive_callback = &paths["/auth/2fa/sensitive/google/callback"]["post"];
+        let bad_request_content = sensitive_callback["responses"]["400"]["content"]
+            .as_object()
+            .expect("callback 400 response content");
+        assert!(bad_request_content.contains_key("application/json"));
+        assert!(bad_request_content.contains_key("text/plain"));
+        assert_eq!(
+            bad_request_content["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorResponse"
+        );
+        assert_eq!(
+            bad_request_content["text/plain"]["schema"]["type"],
+            "string"
+        );
+        for status in ["413", "415", "422"] {
+            let content = sensitive_callback["responses"][status]["content"]
+                .as_object()
+                .unwrap_or_else(|| panic!("callback {status} response content"));
+            assert_eq!(
+                content["text/plain"]["schema"]["type"], "string",
+                "callback {status}"
+            );
+        }
+
+        for (path, verify_route) in [
+            ("/auth/registration-continuation/status", false),
+            ("/auth/registration-continuation/verify", true),
+            ("/auth/registration-continuation/resend", false),
+        ] {
+            let responses = &paths[path]["post"]["responses"];
+            for status in ["400", "413", "415", "422"] {
+                let content = responses[status]["content"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("registration continuation {path} {status} content"));
+                assert_eq!(
+                    content["text/plain"]["schema"]["type"], "string",
+                    "registration continuation {path} {status} text body"
+                );
+                assert_eq!(
+                    content.contains_key("application/json"),
+                    status == "400" && verify_route,
+                    "registration continuation {path} {status} JSON body presence"
+                );
+            }
+
+            if verify_route {
+                assert_eq!(
+                    responses["400"]["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ErrorResponse"
+                );
+
+                let unauthorized = &responses["401"];
+                assert_eq!(
+                    unauthorized["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ErrorResponse"
+                );
+                let description = unauthorized["description"]
+                    .as_str()
+                    .expect("registration continuation verify 401 description");
+                assert!(description.contains("Email verification succeeded"));
+                assert!(description.contains("no session was issued"));
+                assert!(description.contains(
+                    "This can happen when a privileged account lacks current local-password proof"
+                ));
+                assert!(description.contains("Log in separately"));
+                assert!(description.contains("do not resend the verification code"));
+            }
+        }
 
         let challenge_data = &spec["components"]["schemas"]["ChallengeStatusData"];
         let challenge_properties = challenge_data["properties"]

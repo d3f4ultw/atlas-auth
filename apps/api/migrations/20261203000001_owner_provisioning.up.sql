@@ -135,6 +135,7 @@ DECLARE
     google_usable BOOLEAN := FALSE;
     event_id UUID;
     violated_constraint TEXT;
+    winning_correlation_id UUID;
 BEGIN
     IF candidate_id IS NULL OR operation_id IS NULL
         OR candidate_id = '00000000-0000-0000-0000-000000000000'::UUID
@@ -194,6 +195,15 @@ BEGIN
     EXCEPTION WHEN unique_violation THEN
         GET STACKED DIAGNOSTICS violated_constraint = CONSTRAINT_NAME;
         IF violated_constraint IN ('owner_assignment_pkey', 'owner_assignment_user_id_key') THEN
+            SELECT audit.correlation_id
+            INTO winning_correlation_id
+            FROM public.owner_assignment AS assignment
+            JOIN public.administrative_audit_events AS audit
+                ON audit.event_id = assignment.audit_event_id
+            WHERE assignment.singleton = TRUE;
+            IF winning_correlation_id = operation_id THEN
+                RAISE EXCEPTION 'correlation already committed' USING ERRCODE = 'P1003';
+            END IF;
             RAISE EXCEPTION 'owner already provisioned' USING ERRCODE = 'P1002';
         END IF;
         RAISE;

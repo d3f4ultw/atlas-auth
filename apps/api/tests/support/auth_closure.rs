@@ -79,6 +79,36 @@ fn options(key: &str, expected_db: &str, expected_user: &str) -> (PgConnectOptio
 }
 
 async fn closure_pools() -> TestPools {
+    pools_for_case(
+        "TEST_SETUP_DATABASE_NAME",
+        "aa_rbac_closure_",
+        "TEST_SETUP_DATABASE_URL",
+        "DATABASE_URL",
+    )
+    .await
+}
+
+pub async fn pools_for_case(
+    database_name_key: &str,
+    database_name_prefix: &str,
+    setup_url_key: &str,
+    runtime_url_key: &str,
+) -> TestPools {
+    closure_pools_for_env(
+        database_name_key,
+        setup_url_key,
+        runtime_url_key,
+        database_name_prefix,
+    )
+    .await
+}
+
+async fn closure_pools_for_env(
+    database_name_key: &str,
+    setup_url_key: &str,
+    runtime_url_key: &str,
+    database_name_prefix: &str,
+) -> TestPools {
     assert_eq!(
         env::var("AUTH_CLOSURE_ISOLATED").as_deref(),
         Ok("1"),
@@ -110,12 +140,15 @@ async fn closure_pools() -> TestPools {
             "ambient PostgreSQL routing or credentials are not permitted"
         );
     }
-    let database = required("TEST_SETUP_DATABASE_NAME");
+    let database = required(database_name_key);
     let setup_role = required("AUTH_CLOSURE_SETUP_ROLE");
     let owner_role = required("AUTH_CLOSURE_OWNER_ROLE");
     let runtime_role = required("AUTH_CLOSURE_RUNTIME_ROLE");
+    let database_matches_case =
+        database.starts_with(database_name_prefix) && database.len() > database_name_prefix.len();
     assert!(
         isolated_name(&database)
+            && database_matches_case
             && isolated_name(&setup_role)
             && isolated_name(&owner_role)
             && isolated_name(&runtime_role),
@@ -125,10 +158,9 @@ async fn closure_pools() -> TestPools {
         setup_role != owner_role && setup_role != runtime_role && owner_role != runtime_role,
         "isolated roles must differ"
     );
-    let (setup_options, setup_host, setup_port) =
-        options("TEST_SETUP_DATABASE_URL", &database, &setup_role);
+    let (setup_options, setup_host, setup_port) = options(setup_url_key, &database, &setup_role);
     let (runtime_options, runtime_host, runtime_port) =
-        options("DATABASE_URL", &database, &runtime_role);
+        options(runtime_url_key, &database, &runtime_role);
     assert!(
         setup_host == runtime_host && setup_port == runtime_port,
         "isolated test endpoints differ"

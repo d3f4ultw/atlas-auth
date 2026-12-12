@@ -1378,9 +1378,11 @@ pub(crate) mod tests {
         }
     }
 
-    async fn isolated_named_runtime_pool(application_name: &str) -> sqlx::PgPool {
-        let database_url =
-            std::env::var("DATABASE_URL").expect("the isolated runtime database URL is required");
+    async fn isolated_named_runtime_pool(
+        database_url: &str,
+        expected_database: &str,
+        application_name: &str,
+    ) -> sqlx::PgPool {
         let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
             .unwrap_or_else(|_| panic!("the isolated runtime database URL is invalid"));
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1400,11 +1402,7 @@ pub(crate) mod tests {
         .fetch_one(&pool)
         .await
         .expect("identify the named isolated runtime connection");
-        assert_eq!(
-            identity.0,
-            std::env::var("TEST_SETUP_DATABASE_NAME")
-                .expect("the isolated setup database name is required")
-        );
+        assert_eq!(identity.0, expected_database);
         assert_eq!(
             identity.1,
             std::env::var("AUTH_CLOSURE_RUNTIME_ROLE")
@@ -1413,6 +1411,41 @@ pub(crate) mod tests {
         assert_eq!(identity.1, identity.2);
         assert_eq!(identity.3, application_name);
         pool
+    }
+
+    const PRIVILEGED_ROLE_DATABASE_NAME_ENV: &str = "OAUTH_PRIVILEGED_ROLE_TEST_DATABASE_NAME";
+    const PRIVILEGED_ROLE_SETUP_URL_ENV: &str = "OAUTH_PRIVILEGED_ROLE_TEST_SETUP_DATABASE_URL";
+    const PRIVILEGED_ROLE_RUNTIME_URL_ENV: &str = "OAUTH_PRIVILEGED_ROLE_TEST_RUNTIME_DATABASE_URL";
+    const PRIVILEGED_ROLE_DATABASE_PREFIX: &str = "aa_rbac_closure_oauth_privileged_role_test_";
+    const OWNER_CALLBACK_DATABASE_NAME_ENV: &str = "OAUTH_OWNER_CALLBACK_RACE_DATABASE_NAME";
+    const OWNER_CALLBACK_SETUP_URL_ENV: &str = "OAUTH_OWNER_CALLBACK_RACE_SETUP_DATABASE_URL";
+    const OWNER_CALLBACK_RUNTIME_URL_ENV: &str = "OAUTH_OWNER_CALLBACK_RACE_RUNTIME_DATABASE_URL";
+    const OWNER_CALLBACK_DATABASE_PREFIX: &str = "aa_rbac_closure_oauth_owner_callback_race_";
+
+    #[test]
+    fn oauth_owner_cases_require_disjoint_task_database_prefixes() {
+        assert!(PRIVILEGED_ROLE_DATABASE_PREFIX.starts_with("aa_rbac_closure_"));
+        assert!(OWNER_CALLBACK_DATABASE_PREFIX.starts_with("aa_rbac_closure_"));
+        assert!(!PRIVILEGED_ROLE_DATABASE_PREFIX.starts_with(OWNER_CALLBACK_DATABASE_PREFIX));
+        assert!(!OWNER_CALLBACK_DATABASE_PREFIX.starts_with(PRIVILEGED_ROLE_DATABASE_PREFIX));
+    }
+
+    async fn isolated_oauth_owner_test_pools(
+        database_name_key: &str,
+        database_name_prefix: &str,
+        setup_url_key: &str,
+        runtime_url_key: &str,
+    ) -> (String, auth_closure::TestPools) {
+        let database_name = std::env::var(database_name_key)
+            .unwrap_or_else(|_| panic!("the case-specific isolated database name is required"));
+        let pools = auth_closure::pools_for_case(
+            database_name_key,
+            database_name_prefix,
+            setup_url_key,
+            runtime_url_key,
+        )
+        .await;
+        (database_name, pools)
     }
 
     async fn runtime_backend_pid(pool: &sqlx::PgPool) -> i32 {
@@ -2715,9 +2748,13 @@ pub(crate) mod tests {
             Ok("1"),
             "this test requires the isolated RBAC database"
         );
-        let pools = auth_closure::try_pools(8)
-            .await
-            .expect("isolated setup and runtime databases are required");
+        let (_, pools) = isolated_oauth_owner_test_pools(
+            PRIVILEGED_ROLE_DATABASE_NAME_ENV,
+            PRIVILEGED_ROLE_DATABASE_PREFIX,
+            PRIVILEGED_ROLE_SETUP_URL_ENV,
+            PRIVILEGED_ROLE_RUNTIME_URL_ENV,
+        )
+        .await;
         let subject = format!("oauth-assurance-sub-{}", Uuid::new_v4());
         let email = format!("oauth-assurance-{}@example.test", Uuid::new_v4());
         let info = GoogleUserInfo {
@@ -3632,9 +3669,13 @@ pub(crate) mod tests {
             Ok("1"),
             "this test requires explicit isolated test consent"
         );
-        let pools = auth_closure::try_pools(8)
-            .await
-            .expect("isolated setup and runtime databases are required");
+        let (database_name, pools) = isolated_oauth_owner_test_pools(
+            OWNER_CALLBACK_DATABASE_NAME_ENV,
+            OWNER_CALLBACK_DATABASE_PREFIX,
+            OWNER_CALLBACK_SETUP_URL_ENV,
+            OWNER_CALLBACK_RUNTIME_URL_ENV,
+        )
+        .await;
 
         tokio::time::timeout(std::time::Duration::from_secs(90), async {
             let owner_count: i64 =
@@ -3644,8 +3685,20 @@ pub(crate) mod tests {
                     .expect("verify the isolated database has no pre-existing Owner");
             assert_eq!(owner_count, 0, "the test needs a fresh Owner singleton");
 
-            let callback_pool = isolated_named_runtime_pool("aa_google_role_callback").await;
-            let promotion_pool = isolated_named_runtime_pool("aa_google_role_promotion").await;
+            let runtime_database_url = std::env::var(OWNER_CALLBACK_RUNTIME_URL_ENV)
+                .expect("the case-specific isolated runtime URL is required");
+            let callback_pool = isolated_named_runtime_pool(
+                &runtime_database_url,
+                &database_name,
+                "aa_google_role_callback",
+            )
+            .await;
+            let promotion_pool = isolated_named_runtime_pool(
+                &runtime_database_url,
+                &database_name,
+                "aa_google_role_promotion",
+            )
+            .await;
             let callback_backend_pid = runtime_backend_pid(&callback_pool).await;
             let promotion_backend_pid = runtime_backend_pid(&promotion_pool).await;
             assert_ne!(callback_backend_pid, promotion_backend_pid);

@@ -1674,26 +1674,174 @@ pub async fn verify_challenge(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<LoginResponse> {
-    let (user, authentication) =
-        verify_login_challenge_proof(state, challenge_id, code, ip, ua).await?;
-    crate::modules::auth::service::issue_session_and_tokens(
+    let proof = verify_login_challenge_proof(state, challenge_id, code, ip, ua).await?;
+    complete_login_challenge(state, proof, ip, ua).await
+}
+
+struct PendingLoginChallengeProof {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    user: users::repository::UserRow,
+    authentication: VerifiedAuthentication,
+    challenge_id: Uuid,
+    recovery_code_id: Option<Uuid>,
+}
+
+async fn complete_login_challenge(
+    state: &AppState,
+    mut proof: PendingLoginChallengeProof,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<LoginResponse> {
+    let challenge_id = proof.challenge_id;
+    let recovery_code_id = proof.recovery_code_id;
+    let user_id = proof.user.id;
+    let issuance = crate::modules::auth::service::issue_session_and_tokens_in_transaction(
         state,
-        &user,
-        Some(authentication),
+        &mut proof.tx,
+        &proof.user,
+        Some(proof.authentication),
         ip,
         ua,
     )
-    .await
+    .await;
+
+    let response = match issuance {
+        Ok(response) => response,
+        Err(error @ AppError::Authentication(_)) => {
+            match repository::mark_challenge_used(&mut *proof.tx, challenge_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(rollback_login_challenge_transaction(
+                        proof.tx,
+                        AppError::Validation("challenge locked or already used".into()),
+                    )
+                    .await);
+                }
+                Err(mark_error) => {
+                    return Err(rollback_login_challenge_transaction(proof.tx, mark_error).await);
+                }
+            }
+            proof.tx.commit().await?;
+            emit_login_challenge_success(state, user_id, challenge_id, false, ip, ua).await;
+            return Err(error);
+        }
+        Err(error) => {
+            let error = rollback_login_challenge_transaction(proof.tx, error).await;
+            emit_login_challenge_success(state, user_id, challenge_id, false, ip, ua).await;
+            return Err(error);
+        }
+    };
+
+    if let Some(recovery_code_id) = recovery_code_id {
+        let consumed = repository::consume_recovery_code(
+            &mut *proof.tx,
+            recovery_code_id,
+            ip.unwrap_or("0.0.0.0"),
+        )
+        .await;
+        match consumed {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(rollback_login_challenge_transaction(
+                    proof.tx,
+                    AppError::Authentication("invalid credentials".into()),
+                )
+                .await);
+            }
+            Err(error) => {
+                return Err(rollback_login_challenge_transaction(proof.tx, error).await);
+            }
+        }
+    }
+    match repository::mark_challenge_used(&mut *proof.tx, challenge_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(rollback_login_challenge_transaction(
+                proof.tx,
+                AppError::Validation("challenge locked or already used".into()),
+            )
+            .await);
+        }
+        Err(error) => {
+            return Err(rollback_login_challenge_transaction(proof.tx, error).await);
+        }
+    }
+    proof.tx.commit().await?;
+
+    if recovery_code_id.is_some() {
+        if let Err(_e) = security_events::repository::create_security_event(
+            &state.db,
+            Some(user_id),
+            None,
+            "auth.2fa.recovery_code_used",
+            ip,
+            ua,
+            json!({ "ip_address": ip, "user_agent": ua, "challenge_id": challenge_id.to_string() }),
+        )
+        .await
+        {
+            tracing::warn!("failed to write security event (auth.2fa.recovery_code_used)");
+        }
+    }
+    emit_login_challenge_success(
+        state,
+        user_id,
+        challenge_id,
+        recovery_code_id.is_some(),
+        ip,
+        ua,
+    )
+    .await;
+
+    Ok(response)
 }
 
-/// Verify and consume one login challenge before issuing its new session
-pub(crate) async fn verify_login_challenge_proof(
+async fn rollback_login_challenge_transaction(
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    error: AppError,
+) -> AppError {
+    if let Err(rollback_error) = tx.rollback().await {
+        tracing::warn!("failed to roll back login challenge issuance: {rollback_error}");
+    }
+    error
+}
+
+async fn emit_login_challenge_success(
+    state: &AppState,
+    user_id: Uuid,
+    challenge_id: Uuid,
+    recovery_code_used: bool,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) {
+    if let Err(_e) = security_events::repository::create_security_event(
+        &state.db,
+        Some(user_id),
+        None,
+        "auth.2fa.challenge_success",
+        ip,
+        ua,
+        json!({
+            "ip_address": ip,
+            "user_agent": ua,
+            "challenge_id": challenge_id.to_string(),
+            "recovery_code_used": recovery_code_used,
+        }),
+    )
+    .await
+    {
+        tracing::warn!("failed to write security event (auth.2fa.challenge_success)");
+    }
+}
+
+/// Verify a login challenge while holding its transaction open for session issuance
+async fn verify_login_challenge_proof(
     state: &AppState,
     challenge_id: Uuid,
     code: &str,
     ip: Option<&str>,
     ua: Option<&str>,
-) -> AppResult<(users::repository::UserRow, VerifiedAuthentication)> {
+) -> AppResult<PendingLoginChallengeProof> {
     // Cheap pre-check without locking: reject expired, used, or already-locked
     // challenges immediately so we avoid starting a transaction for obvious cases.
     let challenge = repository::find_valid_challenge(&state.db, challenge_id)
@@ -1782,21 +1930,18 @@ pub(crate) async fn verify_login_challenge_proof(
         .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
     let totp_verified_at = totp_valid.then(Utc::now);
 
-    let recovery_used = if totp_valid {
-        false
+    let recovery_code_id = if totp_valid {
+        None
     } else {
         let code_hash = hash_recovery_code(code);
-        let row =
-            repository::find_usable_recovery_code(&mut *tx, challenge.user_id, &code_hash).await?;
+        let recovery_row = repository::find_usable_recovery_code_for_update(
+            &mut *tx,
+            challenge.user_id,
+            &code_hash,
+        )
+        .await?;
 
-        let recovery_consumed = if let Some(recovery_row) = row {
-            repository::consume_recovery_code(&mut *tx, recovery_row.id, ip.unwrap_or("0.0.0.0"))
-                .await?
-        } else {
-            false
-        };
-
-        if !recovery_consumed {
+        if recovery_row.is_none() {
             // ── Volatile cross-challenge guard: check/increment before ──
             // any persistent counter mutation. Exhaustion aborts the
             // transaction without consuming the challenge or incrementing
@@ -1834,15 +1979,10 @@ pub(crate) async fn verify_login_challenge_proof(
             return Err(AppError::Validation("invalid TOTP or recovery code".into()));
         }
 
-        repository::mark_challenge_used(&mut *tx, challenge_id).await?;
-        true
+        recovery_row.map(|row| row.id)
     };
 
-    if !recovery_used {
-        repository::mark_challenge_used(&mut *tx, challenge_id).await?;
-    }
-
-    let factor = if recovery_used {
+    let factor = if recovery_code_id.is_some() {
         VerifiedSecondFactor::RecoveryCode
     } else {
         VerifiedSecondFactor::Totp
@@ -1855,50 +1995,16 @@ pub(crate) async fn verify_login_challenge_proof(
         locked_user.administrative_security_epoch,
     );
 
-    tx.commit().await?;
-
-    // Emit audit events only after the challenge transaction commits. The
-    // transaction locks the user row; inserting through the pool before the
-    // commit would make the FK check wait on that same row and deadlock.
-    if recovery_used {
-        if let Err(_e) = security_events::repository::create_security_event(
-            &state.db,
-            Some(challenge.user_id),
-            None,
-            "auth.2fa.recovery_code_used",
-            ip,
-            ua,
-            json!({ "ip_address": ip, "user_agent": ua, "challenge_id": challenge.id.to_string() }),
-        )
-        .await
-        {
-            tracing::warn!("failed to write security event (auth.2fa.recovery_code_used)");
-        }
-    }
-
-    if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
-        Some(challenge.user_id),
-        None,
-        "auth.2fa.challenge_success",
-        ip,
-        ua,
-        json!({
-            "ip_address": ip,
-            "user_agent": ua,
-            "challenge_id": challenge.id.to_string(),
-            "recovery_code_used": recovery_used,
-        }),
-    )
-    .await
-    {
-        tracing::warn!("failed to write security event (auth.2fa.challenge_success)");
-    }
-
     // ── Successful proof clears volatile challenge-attempt state ────────
     state.rate_limiter.clear_key(&challenge_attempt_key);
 
-    Ok((locked_user, authentication))
+    Ok(PendingLoginChallengeProof {
+        tx,
+        user: locked_user,
+        authentication,
+        challenge_id,
+        recovery_code_id,
+    })
 }
 
 /// Create a login challenge with unknown primary authentication evidence

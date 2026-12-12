@@ -148,10 +148,12 @@ async fn sensitive_google_start_handler(
     ),
     responses(
         (status = 200, description = "Google identity reauthenticated; access-grant handoff returned", body = crate::modules::openapi::dto::SensitiveGoogleReauthCallbackApiResponse),
-        (status = 400, description = "The callback, transaction, or Google identity was rejected", body = ErrorResponse),
+        (status = 400, description = "Malformed JSON body (text/plain) or callback, transaction, or Google identity rejection (application/json)", content((ErrorResponse = "application/json"), (String = "text/plain"))),
         (status = 401, description = "Missing or invalid bearer token", body = ErrorResponse),
         (status = 403, description = "This account cannot use sensitive Google reauthentication", body = ErrorResponse),
-        (status = 422, description = "Malformed request body", body = ErrorResponse),
+        (status = 413, description = "Request body exceeds the JSON extractor limit", body = String, content_type = "text/plain"),
+        (status = 415, description = "Missing or unsupported application/json Content-Type", body = String, content_type = "text/plain"),
+        (status = 422, description = "Valid JSON could not be deserialized, including a missing transaction_id", body = String, content_type = "text/plain"),
         (status = 429, description = "Too many requests", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
@@ -323,4 +325,127 @@ async fn capabilities_handler(
             google_oauth_enabled: state.config.google_oauth_enabled,
         },
     )))
+}
+
+#[cfg(test)]
+mod sensitive_google_callback_http_tests {
+    use std::net::SocketAddr;
+
+    use axum::{
+        body::{to_bytes, Body},
+        extract::ConnectInfo,
+        http::{header::CONTENT_TYPE, HeaderValue, Request, StatusCode},
+        response::Response,
+        Router,
+    };
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    use crate::{common::email::DynEmailSender, config::AppConfig, AppState};
+
+    const CALLBACK_PATH: &str = "/auth/2fa/sensitive/google/callback";
+
+    fn callback_test_app() -> Router {
+        let pool = PgPoolOptions::new()
+            .min_connections(0)
+            .connect_lazy("postgres://test:test@127.0.0.1/oauth_rejection_tests")
+            .expect("valid lazy test database URL");
+        let state = AppState::new(
+            AppConfig::default(),
+            pool,
+            None,
+            reqwest::Client::new(),
+            DynEmailSender::Disabled,
+        );
+
+        crate::build_app(state)
+    }
+
+    fn callback_request(
+        body: impl Into<Body>,
+        content_type: Option<&'static str>,
+    ) -> Request<Body> {
+        let mut request = Request::post(CALLBACK_PATH)
+            .body(body.into())
+            .expect("valid callback request");
+        if let Some(content_type) = content_type {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        }
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41_000))));
+        request
+    }
+
+    async fn assert_plain_text_rejection(response: Response, status: StatusCode) {
+        assert_eq!(response.status(), status);
+        let media_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next());
+        assert_eq!(media_type, Some("text/plain"));
+
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("extractor rejection body is readable");
+        assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn callback_json_extractor_rejections_are_plain_text_http_responses() {
+        let app = callback_test_app();
+
+        let missing_transaction_id = app
+            .clone()
+            .oneshot(callback_request(
+                Body::from(r#"{"code":"synthetic","state":"synthetic"}"#),
+                Some("application/json"),
+            ))
+            .await
+            .expect("callback request completes");
+        assert_plain_text_rejection(missing_transaction_id, StatusCode::UNPROCESSABLE_ENTITY).await;
+
+        let missing_content_type = app
+            .clone()
+            .oneshot(callback_request(
+                Body::from(r#"{"transaction_id":"00000000-0000-0000-0000-000000000001"}"#),
+                None,
+            ))
+            .await
+            .expect("callback request completes");
+        assert_plain_text_rejection(missing_content_type, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+
+        let unsupported_content_type = app
+            .clone()
+            .oneshot(callback_request(
+                Body::from(r#"{"transaction_id":"00000000-0000-0000-0000-000000000001"}"#),
+                Some("text/plain"),
+            ))
+            .await
+            .expect("callback request completes");
+        assert_plain_text_rejection(unsupported_content_type, StatusCode::UNSUPPORTED_MEDIA_TYPE)
+            .await;
+
+        let malformed_json = app
+            .clone()
+            .oneshot(callback_request(
+                Body::from(r#"{"transaction_id":"#),
+                Some("application/json"),
+            ))
+            .await
+            .expect("callback request completes");
+        assert_plain_text_rejection(malformed_json, StatusCode::BAD_REQUEST).await;
+
+        let oversized_body = app
+            .oneshot(callback_request(
+                Body::from(vec![b' '; 1024 * 1024 + 1]),
+                Some("application/json"),
+            ))
+            .await
+            .expect("callback request completes");
+        assert_plain_text_rejection(oversized_body, StatusCode::PAYLOAD_TOO_LARGE).await;
+    }
 }

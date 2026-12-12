@@ -146,6 +146,24 @@ if (mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare
   ]) {
     requiredValue(deployment, key, `development deployment setting ${key}`)
   }
+  const authPassword = requiredValue(deployment, 'DEV_AUTH_POSTGRES_PASSWORD', 'Auth PostgreSQL bootstrap password')
+  const runtimePassword = requiredValue(deployment, 'DEV_AUTH_RUNTIME_PASSWORD', 'Auth PostgreSQL runtime password')
+  for (const [key, password] of [
+    ['DEV_AUTH_POSTGRES_PASSWORD', authPassword],
+    ['DEV_AUTH_RUNTIME_PASSWORD', runtimePassword],
+  ]) {
+    if (password && !/^[A-Za-z0-9._~-]+$/.test(password)) {
+      errors.push(`${key} must contain only ASCII letters, digits, and -._~`)
+    }
+  }
+  for (const key of ['DEV_AUTH_POSTGRES_USER', 'DEV_AUTH_POSTGRES_DB']) {
+    if (deployment[key] && !/^[A-Za-z0-9._~-]+$/.test(deployment[key])) {
+      errors.push(`${key} must contain only ASCII letters, digits, and -._~`)
+    }
+  }
+  if (authPassword && runtimePassword && authPassword === runtimePassword) {
+    errors.push('DEV_AUTH_RUNTIME_PASSWORD must differ from DEV_AUTH_POSTGRES_PASSWORD')
+  }
   validateDevelopmentPorts(deployment)
 }
 
@@ -384,8 +402,9 @@ function applyComposeOverrides(web, api, deployment) {
   if (deployment.DEV_WEB_POSTGRES_USER && deployment.DEV_WEB_POSTGRES_PASSWORD && deployment.DEV_WEB_POSTGRES_DB) {
     web.NUXT_WEB_DB_URL = `postgresql://${deployment.DEV_WEB_POSTGRES_USER}:${deployment.DEV_WEB_POSTGRES_PASSWORD}@web-postgres-dev:5432/${deployment.DEV_WEB_POSTGRES_DB}`
   }
-  if (deployment.DEV_AUTH_POSTGRES_USER && deployment.DEV_AUTH_POSTGRES_PASSWORD && deployment.DEV_AUTH_POSTGRES_DB) {
-    api.DATABASE_URL = `postgresql://${deployment.DEV_AUTH_POSTGRES_USER}:${deployment.DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${deployment.DEV_AUTH_POSTGRES_DB}`
+  if (deployment.DEV_AUTH_RUNTIME_PASSWORD) {
+    const authDatabase = deployment.DEV_AUTH_POSTGRES_DB || 'atlas_auth_dev'
+    api.DATABASE_URL = `postgresql://atlas_auth_compose_runtime:${deployment.DEV_AUTH_RUNTIME_PASSWORD}@auth-postgres-dev:5432/${authDatabase}?options=-c%20search_path%3Dpublic`
   }
 }
 
@@ -395,6 +414,11 @@ function validateDatabaseTarget(url, label, mode, serviceName) {
   const container = mode === 'local-container' || mode === 'local-https' || mode === 'cloudflare-qa'
   if (container && host !== serviceName) {
     errors.push(`${label} must use the development service ${serviceName} in container mode`)
+  }
+  if (container && serviceName === 'auth-postgres-dev'
+      && (url.searchParams.getAll('options').length !== 1
+          || url.searchParams.get('options') !== '-c search_path=public')) {
+    errors.push(`${label} must use the public schema search path in container mode`)
   }
   if (!container && (host === 'auth-postgres-dev' || host === 'web-postgres-dev')) {
     errors.push(`${label} uses container-only database DNS in a native mode`)

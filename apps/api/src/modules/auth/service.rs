@@ -186,17 +186,34 @@ pub(crate) async fn issue_session_and_tokens(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<LoginResponse> {
+    let mut tx = state.db.begin().await?;
+    let response =
+        issue_session_and_tokens_in_transaction(state, &mut tx, user, authentication, ip, ua)
+            .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+/// Create a session in the caller's transaction so authentication proof and
+/// session state can commit or roll back together.
+pub(crate) async fn issue_session_and_tokens_in_transaction(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &users::repository::UserRow,
+    authentication: Option<VerifiedAuthentication>,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<LoginResponse> {
     // Re-read and lock the account in the same transaction as session and
     // refresh-token creation. The caller's earlier lookup is not sufficient
     // because users.status may have changed in the meantime.
-    let mut tx = state.db.begin().await?;
-    let current_user = users::repository::find_user_by_id_for_update(&mut *tx, user.id)
+    let current_user = users::repository::find_user_by_id_for_update(&mut **tx, user.id)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
     authz::require_authentication_eligibility(&current_user)?;
 
     let effective_role =
-        crate::modules::rbac::repository::find_effective_role(&mut *tx, current_user.id)
+        crate::modules::rbac::repository::find_effective_role(&mut **tx, current_user.id)
             .await?
             .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
     if matches!(
@@ -213,14 +230,14 @@ pub(crate) async fn issue_session_and_tokens(
         return Err(AppError::Authentication("invalid credentials".into()));
     }
 
-    let session = sessions::repository::create_session(&mut *tx, current_user.id, ua, ip).await?;
+    let session = sessions::repository::create_session(&mut **tx, current_user.id, ua, ip).await?;
 
     if let Some(authentication) = authentication.filter(|authentication| {
         authentication
             .matches_current_account(current_user.id, current_user.administrative_security_epoch)
     }) {
         sessions::repository::record_authentication(
-            &mut *tx,
+            &mut **tx,
             session.id,
             current_user.id,
             authentication.primary.map(|proof| proof.method.as_str()),
@@ -240,7 +257,7 @@ pub(crate) async fn issue_session_and_tokens(
     let token_hash = tokens::hash_refresh_token(&raw_refresh);
     let token_family_id = session.id;
     let _ = refresh_tokens::repository::create_refresh_token(
-        &mut *tx,
+        &mut **tx,
         session.id,
         &token_hash,
         token_family_id,
@@ -260,8 +277,6 @@ pub(crate) async fn issue_session_and_tokens(
         expires_at: session.expires_at,
         created_at: session.created_at,
     };
-
-    tx.commit().await?;
 
     Ok(LoginResponse {
         user: user_resp,

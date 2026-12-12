@@ -1,0 +1,423 @@
+#!/bin/sh
+set -eu
+
+rm -f /tmp/atlas-auth-ready
+
+export LC_ALL=C
+for component in "$PGUSER" "$PGDATABASE" "$PGPASSWORD" "$DEV_AUTH_RUNTIME_PASSWORD"; do
+  case "$component" in
+    ''|*[!A-Za-z0-9._~-]*)
+      echo 'Compose PostgreSQL usernames, database names, and passwords must use only ASCII letters, digits, and -._~' >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "$PGPASSWORD" = "$DEV_AUTH_RUNTIME_PASSWORD" ]; then
+  echo 'The AuthServer runtime password must differ from the PostgreSQL bootstrap password' >&2
+  exit 1
+fi
+
+case "${1:-}" in
+  prepare)
+    legacy_manifest=''
+    legacy_count=0
+    for migration in /workspace/apps/api/migrations/*.up.sql; do
+      migration_name=${migration##*/}
+      migration_version=${migration_name%%_*}
+      case "$migration_version" in
+        ''|*[!0-9]*) echo 'Invalid API migration filename' >&2; exit 1 ;;
+      esac
+      if [ "${#migration_version}" -ne 14 ]; then
+        echo 'Invalid API migration version' >&2
+        exit 1
+      fi
+      if [ "$migration_version" -le 20260923000001 ]; then
+        migration_hash=$(sha384sum "$migration")
+        migration_hash=${migration_hash%% *}
+        legacy_manifest="${legacy_manifest}${legacy_manifest:+,}${migration_version}:${migration_hash}"
+        legacy_count=$((legacy_count + 1))
+      fi
+    done
+    if [ "$legacy_count" -ne 22 ]; then
+      echo 'The canonical legacy migration inventory is unavailable' >&2
+      exit 1
+    fi
+    export ATLAS_COMPOSE_LEGACY_MANIFEST="$legacy_manifest"
+    PGOPTIONS="-c atlas.compose_runtime_password=$DEV_AUTH_RUNTIME_PASSWORD" \
+      psql --no-psqlrc --set ON_ERROR_STOP=1 <<'SQL'
+\getenv legacy_manifest ATLAS_COMPOSE_LEGACY_MANIFEST
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SELECT pg_catalog.pg_advisory_xact_lock(819615234771);
+SELECT pg_catalog.set_config('atlas.compose_legacy_manifest', :'legacy_manifest', true) AS ignored \gset
+DO $roles$
+DECLARE
+    role_name TEXT;
+    owner_oid OID;
+    migrator_oid OID;
+    runtime_oid OID;
+    provisioner_oid OID;
+    schema_owner OID;
+    bootstrap_oid OID;
+    extension_oid OID;
+    expected_tables TEXT[] := ARRAY[
+        '_sqlx_migrations', 'auth_challenges', 'email_change_tokens',
+        'email_outbox', 'email_verification_tokens', 'oauth_accounts',
+        'oauth_states', 'password_reset_cycles', 'password_reset_delivery_reservations',
+        'password_reset_tokens', 'recovery_codes', 'refresh_tokens',
+        'registration_work', 'security_events', 'sensitive_oidc_reauth_transactions',
+        'sensitive_reauth_challenges', 'sessions', 'two_factor_pending', 'users'
+    ];
+    object_name TEXT;
+    database_bytes BYTEA := pg_catalog.convert_to(pg_catalog.current_database(), 'UTF8');
+    checksum BIGINT := 4294967295;
+    byte_index INTEGER;
+    bit_index INTEGER;
+    legacy_catalogs_locked BOOLEAN := FALSE;
+BEGIN
+    IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user)
+        OR session_user IN ('atlas_auth_owner', 'atlas_auth_migrator',
+                            'atlas_auth_provisioner', 'atlas_auth_compose_runtime') THEN
+        RAISE EXCEPTION 'Compose database preparation requires a separate PostgreSQL bootstrap superuser';
+    END IF;
+
+    -- Match SQLx's database-specific advisory lock before inspecting migration history
+    FOR byte_index IN 0..pg_catalog.octet_length(database_bytes) - 1 LOOP
+        checksum := checksum # pg_catalog.get_byte(database_bytes, byte_index)::BIGINT;
+        FOR bit_index IN 1..8 LOOP
+            IF (checksum & 1) = 1 THEN
+                checksum := (checksum >> 1) # 3988292384::BIGINT;
+            ELSE
+                checksum := checksum >> 1;
+            END IF;
+        END LOOP;
+    END LOOP;
+    checksum := checksum # 4294967295::BIGINT;
+    PERFORM pg_catalog.pg_advisory_xact_lock(1026731422::BIGINT * checksum);
+
+    SELECT oid INTO owner_oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_owner';
+    SELECT nspowner INTO schema_owner FROM pg_catalog.pg_namespace WHERE nspname = 'public';
+    IF schema_owner IS DISTINCT FROM owner_oid AND (
+        EXISTS (SELECT 1 FROM pg_catalog.pg_class AS relation
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                WHERE ns.nspname = 'public')
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS routine
+                   JOIN pg_catalog.pg_namespace AS ns ON ns.oid = routine.pronamespace
+                   WHERE ns.nspname = 'public')
+    ) THEN
+        -- Fence concurrent role and schema DDL during the legacy transition
+        LOCK TABLE pg_catalog.pg_authid, pg_catalog.pg_auth_members, pg_catalog.pg_db_role_setting,
+            pg_catalog.pg_database,
+            pg_catalog.pg_namespace, pg_catalog.pg_class, pg_catalog.pg_attribute,
+            pg_catalog.pg_proc, pg_catalog.pg_type, pg_catalog.pg_depend,
+            pg_catalog.pg_extension, pg_catalog.pg_trigger, pg_catalog.pg_policy,
+            pg_catalog.pg_default_acl, pg_catalog.pg_index IN SHARE MODE NOWAIT;
+        legacy_catalogs_locked := TRUE;
+        IF NOT (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = session_user) THEN
+            RAISE EXCEPTION 'Compose database preparation requires a separate PostgreSQL bootstrap superuser';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM pg_catalog.pg_database
+            WHERE NOT datistemplate
+              AND datname NOT IN (pg_catalog.current_database(), 'postgres')
+        ) THEN
+            RAISE EXCEPTION 'Legacy transition requires a dedicated PostgreSQL cluster without additional user databases';
+        END IF;
+    END IF;
+
+    FOREACH role_name IN ARRAY ARRAY['atlas_auth_owner', 'atlas_auth_migrator',
+                                     'atlas_auth_dev', 'atlas_auth_provisioner'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = role_name) THEN
+            EXECUTE pg_catalog.format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role_name);
+        END IF;
+    END LOOP;
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_compose_runtime') THEN
+        BEGIN
+            EXECUTE pg_catalog.format(
+                'CREATE ROLE atlas_auth_compose_runtime LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L',
+                pg_catalog.current_setting('atlas.compose_runtime_password')
+            );
+        EXCEPTION WHEN OTHERS THEN
+            RAISE EXCEPTION 'Could not create the AuthServer runtime role';
+        END;
+    END IF;
+
+    SELECT oid INTO owner_oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_owner';
+    SELECT oid INTO migrator_oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_migrator';
+    SELECT oid INTO runtime_oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_compose_runtime';
+    SELECT oid INTO provisioner_oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_provisioner';
+    SELECT oid INTO bootstrap_oid FROM pg_catalog.pg_roles WHERE rolname = session_user;
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+        WHERE oid IN (owner_oid, migrator_oid, runtime_oid, provisioner_oid)
+          AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles
+        WHERE (oid = owner_oid AND rolcanlogin) OR (oid = runtime_oid AND NOT rolcanlogin)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_auth_members WHERE member IN (owner_oid, runtime_oid, provisioner_oid)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_auth_members AS membership
+        WHERE membership.member = migrator_oid
+          AND (membership.roleid <> owner_oid OR membership.admin_option
+               OR membership.inherit_option OR NOT membership.set_option)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_auth_members AS membership
+        JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+        WHERE membership.roleid IN (owner_oid, migrator_oid) AND NOT member.rolsuper
+          AND NOT (membership.roleid = owner_oid AND membership.member = migrator_oid
+                   AND NOT membership.admin_option AND NOT membership.inherit_option
+                   AND membership.set_option)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_auth_members AS membership
+        JOIN pg_catalog.pg_roles AS member ON member.oid = membership.member
+        WHERE membership.roleid = provisioner_oid AND NOT member.rolsuper
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_db_role_setting AS setting
+        WHERE setting.setdatabase IN (
+            0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())
+        ) AND setting.setrole IN (
+            0, bootstrap_oid, owner_oid, migrator_oid, provisioner_oid, runtime_oid,
+            (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_dev')
+        ) AND pg_catalog.cardinality(setting.setconfig) > 0
+    ) THEN
+        RAISE EXCEPTION 'Existing AuthServer roles or database defaults have incompatible attributes, memberships, or settings; inspect them before starting Compose';
+    END IF;
+
+    SELECT nspowner INTO schema_owner FROM pg_catalog.pg_namespace WHERE nspname = 'public';
+    IF schema_owner IS DISTINCT FROM owner_oid THEN
+        IF EXISTS (SELECT 1 FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace WHERE n.nspname = 'public')
+           OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc AS p JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace WHERE n.nspname = 'public') THEN
+            IF NOT legacy_catalogs_locked THEN
+                RAISE EXCEPTION 'Legacy schema state changed during preparation; retry after stopping other clients';
+            END IF;
+            IF schema_owner NOT IN (bootstrap_oid, 'pg_database_owner'::pg_catalog.regrole::OID)
+                OR (SELECT datdba FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()) <> bootstrap_oid THEN
+                RAISE EXCEPTION 'Legacy database or schema owner is incompatible';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM pg_catalog.pg_stat_activity
+                WHERE datname = pg_catalog.current_database() AND pid <> pg_catalog.pg_backend_pid()
+                  AND backend_type = 'client backend'
+            ) THEN
+                RAISE EXCEPTION 'Legacy transition requires all other database clients to be stopped';
+            END IF;
+
+            -- Lock only the known legacy application tables before validating their state
+            FOR object_name IN SELECT pg_catalog.unnest(expected_tables) ORDER BY 1 LOOP
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_class AS relation
+                    JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                    WHERE ns.nspname = 'public' AND relation.relname = object_name
+                      AND relation.relkind = 'r' AND relation.relowner = bootstrap_oid
+                      AND relation.relacl IS NULL
+                ) THEN
+                    RAISE EXCEPTION 'Legacy application table inventory or grants are incompatible';
+                END IF;
+                EXECUTE pg_catalog.format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT', object_name);
+            END LOOP;
+
+            IF (SELECT COUNT(*) FROM public._sqlx_migrations) <> 22
+                OR (SELECT COUNT(DISTINCT version) FROM public._sqlx_migrations) <> 22
+                OR EXISTS (
+                    SELECT 1 FROM public._sqlx_migrations AS applied
+                    WHERE applied.success IS DISTINCT FROM TRUE OR NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.unnest(pg_catalog.string_to_array(
+                            pg_catalog.current_setting('atlas.compose_legacy_manifest'), ','
+                        )) AS expected(item)
+                        WHERE applied.version = pg_catalog.split_part(expected.item, ':', 1)::BIGINT
+                          AND applied.checksum = pg_catalog.decode(pg_catalog.split_part(expected.item, ':', 2), 'hex')
+                    )
+                ) THEN
+                RAISE EXCEPTION 'Legacy migration history or checksums are incompatible';
+            END IF;
+
+            SELECT extension.oid INTO extension_oid FROM pg_catalog.pg_extension AS extension
+            JOIN pg_catalog.pg_namespace AS ns ON ns.oid = extension.extnamespace
+            WHERE extension.extname = 'pgcrypto' AND ns.nspname = 'public'
+              AND extension.extowner = bootstrap_oid;
+            IF extension_oid IS NULL OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class AS relation
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                LEFT JOIN pg_catalog.pg_index AS idx ON idx.indexrelid = relation.oid
+                LEFT JOIN pg_catalog.pg_class AS indexed ON indexed.oid = idx.indrelid
+                WHERE ns.nspname = 'public' AND NOT (
+                    relation.relkind = 'r' AND relation.relname = ANY(expected_tables)
+                    AND relation.relowner = bootstrap_oid
+                    OR relation.relkind = 'i' AND indexed.relname = ANY(expected_tables)
+                    AND indexed.relnamespace = relation.relnamespace AND relation.relowner = bootstrap_oid
+                    OR EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_depend AS dependency
+                        WHERE dependency.classid = 'pg_catalog.pg_class'::pg_catalog.regclass
+                          AND dependency.objid = relation.oid AND dependency.deptype = 'e'
+                          AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                          AND dependency.refobjid = extension_oid
+                    )
+                )
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_proc AS routine
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = routine.pronamespace
+                WHERE ns.nspname = 'public' AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_depend AS dependency
+                    WHERE dependency.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+                      AND dependency.objid = routine.oid AND dependency.deptype = 'e'
+                      AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                      AND dependency.refobjid = extension_oid
+                )
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_type AS data_type
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = data_type.typnamespace
+                LEFT JOIN pg_catalog.pg_type AS element ON element.oid = data_type.typelem
+                WHERE ns.nspname = 'public'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_class AS relation
+                      WHERE relation.oid IN (data_type.typrelid, element.typrelid)
+                        AND relation.relnamespace = ns.oid AND relation.relname = ANY(expected_tables)
+                  ) AND NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_depend AS dependency
+                      WHERE dependency.classid = 'pg_catalog.pg_type'::pg_catalog.regclass
+                        AND dependency.objid = data_type.oid AND dependency.deptype = 'e'
+                        AND dependency.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+                        AND dependency.refobjid = extension_oid
+                  )
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_trigger AS trigger
+                JOIN pg_catalog.pg_class AS relation ON relation.oid = trigger.tgrelid
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                WHERE ns.nspname = 'public' AND NOT trigger.tgisinternal
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_policy AS policy
+                JOIN pg_catalog.pg_class AS relation ON relation.oid = policy.polrelid
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                WHERE ns.nspname = 'public'
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class AS relation
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                WHERE ns.nspname = 'public' AND relation.relname = ANY(expected_tables)
+                  AND (relation.relrowsecurity OR relation.relforcerowsecurity)
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_attribute AS attribute
+                JOIN pg_catalog.pg_class AS relation ON relation.oid = attribute.attrelid
+                JOIN pg_catalog.pg_namespace AS ns ON ns.oid = relation.relnamespace
+                WHERE ns.nspname = 'public' AND relation.relname = ANY(expected_tables)
+                  AND attribute.attnum > 0 AND NOT attribute.attisdropped
+                  AND attribute.attacl IS NOT NULL
+            ) OR EXISTS (
+                SELECT 1 FROM pg_catalog.pg_namespace AS ns
+                CROSS JOIN LATERAL pg_catalog.aclexplode(
+                    COALESCE(ns.nspacl, pg_catalog.acldefault('n', ns.nspowner))
+                ) AS privilege
+                WHERE ns.nspname = 'public' AND privilege.grantee <> ns.nspowner
+                  AND NOT (privilege.grantee = 0 AND privilege.privilege_type = 'USAGE' AND NOT privilege.is_grantable)
+            ) THEN
+                RAISE EXCEPTION 'Legacy public schema contains incompatible objects, permissions, or extensions';
+            END IF;
+
+            FOR object_name IN SELECT pg_catalog.unnest(expected_tables) ORDER BY 1 LOOP
+                EXECUTE pg_catalog.format('ALTER TABLE public.%I OWNER TO atlas_auth_owner', object_name);
+            END LOOP;
+        END IF;
+        ALTER SCHEMA public OWNER TO atlas_auth_owner;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relowner <> owner_oid
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS d WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid AND d.deptype = 'e')
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc AS p
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proowner <> owner_oid
+          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend AS d WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype = 'e')
+    ) THEN
+        RAISE EXCEPTION 'Existing public objects have incompatible owners; use a compatible database or perform a separately authorized ownership migration';
+    END IF;
+
+    EXECUTE pg_catalog.format('GRANT CREATE ON DATABASE %I TO atlas_auth_owner', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO atlas_auth_owner', pg_catalog.current_database());
+    EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO atlas_auth_compose_runtime, atlas_auth_provisioner', pg_catalog.current_database());
+    GRANT USAGE ON SCHEMA public TO atlas_auth_provisioner;
+    ALTER DEFAULT PRIVILEGES FOR ROLE atlas_auth_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    IF pg_catalog.has_schema_privilege(runtime_oid, 'public', 'CREATE') OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_namespace AS ns
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(ns.nspacl, pg_catalog.acldefault('n', ns.nspowner))
+        ) AS privilege
+        LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = privilege.grantee
+        WHERE ns.nspname = 'public' AND privilege.privilege_type = 'CREATE'
+          AND privilege.grantee <> owner_oid AND NOT COALESCE(grantee.rolsuper, FALSE)
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_default_acl AS defaults
+        CROSS JOIN LATERAL pg_catalog.aclexplode(defaults.defaclacl) AS privilege
+        WHERE defaults.defaclrole = owner_oid
+          AND defaults.defaclobjtype IN ('r', 'S', 'f', 'T', 'n', 'L')
+          AND defaults.defaclnamespace IN (0, 'public'::pg_catalog.regnamespace::OID)
+          AND privilege.grantee <> owner_oid
+          AND NOT (
+              defaults.defaclobjtype = 'T' AND defaults.defaclnamespace = 0
+              AND privilege.grantee = 0 AND privilege.privilege_type = 'USAGE'
+              AND NOT privilege.is_grantable
+          )
+    ) THEN
+        RAISE EXCEPTION 'Existing public schema or owner defaults allow incompatible privileges';
+    END IF;
+END;
+$roles$;
+COMMIT;
+SQL
+    PGUSER=atlas_auth_compose_runtime PGPASSWORD="$DEV_AUTH_RUNTIME_PASSWORD" \
+      psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet --command 'SELECT 1' >/dev/null
+    ;;
+  grant)
+    psql --no-psqlrc --set ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+GRANT USAGE ON SCHEMA public TO atlas_auth_compose_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+    public.users, public.sessions, public.refresh_tokens, public.security_events,
+    public.password_reset_tokens, public.oauth_accounts, public.oauth_states,
+    public.recovery_codes, public.auth_challenges, public.two_factor_pending,
+    public.email_change_tokens, public.email_verification_tokens,
+    public.password_reset_cycles, public.password_reset_delivery_reservations,
+    public.sensitive_reauth_challenges, public.sensitive_oidc_reauth_transactions,
+    public.email_outbox, public.registration_work TO atlas_auth_compose_runtime;
+GRANT SELECT ON TABLE public.owner_assignment TO atlas_auth_compose_runtime;
+GRANT SELECT, INSERT ON TABLE public.administrative_audit_events TO atlas_auth_compose_runtime;
+GRANT SELECT, INSERT ON TABLE public.administrative_action_proofs TO atlas_auth_compose_runtime;
+GRANT UPDATE (consumed_at) ON TABLE public.administrative_action_proofs TO atlas_auth_compose_runtime;
+DO $check$
+BEGIN
+    IF pg_catalog.has_schema_privilege('atlas_auth_compose_runtime', 'public', 'CREATE')
+        OR pg_catalog.has_function_privilege('atlas_auth_compose_runtime', 'public.provision_owner(uuid,uuid)', 'EXECUTE')
+        OR pg_catalog.has_function_privilege('atlas_auth_compose_runtime', 'public.owner_provisioning_status(uuid)', 'EXECUTE')
+        OR pg_catalog.has_function_privilege('atlas_auth_compose_runtime', 'public.owner_password_hash_is_usable(text)', 'EXECUTE')
+        OR pg_catalog.has_function_privilege('atlas_auth_compose_runtime', 'public.invalidate_administrative_security_epoch()', 'EXECUTE')
+        OR pg_catalog.has_table_privilege('atlas_auth_compose_runtime', 'public.owner_assignment', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR pg_catalog.has_any_column_privilege('atlas_auth_compose_runtime', 'public.owner_assignment', 'INSERT,UPDATE,REFERENCES')
+        OR pg_catalog.has_table_privilege('atlas_auth_compose_runtime', 'public.administrative_audit_events', 'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR pg_catalog.has_any_column_privilege('atlas_auth_compose_runtime', 'public.administrative_audit_events', 'UPDATE,REFERENCES')
+        OR pg_catalog.has_table_privilege('atlas_auth_compose_runtime', 'public.administrative_action_proofs', 'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR pg_catalog.has_any_column_privilege('atlas_auth_compose_runtime', 'public.administrative_action_proofs', 'REFERENCES')
+        OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute AS attribute
+            WHERE attribute.attrelid = 'public.administrative_action_proofs'::pg_catalog.regclass
+              AND attribute.attnum > 0 AND NOT attribute.attisdropped AND attribute.attname <> 'consumed_at'
+              AND pg_catalog.has_column_privilege('atlas_auth_compose_runtime', attribute.attrelid, attribute.attname, 'UPDATE')
+        ) THEN
+        RAISE EXCEPTION 'Existing public grants give the AuthServer runtime incompatible privileges';
+    END IF;
+END;
+$check$;
+COMMIT;
+SQL
+    PGUSER=atlas_auth_compose_runtime PGPASSWORD="$DEV_AUTH_RUNTIME_PASSWORD" \
+      psql --no-psqlrc --set ON_ERROR_STOP=1 --quiet --command 'SELECT 1' >/dev/null
+    ;;
+  *) echo 'Expected prepare or grant' >&2; exit 2 ;;
+esac
+
+touch /tmp/atlas-auth-ready
+unset PGPASSWORD DEV_AUTH_RUNTIME_PASSWORD
+exec sleep infinity
