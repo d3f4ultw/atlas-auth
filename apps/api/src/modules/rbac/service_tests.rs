@@ -945,7 +945,7 @@ async fn real_local_authentication_and_refresh_preserve_actual_proofs() {
     .await;
     assert_self_service_contract(&state, &refresh_after_password_change.access_token, actor).await;
 
-    // Release issuance only after a separate reset commits between proof and issuance
+    // A password reset makes the challenge's persisted primary proof stale
     let race_login = auth_service::login(
         &state,
         LoginRequest {
@@ -959,37 +959,12 @@ async fn real_local_authentication_and_refresh_preserve_actual_proofs() {
     .await
     .expect("start isolated stale-proof challenge");
     let race_challenge = race_login.challenge_token.expect("stale-proof challenge");
-    let race_code = totp.generate_current().expect("generate stale-proof TOTP");
-    let (verified_tx, verified_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let proof_state = state.clone();
-    let proof_task = tokio::spawn(async move {
-        let (user, proof) = two_factor_service::verify_login_challenge_proof(
-            &proof_state,
-            race_challenge,
-            &race_code,
-            None,
-            None,
-        )
-        .await?;
-        verified_tx
-            .send(())
-            .expect("signal completed trusted proof");
-        release_rx
-            .await
-            .expect("release stale-proof session issuance");
-        auth_service::issue_session_and_tokens(&proof_state, &user, Some(proof), None, None).await
-    });
-    tokio::time::timeout(Duration::from_secs(30), verified_rx)
-        .await
-        .expect("trusted proof verification timed out")
-        .expect("trusted proof did not complete");
     let prior_epoch: i64 =
         sqlx::query_scalar("SELECT administrative_security_epoch FROM public.users WHERE id = $1")
             .bind(actor)
             .fetch_one(&pools.setup)
             .await
-            .expect("read proof-time epoch");
+            .expect("read challenge-time epoch");
     assert!(prior_epoch > fixture_epoch);
     let reset_token: Uuid = sqlx::query_scalar(
         "INSERT INTO public.password_reset_tokens (user_id, token_hash, expires_at) \
@@ -1011,7 +986,7 @@ async fn real_local_authentication_and_refresh_preserve_actual_proofs() {
         None,
     )
     .await
-    .expect("commit isolated password reset between proof and issuance");
+    .expect("commit isolated password reset before challenge verification");
     let (current_epoch, reset_consumed): (i64, bool) = sqlx::query_as(
         "SELECT u.administrative_security_epoch, t.used_at IS NOT NULL \
          FROM public.users u JOIN public.password_reset_tokens t ON t.user_id = u.id \
@@ -1067,31 +1042,39 @@ async fn real_local_authentication_and_refresh_preserve_actual_proofs() {
         refresh_state_after_reset_attempt,
         refresh_state_before_reset_attempt
     );
+    change_role(&pools.setup, actor, "admin").await;
     let before_new_session: i64 =
         sqlx::query_scalar("SELECT count(*) FROM public.sessions WHERE user_id = $1")
             .bind(actor)
             .fetch_one(&pools.setup)
             .await
-            .expect("count sessions before stale-proof issuance");
-    release_tx.send(()).expect("release stale-proof issuance");
-    let stale_result = tokio::time::timeout(Duration::from_secs(30), proof_task)
-        .await
-        .expect("stale-proof issuance timed out")
-        .expect("join stale-proof issuance");
+            .expect("count sessions before stale-proof verification");
+    let race_code = totp
+        .generate_current()
+        .expect("generate current stale-proof TOTP");
+    let stale_result =
+        two_factor_service::verify_challenge(&state, race_challenge, &race_code, None, None).await;
     assert!(
         matches!(stale_result, Err(AppError::Authentication(_))),
-        "stale proof must not issue a privileged session"
+        "a stale password proof must not issue an administrative session"
     );
     let after_new_session: i64 =
         sqlx::query_scalar("SELECT count(*) FROM public.sessions WHERE user_id = $1")
             .bind(actor)
             .fetch_one(&pools.setup)
             .await
-            .expect("count sessions after stale-proof issuance");
+            .expect("count sessions after stale-proof verification");
     assert_eq!(
         after_new_session, before_new_session,
-        "stale proof must not persist a new privileged session"
+        "a stale password proof must not persist an administrative session"
     );
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM public.auth_challenges WHERE id = $1")
+            .bind(race_challenge)
+            .fetch_one(&pools.setup)
+            .await
+            .expect("verify rejected stale-proof challenge was consumed");
+    assert!(challenge_used);
 
     pools.runtime.close().await;
     pools.setup.close().await;
@@ -2010,7 +1993,7 @@ async fn real_local_password_and_totp_authentication_covers_each_effective_role(
 
 #[tokio::test]
 #[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
-async fn real_totp_proof_is_downgraded_when_factor_changes_before_session_issuance() {
+async fn real_factor_replacement_rejects_old_code_and_discards_stale_primary_proof() {
     const TEST_TOTP_KEY_HEX: &str =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const TEST_PASSWORD: &str = "Factor-Race-Password-42";
@@ -2079,61 +2062,47 @@ async fn real_totp_proof_is_downgraded_when_factor_changes_before_session_issuan
     let challenge = login
         .challenge_token
         .expect("isolated factor-race challenge");
-    let totp = two_factor_service::build_totp(&secret, &config.totp_issuer, &email)
-        .expect("build isolated factor-race TOTP verifier");
-    let code = totp
-        .generate_current()
-        .expect("generate isolated factor-race TOTP code");
-    let (verified_tx, verified_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let proof_state = state.clone();
-    let proof_task = tokio::spawn(async move {
-        let (user, proof) = two_factor_service::verify_login_challenge_proof(
-            &proof_state,
-            challenge,
-            &code,
-            None,
-            None,
-        )
-        .await?;
-        verified_tx
-            .send(())
-            .expect("signal verified TOTP proof before issuance");
-        release_rx
-            .await
-            .expect("release factor-race session issuance");
-        auth_service::issue_session_and_tokens(&proof_state, &user, Some(proof), None, None).await
-    });
-    tokio::time::timeout(Duration::from_secs(30), verified_rx)
-        .await
-        .expect("factor-race proof verification timed out")
-        .expect("factor-race proof was not verified");
-
-    let challenge_state: (bool, Option<i64>) = sqlx::query_as(
-        "SELECT used_at IS NOT NULL, administrative_security_epoch \
-         FROM public.auth_challenges WHERE id = $1",
-    )
-    .bind(challenge)
-    .fetch_one(&pools.setup)
-    .await
-    .expect("inspect consumed factor-race challenge");
-    assert_eq!(challenge_state, (true, Some(fixture_epoch)));
     let sessions_before: i64 =
         sqlx::query_scalar("SELECT count(*) FROM public.sessions WHERE user_id = $1")
             .bind(actor)
             .fetch_one(&pools.setup)
             .await
-            .expect("count sessions before factor-race issuance");
+            .expect("count sessions before factor-race verification");
     assert_eq!(sessions_before, 0);
 
+    let previous_totp = two_factor_service::build_totp(&secret, &config.totp_issuer, &email)
+        .expect("build previous factor-race TOTP verifier");
+    let previous_code = previous_totp
+        .generate_current()
+        .expect("generate previous factor-race TOTP code");
+    let (replacement_encrypted, code) = loop {
+        let replacement_secret = Secret::default()
+            .to_bytes()
+            .expect("create replacement factor-race TOTP secret");
+        let replacement_encrypted = crypto::totp::encrypt_totp_secret(&key, &replacement_secret)
+            .expect("encrypt replacement factor-race TOTP secret");
+        let replacement_totp =
+            two_factor_service::build_totp(&replacement_secret, &config.totp_issuer, &email)
+                .expect("build replacement factor-race TOTP verifier");
+        if !replacement_totp
+            .check_current(&previous_code)
+            .expect("check previous code against replacement factor")
+        {
+            let code = replacement_totp
+                .generate_current()
+                .expect("generate replacement factor-race TOTP code");
+            break (replacement_encrypted, code);
+        }
+    };
     sqlx::query(
-        "UPDATE public.users SET totp_secret_encrypted = NULL, totp_enabled_at = NULL \
+        "UPDATE public.users SET totp_secret_encrypted = $2, totp_enabled_at = NOW() \
          WHERE id = $1",
     )
     .bind(actor)
+    .bind(replacement_encrypted)
     .execute(&pools.setup)
     .await
-    .expect("commit TOTP factor change before session issuance");
+    .expect("replace TOTP factor before challenge verification");
     let changed_epoch: i64 =
         sqlx::query_scalar("SELECT administrative_security_epoch FROM public.users WHERE id = $1")
             .bind(actor)
@@ -2142,26 +2111,43 @@ async fn real_totp_proof_is_downgraded_when_factor_changes_before_session_issuan
             .expect("read factor-race epoch after factor change");
     assert!(changed_epoch > fixture_epoch);
 
-    release_tx
-        .send(())
-        .expect("release factor-race session issuance");
-    let issued = tokio::time::timeout(Duration::from_secs(30), proof_task)
+    let previous_factor_result =
+        two_factor_service::verify_challenge(&state, challenge, &previous_code, None, None).await;
+    assert!(matches!(
+        previous_factor_result,
+        Err(AppError::Validation(ref message)) if message == "invalid TOTP or recovery code"
+    ));
+    let challenge_after_old_code: (bool, i32) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, failed_attempts FROM public.auth_challenges WHERE id = $1",
+    )
+    .bind(challenge)
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect challenge after rejecting previous factor code");
+    assert_eq!(challenge_after_old_code, (false, 1));
+
+    let issued = two_factor_service::verify_challenge(&state, challenge, &code, None, None)
         .await
-        .expect("factor-race session issuance timed out")
-        .expect("join factor-race session issuance")
-        .expect("issue ordinary session after stale factor proof");
+        .expect("issue ordinary session with current factor and stale primary proof");
     let session_id = issued.session.expect("ordinary factor-race session").id;
     let tokens = issued.tokens.expect("ordinary factor-race session tokens");
-    assert_eq!(
-        session_evidence(&pools.setup, session_id).await,
-        (None, None, None, None, None),
-        "a factor change before issuance must discard stale privileged assurance"
-    );
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM public.auth_challenges WHERE id = $1")
+            .bind(challenge)
+            .fetch_one(&pools.setup)
+            .await
+            .expect("verify successful factor-race challenge was consumed");
+    assert!(challenge_used);
+    let evidence = session_evidence(&pools.setup, session_id).await;
+    assert!(evidence.0.is_none() && evidence.1.is_none());
+    assert_eq!(evidence.2.as_deref(), Some("totp"));
+    assert!(evidence.3.is_some());
+    assert_eq!(evidence.4, Some(changed_epoch));
     change_role(&pools.setup, actor, "admin").await;
     assert_panel_denied(
         &state,
         &tokens.access_token,
-        "stale factor proof after re-enrollment change",
+        "stale primary proof after factor change",
     )
     .await;
     let sessions_after: i64 =
@@ -2169,7 +2155,7 @@ async fn real_totp_proof_is_downgraded_when_factor_changes_before_session_issuan
             .bind(actor)
             .fetch_one(&pools.setup)
             .await
-            .expect("count sessions after factor-race issuance");
+            .expect("count sessions after factor-race verification");
     assert_eq!(sessions_after, sessions_before + 1);
 
     pools.runtime.close().await;
@@ -2481,8 +2467,7 @@ async fn totp_challenge_expiring_while_waiting_on_user_lock_is_not_consumed() {
         .expect("read isolated lock-gate backend identity");
     let proof_state = state.clone();
     let proof_task = tokio::spawn(async move {
-        two_factor_service::verify_login_challenge_proof(&proof_state, challenge, &code, None, None)
-            .await
+        two_factor_service::verify_challenge(&proof_state, challenge, &code, None, None).await
     });
     let (_waiter_pid, waiter_started): (i32, DateTime<Utc>) =
         tokio::time::timeout(Duration::from_secs(15), async {
