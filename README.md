@@ -11,11 +11,11 @@ Browser
    │
    ▼
 Nuxt Web / BFF :3001
-   │  http://api:3000
+   ├── web PostgreSQL
+   │  http://127.0.0.1:3000
    ▼
 Rust AuthServer API :3000
-   ├── auth PostgreSQL
-   └── web PostgreSQL
+   └── auth PostgreSQL
 ```
 
 ## Modos de ejecución
@@ -32,11 +32,17 @@ Los `Containerfile.*.development` son únicamente para desarrollo. Los
 
 ## Requisitos
 
-- Node.js `>=20`;
-- pnpm `11.4.0`;
-- Rust estable para ejecutar el API nativamente;
+- Node.js compatible con `^22.22.3 || ^24.15.0 || >=26.0.0`; se validó Node.js `24.22.1`;
+- pnpm `12.25.1`;
+- Rust estable `>=1.88` para ejecutar el API nativamente; se validó Rust `1.100.0`;
 - Podman y un proveedor compatible con Compose para el entorno en contenedores;
-- PostgreSQL local o acceso a una base de datos de desarrollo para el modo nativo.
+- PostgreSQL 19 local o acceso a una base de datos PostgreSQL 19 de desarrollo
+  para el modo nativo.
+
+PostgreSQL 19 es la versión requerida para las bases Auth y Web, las pruebas,
+los entornos y los snapshots del repositorio. PostgreSQL 16 dejó de ser una
+versión soportada. Consulta [la instalación nativa](docs/native-setup.md)
+para los contratos de migración, privilegios y generación de esquemas.
 
 Redis es opcional y está desactivado por defecto durante el desarrollo.
 
@@ -92,12 +98,15 @@ volúmenes, puertos o secretos.
 
 ## Desarrollo nativo
 
-Instala las dependencias desde la raíz:
+Para una máquina nueva, sigue primero la [instalación nativa](docs/native-setup.md).
+La guía prepara PostgreSQL 19, separa las credenciales de migración y runtime,
+aplica las 28 migraciones del API y las seis del Web, y configura secretos
+locales. El API no crea ni migra la base de datos al iniciar.
+
+Instala las dependencias desde la raíz con el lockfile del proyecto:
 
 ```bash
-pnpm install
-cp env-example/.env.web.development.example apps/web/.env
-cp env-example/.env.api.development.example apps/api/.env
+SHARP_IGNORE_GLOBAL_LIBVIPS=1 pnpm install --frozen-lockfile
 ```
 
 Inicia el Web:
@@ -109,7 +118,7 @@ pnpm --filter web dev
 En otra terminal inicia el API:
 
 ```bash
-(cd apps/api && cargo run)
+(cd apps/api && cargo run --locked --bin api)
 ```
 
 Abre <http://localhost:3001>. Este modo necesita PostgreSQL disponible según
@@ -120,6 +129,14 @@ el `DATABASE_URL` de `apps/api/.env` y el `NUXT_WEB_DB_URL` de
 
 Este modo levanta un stack separado con Web, API, dos PostgreSQL, una red y
 volúmenes exclusivos de desarrollo.
+
+Los manifests fijan `PGDATA=/var/lib/postgresql/data` de forma explícita y
+conservan las rutas y los nombres de los volúmenes existentes. Esta selección
+explícita evita usar el nuevo directorio predeterminado de la imagen fuera del
+montaje existente. Los datos creados con PostgreSQL 16 requieren una actualización
+de versión mayor autorizada por separado, con respaldo y recuperación verificados,
+antes de iniciar estos manifests. Cambiar la imagen no actualiza los datos;
+no elimines ni reinicialices los volúmenes para resolver una incompatibilidad.
 
 1. Copia los templates:
 
@@ -200,6 +217,65 @@ servicios en el orden correcto.
 El flujo de producción necesita los archivos privados `.env.deployment`,
 `.env.web.production`, `.env.api.production` y `compose.yaml`. Esos archivos
 se provisionan en el servidor y se mantienen fuera del repositorio público.
+Cuando el flujo de GitHub Actions ejecuta `/usr/local/bin/deploy-atlas-auth`,
+la raíz de aplicación predeterminada es `/usr/local`; los scripts de soporte,
+incluidos `scripts/deployment-config.sh`, `scripts/atlas-podman` y
+`scripts/deployment-preflight.mjs`, deben estar bajo `/usr/local/scripts/`
+junto con los demás helpers ya usados por el despliegue. Si la aplicación está
+en otra ruta, configura `DEPLOYMENT_APP_DIR` en el entorno del ejecutable.
+
+Usa Linux, Bash 4 o posterior, una versión de Node.js admitida por `package.json`, Git, `/proc` y las
+utilidades GNU usadas por los scripts (`stat -c`, `sha256sum`, `awk`, `date`,
+`grep`, `mktemp`, `rm`, `mkdir`, `cut` y `tr`). Ejecuta el despliegue como el
+usuario no privilegiado que posee su almacén local de Podman. Ese usuario debe
+tener configurados los rangos de `/etc/subuid` y `/etc/subgid` y los ayudantes
+de mapeo de UID/GID que requiera Podman.
+
+El runtime requerido es Podman local en modo rootless, con redes que permitan
+resolución DNS entre contenedores y publicación de puertos. También se requiere
+el ejecutable `podman-compose` en `PATH`, con Python 3.9 o posterior, PyYAML y
+python-dotenv. Los despliegues `api` y `all` requieren Podman 3.4.3 o posterior
+para el contrato de secretos respaldados por archivos y montajes con destino,
+UID, GID y modo durante la migración; el objetivo `web` no crea ese secreto. El
+preflight comprueba las
+opciones CLI requeridas de Podman y `podman-compose`, el modo rootless, el
+archivo de entorno, el proyecto y la ruta del wrapper local de Podman. Un
+proveedor que no exponga las capacidades requeridas falla antes de `git pull`,
+la migración o la reconstrucción de imágenes. No se cambia automáticamente a
+Docker ni a otro runtime.
+
+Los overrides `DEPLOYMENT_APP_DIR` relativos se resuelven desde la raíz
+predeterminada derivada del script instalado; `DEPLOYMENT_ENV_FILE`,
+`ATLAS_RELEASE_DIR` y las rutas relativas del archivo `.env.deployment` se
+resuelven desde la raíz de aplicación. Los argumentos relativos de manifiesto
+de `atlas-release verify`, `export` y `promote` también se resuelven desde esa
+raíz. Por ejemplo, `compose.yaml` y
+`.env.api.production` pueden permanecer relativos a `/usr/local` aunque el
+comando se invoque desde otro directorio. Los archivos privados y sus valores
+siguen siendo específicos del servidor.
+
+`deploy-atlas-auth` ejecuta `scripts/deployment-preflight.mjs` después de
+actualizar el checkout y antes de construir imágenes o ejecutar migraciones.
+Para ejecutarlo manualmente, renderiza primero la configuración efectiva con
+el mismo `podman-compose`, `--env-file`, proyecto y archivo Compose; después
+pasa el archivo renderizado, Compose, env files, puerto Web y réplicas a Node:
+
+```bash
+node "$APP_DIR/scripts/deployment-preflight.mjs" \
+  --compose-config "$RENDERED_COMPOSE" \
+  --compose-file "$APP_DIR/compose.yaml" \
+  --api-env "$APP_DIR/.env.api.production" \
+  --web-env "$APP_DIR/.env.web.production" \
+  --expected-web-port "$DEPLOYMENT_WEB_HOST_PORT" \
+  --api-replicas "${DEPLOYMENT_API_REPLICAS:-1}"
+```
+
+Si falta `podman-compose`, agrégalo al `PATH` del usuario de despliegue. Si el
+preflight informa que Podman no es rootless, revisa la sesión del usuario y sus
+rangos de UID/GID. Si faltan opciones, usa una versión del proveedor que las
+exponga; conserva el proveedor configurado en el servidor. Los errores de
+configuración de servicios deben corregirse en `compose.yaml` o en sus env
+files, sin pasar credenciales como argumentos del proceso.
 
 No ejecutes el despliegue de producción para desarrollo local. Para revisar los
 límites entre entornos consulta [Environments](docs/environments.md).
@@ -219,7 +295,7 @@ Para las validaciones de esquemas, PostgreSQL, troubleshooting y los demás
 flujos consulta:
 
 - [Desarrollo](docs/development.md);
-- [PostgreSQL en desarrollo](docs/postgres-development.md);
+- [PostgreSQL e instalación nativa](docs/native-setup.md);
 - [Pruebas](docs/testing.md);
 - [Troubleshooting](docs/troubleshooting.md);
 - [Cloudflare QA](docs/cloudflare-development.md).

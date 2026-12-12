@@ -29,7 +29,130 @@ services:
     depends_on:
       api:
         condition: service_healthy
-      web-postgres-dev:
+      auth-db-prepare:
+    image: docker.io/library/postgres:19-bookworm
+    init: true
+    stop_signal: SIGTERM
+    entrypoint: ["sh", "/workspace/scripts/compose-auth-db-bootstrap", "prepare"]
+    environment:
+      PGHOST: auth-postgres-dev
+      PGUSER: "${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}"
+      PGDATABASE: "${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
+      PGPASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}"
+      DEV_AUTH_RUNTIME_PASSWORD: "${DEV_AUTH_RUNTIME_PASSWORD:?Set DEV_AUTH_RUNTIME_PASSWORD}"
+    volumes:
+      - "./scripts/compose-auth-db-bootstrap:/workspace/scripts/compose-auth-db-bootstrap:ro"
+      - "./apps/api/migrations:/workspace/apps/api/migrations:ro"
+    depends_on:
+      auth-postgres-dev:
+        condition: service_healthy
+    networks:
+      - development
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/atlas-auth-ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  auth-db-build:
+    init: true
+    stop_signal: SIGTERM
+    build:
+      context: .
+      dockerfile: Containerfile.api.development
+    command: ["sh", "-c", "rm -f /tmp/atlas-auth-ready && cargo build --locked --bin api-db-migrate && cp target/debug/api-db-migrate /migration/api-db-migrate.tmp && chmod 0555 /migration/api-db-migrate.tmp && mv -f /migration/api-db-migrate.tmp /migration/api-db-migrate && touch /tmp/atlas-auth-ready && exec sleep infinity"]
+    volumes:
+      - "./apps/api/Cargo.toml:/workspace/apps/api/Cargo.toml:ro"
+      - "./apps/api/Cargo.lock:/workspace/apps/api/Cargo.lock:ro"
+      - "./apps/api/build.rs:/workspace/apps/api/build.rs:ro"
+      - "./apps/api/src:/workspace/apps/api/src:ro"
+      - "./apps/api/migrations:/workspace/apps/api/migrations:ro"
+      - migration_cargo_registry:/usr/local/cargo/registry
+      - migration_cargo_git:/usr/local/cargo/git
+      - migration_api_target:/workspace/apps/api/target
+      - migration_binary:/migration
+    working_dir: /workspace/apps/api
+    networks:
+      - development
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/atlas-auth-ready"]
+      interval: 5s
+      timeout: 2s
+      retries: 120
+
+  auth-db-migrate:
+    image: docker.io/library/postgres:19-bookworm
+    init: true
+    stop_signal: SIGTERM
+    entrypoint: ["sh", "-c"]
+    command: ["rm -f /tmp/atlas-auth-ready && /migration/api-db-migrate && touch /tmp/atlas-auth-ready && exec env -u DATABASE_URL sleep infinity"]
+    environment:
+      APP_ENV: development
+      DATABASE_URL: "postgresql://${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}:${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}?options=-c%20role%3Datlas_auth_owner%20-c%20search_path%3Dpublic"
+    volumes:
+      - migration_binary:/migration:ro
+    depends_on:
+      auth-db-prepare:
+        condition: service_healthy
+      auth-db-build:
+        condition: service_healthy
+    networks:
+      - development
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/atlas-auth-ready"]
+      interval: 5s
+      timeout: 2s
+      retries: 120
+
+  auth-db-grants:
+    image: docker.io/library/postgres:19-bookworm
+    init: true
+    stop_signal: SIGTERM
+    entrypoint: ["sh", "/workspace/scripts/compose-auth-db-bootstrap", "grant"]
+    environment:
+      PGHOST: auth-postgres-dev
+      PGUSER: "${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}"
+      PGDATABASE: "${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
+      PGPASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}"
+      DEV_AUTH_RUNTIME_PASSWORD: "${DEV_AUTH_RUNTIME_PASSWORD:?Set DEV_AUTH_RUNTIME_PASSWORD}"
+    volumes:
+      - "./scripts/compose-auth-db-bootstrap:/workspace/scripts/compose-auth-db-bootstrap:ro"
+    depends_on:
+      auth-db-migrate:
+        condition: service_healthy
+    networks:
+      - development
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/atlas-auth-ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  auth-postgres-dev:
+    image: docker.io/library/postgres:19-bookworm
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_DB: "${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
+      POSTGRES_USER: "${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}"
+      POSTGRES_PASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD in the development deployment env}"
+    ports:
+      - "127.0.0.1:${DEV_AUTH_POSTGRES_PORT:-15433}:5432"
+    volumes:
+      - auth_postgres_data:/var/lib/postgresql/data
+    networks:
+      development:
+        aliases:
+          - auth-postgres-dev
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "${POSTGRES_USER}" -d "${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  web-postgres-dev:
         condition: service_healthy
     networks:
       - development
@@ -55,7 +178,7 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: "3000"
       APP_ENV: development
-      DATABASE_URL: "postgresql://${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}:${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD}@auth-postgres-dev:5432/${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
+      DATABASE_URL: "postgresql://atlas_auth_compose_runtime:${DEV_AUTH_RUNTIME_PASSWORD:?Set DEV_AUTH_RUNTIME_PASSWORD}@auth-postgres-dev:5432/${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}?options=-c%20search_path%3Dpublic"
       CORS_ALLOWED_ORIGINS: "${DEV_API_CORS_ORIGIN:-http://localhost:3101}"
       GOOGLE_OAUTH_ENABLED: "${DEV_GOOGLE_OAUTH_ENABLED:-false}"
       GOOGLE_CLIENT_ID: "${DEV_GOOGLE_CLIENT_ID:-}"
@@ -74,6 +197,8 @@ services:
     working_dir: /workspace/apps/api
     depends_on:
       auth-postgres-dev:
+        condition: service_healthy
+      auth-db-grants:
         condition: service_healthy
       local-oauth-provider:
         condition: service_healthy
@@ -122,8 +247,9 @@ services:
       start_period: 5s
 
   auth-postgres-dev:
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${DEV_AUTH_POSTGRES_DB:-atlas_auth_dev}"
       POSTGRES_USER: "${DEV_AUTH_POSTGRES_USER:-atlas_auth_dev}"
       POSTGRES_PASSWORD: "${DEV_AUTH_POSTGRES_PASSWORD:?Set DEV_AUTH_POSTGRES_PASSWORD in the development deployment env}"
@@ -145,8 +271,9 @@ services:
       start_period: 10s
 
   web-postgres-dev:
-    image: docker.io/library/postgres:16-bookworm
+    image: docker.io/library/postgres:19-bookworm
     environment:
+      PGDATA: /var/lib/postgresql/data
       POSTGRES_DB: "${DEV_WEB_POSTGRES_DB:-atlas_web_dev}"
       POSTGRES_USER: "${DEV_WEB_POSTGRES_USER:-atlas_web_dev}"
       POSTGRES_PASSWORD: "${DEV_WEB_POSTGRES_PASSWORD:?Set DEV_WEB_POSTGRES_PASSWORD in the development deployment env}"
@@ -186,6 +313,14 @@ volumes:
     name: "${DEV_PROJECT_NAME:-atlas-auth-development}-cargo-git"
   api_target:
     name: "${DEV_PROJECT_NAME:-atlas-auth-development}-api-target"
+  migration_cargo_registry:
+    name: "${DEV_PROJECT_NAME:-atlas-auth-development}-migration-cargo-registry"
+  migration_cargo_git:
+    name: "${DEV_PROJECT_NAME:-atlas-auth-development}-migration-cargo-git"
+  migration_api_target:
+    name: "${DEV_PROJECT_NAME:-atlas-auth-development}-migration-api-target"
+  migration_binary:
+    name: "${DEV_PROJECT_NAME:-atlas-auth-development}-migration-binary"
   auth_postgres_data:
     name: "${DEV_AUTH_POSTGRES_VOLUME:-atlas-auth-development-auth-postgres-data}"
   web_postgres_data:

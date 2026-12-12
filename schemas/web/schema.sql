@@ -1,6 +1,9 @@
 -- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.
--- PostgreSQL: 16
--- Source migration fingerprint: 4520fe4242479660727a0f5739e683ac7d957c53194cd7bc0d7cc06f04645ec1
+-- PostgreSQL: 19
+-- Dump source PostgreSQL: 19
+-- Dump client PostgreSQL: 19
+-- Fingerprint format: repository-relative-sha256-v1
+-- Source migration fingerprint: 8e1ac378c094fa090d09f12a6e8812871aa31b7b624c616aa76579a6bd511ce3
 -- Migration versions: 000_create_web_schema_migrations,001_create_app_user_profiles,002_create_user_preferences,003_alter_user_preferences_defaults,004_create_two_factor_bootstrap_diagnostics,005_drop_two_factor_bootstrap_diagnostics
 -- Snapshot contains schema definitions only; migration-history rows are omitted.
 --
@@ -8,12 +11,13 @@
 --
 
 
--- Dumped from database version 16.15 (Debian 16.15-1.pgdg12+2)
--- Dumped by pg_dump version 16.15 (Debian 16.15-1.pgdg12+2)
+-- Dumped from database version 19.0 (Debian 19.0-1.pgdg13+1)
+-- Dumped by pg_dump version 19.0 (Debian 19.0-1.pgdg13+1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -21,6 +25,12 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+
+--
+--
+
+-- *not* creating schema, since initdb creates it
+
 
 SET default_tablespace = '';
 

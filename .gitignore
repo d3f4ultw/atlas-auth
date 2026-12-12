@@ -1,11 +1,128 @@
-# ─────────────────────────────────────────────────────────────
-# Dependencies
-# ─────────────────────────────────────────────────────────────
+# Private governance, engineering methods, and copies
+AGENTS*.md
+ARCHITECTURE*.md
+GUARDRAILS*.md
+DECISIONS*.md
+CLAUDE*.md
+SKILL.md
+*-SKILL.md
+*-skill.md
+.agents/
+.claude/
+.codex/
+.opencode/
+.omo/
+/reports/
+/releases/
+/authserver-rate-limiting-operational-note.md
+/docs/containerization-implementation-report.md
+/docs/postgres-development.md
+/profile-settings-ssr-implementation-report.md
+
+# Private indexes and local agent captures
+.codegraph/
+/graphify-out/
+.playwright-cli/
+
+# Environment files and credential stores
+.env
+.env.*
+.envrc
+*.env
+*.env.*
+**/.env *
+*.secret
+*.secrets
+secrets/
+credentials/
+.aws/
+.ssh/
+/.env.local-backups/
+
+# Only reviewed placeholder templates belong in the publication candidate
+!/.env.example
+!/apps/api/.env.example
+!/apps/web/.env.example
+!/env-example/.env.api.development.example
+!/env-example/.env.api.production.example
+!/env-example/.env.auth-test.example
+!/env-example/.env.deployment.development.example
+!/env-example/.env.deployment.example
+!/env-example/.env.web.development.example
+!/env-example/.env.web.production.example
+
+# Private certificates, keys, and local credential databases
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+
+# Machine-local deployment configuration and host boot automation
+/compose.yaml
+/compose.vps.yaml
+/ops/systemd/
+/scripts/atlas-boot
+/scripts/atlas-mode
+
+# Downloaded dependencies and package-manager caches
 node_modules/
 .pnpm-store/
 .eslintcache
 
-# Logs
+# Rust build output and source backups
+# Cargo.lock, manifests, toolchain declarations, and migration SQL remain public
+target/
+**/*.rs.bk
+
+# Nuxt, Nitro, Vite, and Vite+ generated output
+.nuxt/
+.output/
+.data/
+.cache/
+.nitro/
+.vite/
+.vite-temp/
+dist/
+build/
+*.tsbuildinfo
+/apps/web/--port/
+/apps/web/--host/
+
+# Test output and browser authentication state
+# Test source, synthetic fixtures, and Playwright configurations remain public
+playwright-report/
+blob-report/
+test-results/
+coverage/
+.nyc_output/
+playwright/.auth/
+playwright/.cache/
+.auth/
+storage-state*.json
+storageState*.json
+
+# Database backups and local persistent files
+/backups/
+/dumps/
+*.custom
+*.dump
+*.dump.*
+*.sql.gz
+*.sql.xz
+*.sql.zst
+*.rdb
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Logs, temporary output, and caches
 *.log
 logs/
 npm-debug.log*
@@ -13,132 +130,15 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
+tmp/
+temp/
+/EOF
 
-# ─────────────────────────────────────────────────────────────
-# Nuxt / Vue
-# ─────────────────────────────────────────────────────────────
-.nuxt/
-.output/
-.data/
-.cache/
-.nitro/
-dist/
-
-# ─────────────────────────────────────────────────────────────
-# Local tooling / browser captures
-# ─────────────────────────────────────────────────────────────
-.codegraph/
-/graphify-out/
-/.omo/
-.playwright-cli/
-playwright-report/
-blob-report/
-test-results/
-tests/
-playwright.config.ts
-
-# Auth profile browser tests are source fixtures, not local captures.
-!/tests/
-tests/*
-!/tests/auth/
-!/tests/auth/**
-
-# Local agent tooling and generated instructions
-/.agents/
-/.claude/
-/.codex/
-/.opencode/
-/CLAUDE.md
-
-# Project documentation excluded from the source repository, except the
-# required containerization deployment-preparation docs which are tracked.
-/docs/*
-!/docs/
-!/docs/containerization-implementation-report.md
-!/docs/manual-vps-deployment.md
-!/docs/environments.md
-!/docs/development.md
-!/docs/local-production-like.md
-!/docs/postgres-development.md
-!/docs/cloudflare-development.md
-!/docs/testing.md
-!/docs/troubleshooting.md
-/AGENTS.md
-/authserver-rate-limiting-operational-note.md
-
-# Local reports and generated analysis
-/reports/
-/releases/
-
-# ─────────────────────────────────────────────────────────────
-# Rust
-# ─────────────────────────────────────────────────────────────
-target/
-**/*.rs.bk
-# Cargo.lock is intentionally tracked for the application.
-
-# ─────────────────────────────────────────────────────────────
-# Environment & secrets
-# ─────────────────────────────────────────────────────────────
-.env
-.env.*
-.env.local
-.env.*.local
-.envrc
-*.env
-*.env.*
-!/.env
-!.env.example
-!**/.env.example
-!/.env.deployment.development.example
-!/compose.development.yaml
-!/Caddyfile.development
-!/Containerfile.web.development
-!/Containerfile.api.development
-!env-example/.env.api.development.example
-!env-example/.env.deployment.development.example
-!env-example/.env.deployment.example
-!env-example/.env.api.production.example
-!env-example/.env.web.development.example
-!env-example/.env.web.production.example
-!env-example/.env.auth-test.example
-**/.env *
-*.secret
-*.secrets
-secrets/
-credentials/
-
-# Local VPS deployment files
-/compose.yaml
-/.env.production
-/compose.vps.yaml
-/dump.rdb
-/apps/api/.env.example
-/apps/web/.env.example
-
-# Private keys and local credential stores
-*.pem
-*.key
-*.p12
-*.pfx
-*.jks
-*.keystore
-
-# Local database snapshots / files
-*.rdb
-*.sqlite
-*.sqlite3
-*.db
-
-# ─────────────────────────────────────────────────────────────
-# Editor / OS
-# ─────────────────────────────────────────────────────────────
+# Editor and operating-system artifacts
 .DS_Store
 Thumbs.db
-.vscode/*
-!.vscode/settings.json
+.vscode/
 .idea/
-**/.claude/settings.local.json
 *.swp
 *.swo
 *~
@@ -146,23 +146,3 @@ Thumbs.db
 *.rej
 *.bak
 *.backup
-
-# ─────────────────────────────────────────────────────────────
-# TypeScript
-# ─────────────────────────────────────────────────────────────
-*.tsbuildinfo
-
-# ─────────────────────────────────────────────────────────────
-# Test / Coverage
-# ─────────────────────────────────────────────────────────────
-coverage/
-.nyc_output/
-
-# ─────────────────────────────────────────────────────────────
-# Build artifacts
-# ─────────────────────────────────────────────────────────────
-build/
-tmp/
-temp/
-/EOF
-/apps/web/--port/

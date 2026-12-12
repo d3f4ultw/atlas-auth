@@ -26,6 +26,7 @@ export function parseComposeConfig(source) {
  */
 export function validateDeployment({
   composeConfig,
+  composeFile,
   apiEnvFile,
   webEnvFile,
   expectedWebPort,
@@ -64,10 +65,18 @@ export function validateDeployment({
   if (!isRecord(api)) add('rendered Compose configuration must define the api service')
   if (!isRecord(web) || !isRecord(api)) return { errors }
 
+  const composeDirectory = composeFile ? path.dirname(path.resolve(composeFile)) : undefined
+  if (!composeDirectory) {
+    add('the production Compose file path is required to validate service environment files')
+  } else {
+    validateServiceEnvFile('api', api, apiEnvFile, composeDirectory, add)
+    validateServiceEnvFile('web', web, webEnvFile, composeDirectory, add)
+  }
+
   // `podman-compose config` keeps env_file entries as references instead of
-  // expanding their values. Materialize the two operator-supplied service
-  // env files here, then apply explicit Compose environment entries last so
-  // the validator sees the same precedence as the running containers.
+  // expanding their values. Materialize the same operator-supplied files only
+  // after their service references match, then apply explicit Compose
+  // environment entries last to preserve runtime precedence.
   web.environment = mergeEffectiveEnvironment(web.environment, webEnvFile)
   api.environment = mergeEffectiveEnvironment(api.environment, apiEnvFile)
 
@@ -133,14 +142,32 @@ export function validateDeployment({
     'DATABASE_URL',
     'JWT_ACCESS_SECRET',
     'TOTP_ENCRYPTION_KEY',
+    'EMAIL_OUTBOX_ENCRYPTION_KEY',
+  ]) {
+    requireSecretFile('api', api, key, add)
+  }
+  for (const key of [
     'EMAIL_VERIFICATION_HEX_CUTOVER_AT',
     'CORS_ALLOWED_ORIGINS',
   ]) {
     requireValue('api', api, key, add)
   }
-  for (const key of ['NUXT_SECRET', 'NUXT_WEB_DB_URL', 'NUXT_AUTH_SERVER_BASE_URL', 'NUXT_PUBLIC_WEB_URL', 'AUTH_ORIGIN']) {
+  for (const key of ['NUXT_SECRET', 'NUXT_WEB_DB_URL']) {
+    requireSecretFile('web', web, key, add)
+  }
+  for (const key of ['NUXT_AUTH_SERVER_BASE_URL', 'NUXT_PUBLIC_WEB_URL', 'AUTH_ORIGIN']) {
     requireValue('web', web, key, add)
   }
+  for (const key of [
+    'REDIS_URL',
+    'SMTP_USER',
+    'SMTP_PASS',
+    'GOOGLE_CLIENT_SECRET',
+    'TURNSTILE_SECRET_KEY',
+  ]) {
+    validateOptionalSecretFileSource('api', api, key, add)
+  }
+  validateOptionalSecretFileSource('web', web, 'WEB_DATABASE_URL', add)
   requireCookieName('web', web, 'NUXT_AUTH_CHALLENGE_COOKIE_NAME', add)
   requireCookieName('web', web, 'NUXT_SENSITIVE_REAUTH_COOKIE_NAME', add)
   const challengeCookieName = textValue(environmentValue(web, 'NUXT_AUTH_CHALLENGE_COOKIE_NAME')).trim()
@@ -210,9 +237,8 @@ function validateGoogle(api, web, add) {
   const enabled = textValue(environmentValue(api, 'GOOGLE_OAUTH_ENABLED'))
   if (enabled !== 'true') return
 
-  for (const key of ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET']) {
-    requireValue('api', api, key, add)
-  }
+  requireValue('api', api, 'GOOGLE_CLIENT_ID', add)
+  requireSecretFile('api', api, 'GOOGLE_CLIENT_SECRET', add)
 
   const redirectValue = environmentValue(api, 'GOOGLE_OAUTH_REDIRECT_URL')
   const redirect = parseUrl(redirectValue)
@@ -245,7 +271,7 @@ function validateTurnstile(api, add) {
   const enabled = textValue(environmentValue(api, 'TURNSTILE_ENABLED'))
   if (enabled !== 'true') return
 
-  requireValue('api', api, 'TURNSTILE_SECRET_KEY', add)
+  requireSecretFile('api', api, 'TURNSTILE_SECRET_KEY', add)
   if (textValue(environmentValue(api, 'TURNSTILE_VERIFY_URL')) !== APPROVED_TURNSTILE_VERIFY_URL) {
     add('api.TURNSTILE_VERIFY_URL must exactly equal the approved HTTPS Cloudflare Siteverify endpoint')
   }
@@ -273,6 +299,23 @@ function mergeEffectiveEnvironment(composeEnvironment, envFile) {
   const fromFile = envFile && fs.existsSync(envFile) ? parseEnvFile(envFile) : {}
   const explicit = environmentRecord(composeEnvironment)
   return { ...fromFile, ...explicit }
+}
+
+function validateServiceEnvFile(name, service, expectedFile, composeDirectory, add) {
+  const value = service.env_file
+  const entries = typeof value === 'string' ? [value] : Array.isArray(value) ? value : []
+  if (entries.length !== 1 || typeof entries[0] !== 'string' || isUnset(entries[0])) {
+    add(`${name} service must reference exactly its configured production environment file`)
+    return
+  }
+
+  const reference = entries[0].trim()
+  const referencedFile = path.isAbsolute(reference)
+    ? path.resolve(reference)
+    : path.resolve(composeDirectory, reference)
+  if (!expectedFile || referencedFile !== path.resolve(expectedFile)) {
+    add(`${name} service must reference exactly its configured production environment file`)
+  }
 }
 
 function environmentRecord(environment) {
@@ -335,6 +378,27 @@ function requireValue(name, service, key, add) {
   }
 }
 
+function requireSecretFile(name, service, key, add) {
+  validateOptionalSecretFileSource(name, service, key, add)
+
+  const fileKey = `${key}_FILE`
+  if (isUnset(environmentValue(service, fileKey))) {
+    add(`${name}.${fileKey} is required in the effective production environment`)
+  }
+}
+
+function validateOptionalSecretFileSource(name, service, key, add) {
+  const fileKey = `${key}_FILE`
+  const filePath = environmentValue(service, fileKey)
+
+  if (hasEnvironmentKey(service, key)) {
+    add(`${name}.${key} must not be set directly in production; use ${fileKey}`)
+  }
+  if (hasEnvironmentKey(service, fileKey) && isUnset(filePath)) {
+    add(`${name}.${fileKey} must contain a private file path in production`)
+  }
+}
+
 function requireExact(name, service, key, expected, add) {
   if (textValue(environmentValue(service, key)) !== expected) {
     add(`${name}.${key} must be exactly ${expected}`)
@@ -371,6 +435,11 @@ function environmentValue(service, key) {
     }
   }
   return undefined
+}
+
+function hasEnvironmentKey(service, key) {
+  return isRecord(service?.environment)
+    && Object.prototype.hasOwnProperty.call(service.environment, key)
 }
 
 function textValue(value) {
@@ -660,6 +729,7 @@ function parseArgs(argv) {
   const options = {}
   const valueOptions = new Set([
     '--compose-config',
+    '--compose-file',
     '--api-env',
     '--web-env',
     '--expected-web-port',
@@ -680,7 +750,7 @@ function main() {
   let options
   try {
     options = parseArgs(process.argv.slice(2))
-    for (const key of ['compose_config', 'api_env', 'web_env', 'expected_web_port']) {
+    for (const key of ['compose_config', 'compose_file', 'api_env', 'web_env', 'expected_web_port']) {
       if (!options[key]) throw new Error(`missing required option --${key.replaceAll('_', '-')}`)
     }
   }
@@ -702,6 +772,7 @@ function main() {
 
   const result = validateDeployment({
     composeConfig,
+    composeFile: options.compose_file,
     apiEnvFile: options.api_env,
     webEnvFile: options.web_env,
     expectedWebPort: options.expected_web_port,

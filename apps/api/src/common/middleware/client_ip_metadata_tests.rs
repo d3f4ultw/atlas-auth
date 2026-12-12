@@ -136,8 +136,23 @@ async fn real_client_ip_metadata_consumers_never_receive_a_forged_value_from_an_
         .expect("untrusted metadata response");
 
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
     let body = to_bytes(response.into_body(), 1024)
         .await
         .expect("read untrusted metadata response");
-    assert_eq!(&body[..], b"internal server error");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("untrusted metadata error JSON"),
+        serde_json::json!({
+            "error": {
+                "code": "internal",
+                "message": "An internal error occurred",
+            }
+        })
+    );
 }

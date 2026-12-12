@@ -18,7 +18,7 @@ inspect_image_id() {
   local image_ref="$1"
   local image_id
 
-  if ! image_id="$(podman image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null)"; then
+  if ! image_id="$(podman --remote=false image inspect --format '{{.Id}}' "$image_ref" 2>/dev/null)"; then
     echo "Unable to inspect expected image: $image_ref" >&2
     return 1
   fi
@@ -37,7 +37,7 @@ inspect_label() {
   local inspect_format
 
   printf -v inspect_format '{{ index .Config.Labels "%s" }}' "$label_key"
-  podman image inspect --format "$inspect_format" "$image_ref" 2>/dev/null || true
+  podman --remote=false image inspect --format "$inspect_format" "$image_ref" 2>/dev/null || true
 }
 
 record_expected_image() {
@@ -87,7 +87,7 @@ verify_runtime_image() {
     return 1
   fi
 
-  if ! running_image_id="$(podman container inspect --format '{{.Image}}' "$container_name" 2>/dev/null)"; then
+  if ! running_image_id="$(podman --remote=false container inspect --format '{{.Image}}' "$container_name" 2>/dev/null)"; then
     echo "Runtime parity failed for $service: container inspection failed" >&2
     echo "  expected image ID: $expected_image_id" >&2
     echo "  running image ID: <not inspected>" >&2

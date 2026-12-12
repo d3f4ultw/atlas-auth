@@ -1,49 +1,53 @@
 #!/usr/bin/env bash
-# Development-only schema snapshot generation and validation.
-#
-# This script creates only uniquely named, disposable PostgreSQL 16 containers
-# and a temporary network. It never reads an environment file or accepts a
-# database URL, so it cannot target the development Compose volumes or a
-# production database by accident.
+# Native schema generation and independent canonical/snapshot validation
+# All database targets are explicit precreated isolated resources
+# Only an explicitly selected existing postgre container may supply pg_dump
 
+set +x
 set -euo pipefail
-
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-POSTGRES_IMAGE="${SCHEMA_POSTGRES_IMAGE:-docker.io/library/postgres:16-bookworm}"
-API_TOOL_IMAGE="${SCHEMA_API_TOOL_IMAGE:-atlas-auth-schema-api-tools:local}"
-WEB_TOOL_IMAGE="${SCHEMA_WEB_TOOL_IMAGE:-atlas-auth-schema-web-tools:local}"
-
 VALIDATION_ROOT=""
-NETWORK_NAME=""
-API_DB_CONTAINER=""
-WEB_DB_CONTAINER=""
-API_RUNNER_CONTAINER=""
-WEB_RUNNER_CONTAINER=""
-API_APP_CONTAINER=""
-
-API_DB_NAME="atlas_schema_api"
-API_DB_USER="atlas_schema_api"
-API_DB_PASSWORD="schema-validation-api-only"
-WEB_DB_NAME="atlas_schema_web"
-WEB_DB_USER="atlas_schema_web"
-WEB_DB_PASSWORD="schema-validation-web-only"
+NATIVE_DUMP_CONTAINER=""
+NATIVE_ACTIVE_KIND=""
+declare -a SNAPSHOT_CANDIDATES=()
+declare -A CANONICAL_DATABASES=() SNAPSHOT_DATABASES=() SOURCE_FINGERPRINTS=() CANDIDATES=()
 
 usage() {
     cat <<'EOF'
-Usage: scripts/database-schema-bootstrap <command>
+Usage: scripts/database-schema-bootstrap <command> [--native] [--all|--api|--web]
+                                        [--dump-container postgre]
 
 Commands:
-  generate        Generate schemas/api/schema.sql and schemas/web/schema.sql.
-  validate-static Validate generated markers, object allowlists, and no-data rules.
-  validate-fresh  Validate independent disposable snapshot-only and canonical
-                  migration bootstraps, then validate rows/objects.
-  check-drift     Compare canonical-migrations-only and snapshot-bootstrap catalogs.
+  generate        Migrate independent empty targets, generate candidate snapshots,
+                  restore and compare them before publishing either snapshot.
+  validate-static Check markers, portable fingerprints, inventories and no-data rules.
+  validate-fresh  Compare independent empty canonical and snapshot bootstraps.
+  check-drift     Compare the complete normalized canonical/snapshot schema dumps.
 
-The commands use only disposable containers and never accept a database URL.
+All runtime commands use native tools and explicit precreated isolated targets.
+They create no databases, roles, networks or containers and never fall back.
+Default scope is both schemas; historical `generate --native` remains API-only.
+
+Private environment:
+  SCHEMA_NATIVE_AUTHORIZED=true
+  PGHOST=127.0.0.1 or ::1, PGPORT, PGUSER, PGPASSWORD
+  SCHEMA_NATIVE_OWNER_ROLE=aa_rbac_<nonce>_owner (optional controlled NOLOGIN role)
+  SCHEMA_NATIVE_API_DATABASE=aa_rbac_<nonce>_api_canonical
+  SCHEMA_NATIVE_API_SNAPSHOT_DATABASE=aa_rbac_<nonce>_api_snapshot
+  SCHEMA_NATIVE_WEB_DATABASE=aa_rbac_<nonce>_web_canonical
+  SCHEMA_NATIVE_WEB_SNAPSHOT_DATABASE=aa_rbac_<nonce>_web_snapshot
+
+API-only aliases SCHEMA_NATIVE_DATABASE and SCHEMA_NATIVE_SNAPSHOT_DATABASE are
+accepted. Every selected database must be distinct, empty and explicitly owned
+by this task. Reset/recreate only task resources between runtime commands.
+PostgreSQL 19 server and dump tooling are required for both schemas.
+--dump-container postgre explicitly borrows only read-only clients from that
+existing authorized server, with endpoint/identity checks. No URL/password is
+passed in process arguments; no dotenv file is read. Web migrations require
+the exact pnpm version declared by package.json and existing dependencies.
 EOF
 }
 
@@ -57,31 +61,17 @@ require_tool() {
 }
 
 cleanup() {
+    local file
     set +e
-    if [[ -n "$API_APP_CONTAINER" ]]; then
-        podman rm -f "$API_APP_CONTAINER" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$API_RUNNER_CONTAINER" ]]; then
-        podman rm -f "$API_RUNNER_CONTAINER" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$WEB_RUNNER_CONTAINER" ]]; then
-        podman rm -f "$WEB_RUNNER_CONTAINER" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$API_DB_CONTAINER" ]]; then
-        podman rm -f "$API_DB_CONTAINER" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$WEB_DB_CONTAINER" ]]; then
-        podman rm -f "$WEB_DB_CONTAINER" >/dev/null 2>&1 || true
-    fi
-    if [[ -n "$NETWORK_NAME" ]]; then
-        podman network rm "$NETWORK_NAME" >/dev/null 2>&1 || true
-    fi
+    for file in "${SNAPSHOT_CANDIDATES[@]}"; do
+        rm -f -- "$file"
+    done
     if [[ -n "$VALIDATION_ROOT" && -d "$VALIDATION_ROOT" ]]; then
         rm -rf -- "$VALIDATION_ROOT"
     fi
 }
-
 trap cleanup EXIT
+
 
 source_files() {
     local directory="$1"
@@ -97,14 +87,16 @@ source_fingerprint() {
     local directory="$1"
     local file
     local -a files=()
-
     mapfile -t files < <(source_files "$directory")
     [[ "${#files[@]}" -gt 0 ]] || die "no .up.sql files found under $directory"
-
-    for file in "${files[@]}"; do
-        sha256sum "$REPO_ROOT/$file"
-    done | sha256sum | awk '{print $1}'
+    (
+        cd "$REPO_ROOT"
+        for file in "${files[@]}"; do
+            sha256sum "$file" || exit 1
+        done
+    ) | sha256sum | awk '{print $1}'
 }
+
 
 migration_versions() {
     local directory="$1"
@@ -153,12 +145,15 @@ validate_migration_versions() {
 expected_api_tables() {
     printf '%s\n' \
         _sqlx_migrations \
+        administrative_action_proofs \
+        administrative_audit_events \
         auth_challenges \
         email_change_tokens \
         email_outbox \
         email_verification_tokens \
         oauth_accounts \
         oauth_states \
+        owner_assignment \
         password_reset_cycles \
         password_reset_delivery_reservations \
         password_reset_tokens \
@@ -179,6 +174,9 @@ expected_web_tables() {
 
 expected_api_indexes() {
     printf '%s\n' \
+        administrative_audit_events_correlation_id_idx \
+        administrative_audit_events_happened_at_idx \
+        administrative_audit_events_target_user_id_idx \
         auth_challenges_user_active_idx \
         auth_challenges_user_id_idx \
         email_change_tokens_lookup_idx \
@@ -219,163 +217,8 @@ expected_web_indexes() {
     printf '%s\n' idx_app_user_profiles_auth_user_id idx_user_preferences_auth_user_id
 }
 
-ensure_tool_images() {
-    if ! podman image exists "$API_TOOL_IMAGE" >/dev/null 2>&1; then
-        podman build --file "$REPO_ROOT/Containerfile.api.development" \
-            --tag "$API_TOOL_IMAGE" "$REPO_ROOT"
-    fi
-
-    if ! podman image exists "$WEB_TOOL_IMAGE" >/dev/null 2>&1; then
-        podman build --file "$REPO_ROOT/Containerfile.web.development" \
-            --tag "$WEB_TOOL_IMAGE" "$REPO_ROOT"
-    fi
-}
-
-init_validation_workspace() {
-    VALIDATION_ROOT="$(mktemp -d "${SCHEMA_VALIDATION_TMPDIR:-/tmp}/atlas-schema-bootstrap.XXXXXX")"
-    NETWORK_NAME="atlas-schema-validation-network-$$"
-    API_DB_CONTAINER="atlas-schema-validation-api-$$"
-    WEB_DB_CONTAINER="atlas-schema-validation-web-$$"
-    API_RUNNER_CONTAINER="atlas-schema-validation-api-runner-$$"
-    WEB_RUNNER_CONTAINER="atlas-schema-validation-web-runner-$$"
-    API_APP_CONTAINER="atlas-schema-validation-api-app-$$"
-
-    mkdir -p "$VALIDATION_ROOT/api-target" "$VALIDATION_ROOT/cargo" \
-        "$VALIDATION_ROOT/web-pnpm-store"
-    podman network create "$NETWORK_NAME" >/dev/null
-}
-
-reset_database_container() {
-    local kind="$1"
-    if [[ "$kind" == api ]]; then
-        podman rm -f "$API_DB_CONTAINER" >/dev/null 2>&1 || true
-    else
-        podman rm -f "$WEB_DB_CONTAINER" >/dev/null 2>&1 || true
-    fi
-}
-
-wait_for_database() {
-    local container="$1"
-    local user="$2"
-    local database="$3"
-    local password="$4"
-    local attempt
-
-    for attempt in $(seq 1 60); do
-        if podman exec "$container" pg_isready -U "$user" -d "$database" >/dev/null 2>&1 \
-            && podman exec --env "PGPASSWORD=$password" "$container" \
-                psql --dbname="$database" --username="$user" --no-psqlrc \
-                --command='SELECT 1' >/dev/null 2>&1; then
-            sleep 1
-            if podman exec "$container" pg_isready -U "$user" -d "$database" >/dev/null 2>&1 \
-                && podman exec --env "PGPASSWORD=$password" "$container" \
-                    psql --dbname="$database" --username="$user" --no-psqlrc \
-                    --command='SELECT 1' >/dev/null 2>&1; then
-                return 0
-            fi
-        fi
-        sleep 1
-    done
-
-    die "PostgreSQL container did not become ready: $container"
-}
-
-start_database() {
-    local kind="$1"
-    local container database user password alias schema_file
-    local -a mount_args=()
-
-    if [[ "$kind" == api ]]; then
-        container="$API_DB_CONTAINER"
-        database="$API_DB_NAME"
-        user="$API_DB_USER"
-        password="$API_DB_PASSWORD"
-        alias="api-schema-db"
-        schema_file="${2:-}"
-    else
-        container="$WEB_DB_CONTAINER"
-        database="$WEB_DB_NAME"
-        user="$WEB_DB_USER"
-        password="$WEB_DB_PASSWORD"
-        alias="web-schema-db"
-        schema_file="${2:-}"
-    fi
-
-    if [[ -n "$schema_file" ]]; then
-        mount_args=(-v "$REPO_ROOT/$schema_file:/docker-entrypoint-initdb.d/10-${kind}-schema.sql:ro,Z")
-    fi
-
-    podman run --detach --name "$container" \
-        --network "$NETWORK_NAME" --network-alias "$alias" \
-        --env "POSTGRES_DB=$database" \
-        --env "POSTGRES_USER=$user" \
-        --env "POSTGRES_PASSWORD=$password" \
-        "${mount_args[@]}" \
-        "$POSTGRES_IMAGE" >/dev/null
-
-    wait_for_database "$container" "$user" "$database" "$password"
-}
-
-api_database_url() {
-    printf 'postgresql://%s:%s@api-schema-db:5432/%s' \
-        "$API_DB_USER" "$API_DB_PASSWORD" "$API_DB_NAME"
-}
-
-web_database_url() {
-    printf 'postgresql://%s:%s@web-schema-db:5432/%s' \
-        "$WEB_DB_USER" "$WEB_DB_PASSWORD" "$WEB_DB_NAME"
-}
-
-run_api_migrations() {
-    podman run --rm --name "$API_RUNNER_CONTAINER" \
-        --network "$NETWORK_NAME" \
-        --volume "$REPO_ROOT:/workspace:ro,Z" \
-        --volume "$VALIDATION_ROOT/api-target:/workspace/apps/api/target:Z" \
-        --volume "$VALIDATION_ROOT/cargo:/usr/local/cargo/registry:Z" \
-        --workdir /workspace/apps/api \
-        --env "DATABASE_URL=$(api_database_url)" \
-        --env APP_ENV=development \
-        "$API_TOOL_IMAGE" \
-        cargo run --quiet --bin api-db-migrate
-}
-
-run_web_migrations() {
-    podman run --rm --name "$WEB_RUNNER_CONTAINER" \
-        --network "$NETWORK_NAME" \
-        --volume "$REPO_ROOT:/source:ro,Z" \
-        --volume "$VALIDATION_ROOT/web-pnpm-store:/pnpm/store:Z" \
-        --tmpfs /workspace \
-        --tmpfs /workspace/node_modules \
-        --tmpfs /workspace/apps/web/node_modules \
-        --tmpfs /workspace/apps/web/.nuxt \
-        --workdir /workspace \
-        --env "NUXT_WEB_DB_URL=$(web_database_url)" \
-        --env CI=1 \
-        "$WEB_TOOL_IMAGE" \
-        bash -lc 'set -o pipefail; tar -C /source --exclude=.git --exclude=.codegraph --exclude=target --exclude=node_modules --exclude=.pnpm-store --exclude=.nuxt --exclude=".env*" -cf - . | tar -C /workspace -xf - && pnpm install --ignore-scripts --frozen-lockfile --reporter=append-only && pnpm --filter web db:migrate'
-}
-
-dump_database() {
-    local kind="$1"
-    local output="$2"
-    local container user database password
-
-    if [[ "$kind" == api ]]; then
-        container="$API_DB_CONTAINER"
-        user="$API_DB_USER"
-        database="$API_DB_NAME"
-        password="$API_DB_PASSWORD"
-    else
-        container="$WEB_DB_CONTAINER"
-        user="$WEB_DB_USER"
-        database="$WEB_DB_NAME"
-        password="$WEB_DB_PASSWORD"
-    fi
-
-    podman exec --env "PGPASSWORD=$password" "$container" \
-        pg_dump --dbname="$database" --username="$user" \
-        --schema-only --no-owner --no-privileges --no-comments \
-        | sed -E '/^\\(un)?restrict /d; /; Owner: -$/d' \
+normalize_dump() {
+    sed -E '/^\\(un)?restrict /d; /; Owner: -$/d' \
         | awk '
             { lines[NR] = $0 }
             END {
@@ -387,35 +230,7 @@ dump_database() {
                     print lines[line_number]
                 }
             }
-        ' > "$output"
-}
-
-write_snapshot() {
-    local kind="$1"
-    local dump_file="$2"
-    local output source_dir fingerprint versions
-
-    if [[ "$kind" == api ]]; then
-        output="$REPO_ROOT/schemas/api/schema.sql"
-        source_dir="apps/api/migrations"
-    else
-        output="$REPO_ROOT/schemas/web/schema.sql"
-        source_dir="apps/web/server/db/migrations"
-    fi
-
-    fingerprint="$(source_fingerprint "$source_dir")"
-    versions="$(migration_versions "$source_dir")"
-    mkdir -p "$(dirname "$output")"
-
-    {
-        printf '%s\n' "-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT."
-        printf '%s\n' "-- PostgreSQL: 16"
-        printf '%s\n' "-- Source migration fingerprint: $fingerprint"
-        printf '%s\n' "-- Migration versions: $versions"
-        printf '%s\n' '-- Snapshot contains schema definitions only; migration-history rows are omitted.'
-        cat "$dump_file"
-    } > "$output.tmp"
-    mv -- "$output.tmp" "$output"
+        '
 }
 
 strip_sql_comments() {
@@ -456,6 +271,214 @@ strip_sql_comments() {
     ' "$input" > "$output"
 }
 
+# Ignore function definitions while rejecting data-loading statements executed on restore
+assert_no_top_level_data() {
+    local input="$1"
+    python3 - "$input" <<'PYSQL'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+statement = []
+string_literals = []
+position = 0
+length = len(text)
+
+
+def fail():
+    print("ERROR: snapshot contains data-loading or unsupported SQL", file=sys.stderr)
+    raise SystemExit(1)
+
+
+identifier = r"[A-Za-z_][A-Za-z_0-9$]*"
+qualified_identifier = rf"{identifier}(?:\s*\.\s*{identifier})?"
+check_constraint = re.compile(
+    rf"ALTER\s+TABLE\s+(?:(ONLY)\s+)?{qualified_identifier}"
+    rf"\s+ADD\s+CONSTRAINT\s+{identifier}\s+CHECK\s*\(",
+    flags=re.I,
+)
+other_only_constraint = re.compile(
+    rf"ALTER\s+TABLE\s+ONLY\s+{qualified_identifier}"
+    rf"\s+ADD\s+CONSTRAINT\s+{identifier}\s+"
+    rf"(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|EXCLUDE)\b",
+    flags=re.I,
+)
+
+
+def closing_parenthesis(sql, opening):
+    depth = 0
+    for index in range(opening, len(sql)):
+        if sql[index] == "(":
+            depth += 1
+        elif sql[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def has_single_balanced_action(sql):
+    depth = 0
+    for char in sql:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif char == "," and depth == 0:
+            return False
+    return depth == 0
+
+
+def finish_statement():
+    global statement, string_literals
+    sql = "".join(statement).strip()
+    literals = string_literals
+    statement = []
+    string_literals = []
+    if not sql:
+        return
+
+    if re.match(r"SET\b", sql, flags=re.I):
+        values = {
+            "statement_timeout": "0",
+            "lock_timeout": "0",
+            "idle_in_transaction_session_timeout": "0",
+            "transaction_timeout": "0",
+            "standard_conforming_strings": "on",
+            "check_function_bodies": "false",
+            "xmloption": "content",
+            "client_min_messages": "warning",
+            "row_security": "off",
+            "default_table_access_method": "heap",
+        }
+        match = re.fullmatch(r"SET\s+([a-z_]+)\s*=\s*([a-z0-9_]*)\s*", sql, flags=re.I)
+        if not match:
+            fail()
+        name, value = (part.lower() for part in match.groups())
+        if name == "client_encoding":
+            if value or literals != ["'UTF8'"]:
+                fail()
+        elif name == "default_tablespace":
+            if value or literals != ["''"]:
+                fail()
+        elif name not in values or value != values[name] or literals:
+            fail()
+        return
+
+    if re.match(r"SELECT\b", sql, flags=re.I):
+        if not re.fullmatch(
+            r"SELECT\s+pg_catalog\.set_config\s*\(\s*,\s*,\s*false\s*\)", sql, flags=re.I
+        ) or literals != ["'search_path'", "''"]:
+            fail()
+        return
+
+    if re.match(r"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b", sql, flags=re.I):
+        return
+    if re.fullmatch(r"CREATE\s+EXTENSION\s+IF\s+NOT\s+EXISTS\s+pgcrypto\s+WITH\s+SCHEMA\s+public", sql, flags=re.I):
+        return
+    if re.match(r"CREATE\s+TABLE\b", sql, flags=re.I):
+        # CREATE TABLE AS may execute arbitrary functions during restore
+        if re.search(r"\bAS\b", sql, flags=re.I):
+            fail()
+        return
+    if re.match(r"CREATE\s+(?:UNIQUE\s+)?INDEX\b", sql, flags=re.I):
+        return
+    if re.match(r"CREATE\s+TRIGGER\b", sql, flags=re.I):
+        return
+    match = check_constraint.match(sql)
+    if match:
+        closing = closing_parenthesis(sql, match.end() - 1)
+        if closing is None:
+            fail()
+        suffix = sql[closing + 1 :].strip()
+        if not (re.fullmatch(r"NOT\s+VALID", suffix, flags=re.I) or (match.group(1) and not suffix)):
+            fail()
+        return
+    if other_only_constraint.match(sql) and has_single_balanced_action(sql):
+        return
+    fail()
+
+
+while position < length:
+    if text.startswith("--", position):
+        end = text.find("\n", position + 2)
+        position = length if end < 0 else end
+        statement.append(" ")
+        continue
+    if text.startswith("/*", position):
+        position += 2
+        depth = 1
+        while position < length and depth:
+            if text.startswith("/*", position):
+                depth += 1
+                position += 2
+            elif text.startswith("*/", position):
+                depth -= 1
+                position += 2
+            else:
+                position += 1
+        if depth:
+            fail()
+        statement.append(" ")
+        continue
+    char = text[position]
+    if char in ("'", '"'):
+        quote = char
+        quote_start = position
+        escape_string = quote == "'" and position > 0 and text[position - 1] in "eE" and (
+            position < 2 or not (text[position - 2].isalnum() or text[position - 2] in "_$")
+        )
+        position += 1
+        closed = False
+        while position < length:
+            if escape_string and text[position] == "\\":
+                position += 2
+            elif text[position] == quote:
+                if position + 1 < length and text[position + 1] == quote:
+                    position += 2
+                else:
+                    position += 1
+                    closed = True
+                    break
+            else:
+                position += 1
+        if not closed:
+            fail()
+        if quote == "'":
+            string_literals.append(text[quote_start:position])
+            statement.append(" ")
+        else:
+            # Preserve identifier position without interpreting its quoted contents
+            statement.append("__quoted_identifier__")
+        continue
+    if char == "$":
+        match = re.match(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$", text[position:])
+        if match:
+            prefix = "".join(statement)
+            if not re.match(r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b", prefix, flags=re.I):
+                fail()
+            tag = match.group(0)
+            end = text.find(tag, position + len(tag))
+            if end < 0:
+                fail()
+            position = end + len(tag)
+            statement.append(" ")
+            continue
+    if char == "\\":
+        # psql meta-commands are not part of the normalized snapshot format
+        fail()
+    if char == ";":
+        finish_statement()
+    else:
+        statement.append(char)
+    position += 1
+
+finish_statement()
+PYSQL
+}
+
 actual_tables() {
     local input="$1"
     rg '^CREATE TABLE ' "$input" \
@@ -476,11 +499,11 @@ validate_snapshot_static() {
     local source_dir fingerprint versions
 
     if [[ "$kind" == api ]]; then
-        file="$REPO_ROOT/schemas/api/schema.sql"
+        file="${2:-$REPO_ROOT/schemas/api/schema.sql}"
         source_dir="apps/api/migrations"
         expected="$VALIDATION_ROOT/expected-api-tables"
     else
-        file="$REPO_ROOT/schemas/web/schema.sql"
+        file="${2:-$REPO_ROOT/schemas/web/schema.sql}"
         source_dir="apps/web/server/db/migrations"
         expected="$VALIDATION_ROOT/expected-web-tables"
     fi
@@ -490,6 +513,14 @@ validate_snapshot_static() {
     versions="$(migration_versions "$source_dir")"
     rg -q -F -- '-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.' "$file" \
         || die "missing generated-file marker: ${file#$REPO_ROOT/}"
+    rg -q -x -F -- '-- PostgreSQL: 19' "$file" \
+        || die 'snapshot requires the approved PostgreSQL 19 format'
+    rg -q -x -F -- '-- Fingerprint format: repository-relative-sha256-v1' "$file" \
+        || die 'snapshot requires a portable repository-relative fingerprint'
+    rg -q -x -F -- '-- Dump source PostgreSQL: 19' "$file" \
+        || die 'snapshot must record its PostgreSQL 19 source'
+    rg -q -x -F -- '-- Dump client PostgreSQL: 19' "$file" \
+        || die 'snapshot must record its matching PostgreSQL 19 dump client'
     rg -q -F -- "-- Source migration fingerprint: $fingerprint" "$file" \
         || die "source migration fingerprint mismatch: ${file#$REPO_ROOT/}"
     rg -q -F -- "-- Migration versions: $versions" "$file" \
@@ -524,9 +555,8 @@ validate_snapshot_static() {
 
     stripped="$VALIDATION_ROOT/${kind}-schema-stripped.sql"
     strip_sql_comments "$file" "$stripped"
-    if rg -n -i '(^|;)[[:space:]]*(INSERT|COPY|MERGE|UPDATE|DELETE|TRUNCATE)([[:space:];]|$)' "$stripped"; then
-        die "data-loading statement found in ${file#$REPO_ROOT/}"
-    fi
+    assert_no_top_level_data "$file" \
+        || die "data-loading or unsupported SQL found in ${file#$REPO_ROOT/}"
     if rg -n '[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}' "$stripped"; then
         die "email literal found in ${file#$REPO_ROOT/}"
     fi
@@ -540,38 +570,117 @@ validate_snapshot_static() {
     fi
 }
 
+snapshot_content() {
+    local kind="$1" dump_file="$2" fingerprint="$3"
+    local source_dir
+    source_dir="$(migration_directory "$kind")"
+    printf '%s\n' '-- GENERATED FILE: database-schema-bootstrap; DO NOT EDIT.'
+    printf '%s\n' '-- PostgreSQL: 19'
+    printf '%s\n' '-- Dump source PostgreSQL: 19'
+    printf '%s\n' '-- Dump client PostgreSQL: 19'
+    printf '%s\n' '-- Fingerprint format: repository-relative-sha256-v1'
+    printf '%s\n' "-- Source migration fingerprint: $fingerprint"
+    printf '%s\n' "-- Migration versions: $(migration_versions "$source_dir")"
+    printf '%s\n' '-- Snapshot contains schema definitions only; migration-history rows are omitted.'
+    cat "$dump_file"
+}
+
+migration_directory() {
+    if [[ "$1" == api ]]; then
+        printf '%s\n' apps/api/migrations
+    else
+        printf '%s\n' apps/web/server/db/migrations
+    fi
+}
+
 validate_static() {
+    local kind
     require_tool rg
     require_tool sha256sum
+    require_tool python3
     VALIDATION_ROOT="$(mktemp -d /tmp/atlas-schema-static.XXXXXX)"
-    validate_migration_versions apps/api/migrations
-    validate_migration_versions apps/web/server/db/migrations
-    validate_snapshot_static api
-    validate_snapshot_static web
-    printf '%s\n' 'Static schema validation passed.'
+    for kind in "$@"; do
+        validate_migration_versions "$(migration_directory "$kind")"
+        validate_snapshot_static "$kind"
+    done
+    printf '%s\n' 'Static schema validation passed for the selected scope.'
+}
+
+
+native_psql_query() {
+    local query="$1"
+    timeout 45s psql --no-psqlrc --no-password --quiet --set ON_ERROR_STOP=1 \
+        --tuples-only --no-align --command "$query" 2> /dev/null \
+        || die 'native PostgreSQL query failed; connection diagnostics are not collected'
 }
 
 psql_query() {
-    local kind="$1"
-    local query="$2"
-    local container user database password
-
-    if [[ "$kind" == api ]]; then
-        container="$API_DB_CONTAINER"
-        user="$API_DB_USER"
-        database="$API_DB_NAME"
-        password="$API_DB_PASSWORD"
-    else
-        container="$WEB_DB_CONTAINER"
-        user="$WEB_DB_USER"
-        database="$WEB_DB_NAME"
-        password="$WEB_DB_PASSWORD"
-    fi
-
-    podman exec --env "PGPASSWORD=$password" "$container" \
-        psql --dbname="$database" --username="$user" --no-psqlrc \
-        --tuples-only --no-align --command="$query" | tr -d '[:space:]'
+    [[ "$1" == "$NATIVE_ACTIVE_KIND" ]] || die 'schema query kind differs from the selected target'
+    native_psql_query "$2" | tr -d '[:space:]'
 }
+
+native_dump_version() {
+    if [[ -n "$NATIVE_DUMP_CONTAINER" ]]; then
+        timeout 15s podman exec --user postgres "$NATIVE_DUMP_CONTAINER" pg_dump --version 2> /dev/null \
+            || die 'the explicitly selected existing dump container is unavailable'
+    else
+        pg_dump --version
+    fi
+}
+
+verify_native_dump_source() {
+    local mapping mapping_output mapping_matches=false native_identity container_identity port_number
+    local identity_query="SELECT current_database(), (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = current_database()), current_setting('server_version_num')"
+    [[ -n "$NATIVE_DUMP_CONTAINER" ]] || return 0
+    port_number=$((10#$PGPORT))
+    mapping_output="$(timeout 15s podman port "$NATIVE_DUMP_CONTAINER" 5432/tcp 2> /dev/null)" \
+        || die 'the explicitly selected container port mapping is unavailable'
+    while IFS= read -r mapping; do
+        if [[ "$mapping" == "$PGHOST:$port_number" || "$mapping" == "[$PGHOST]:$port_number" \
+            || ( "$PGHOST" == 127.0.0.1 && "$mapping" == "0.0.0.0:$port_number" ) \
+            || ( "$PGHOST" == ::1 && ( "$mapping" == "[::]:$port_number" || "$mapping" == ":::$port_number" ) ) ]]; then
+            mapping_matches=true
+        fi
+    done <<< "$mapping_output"
+    [[ "$mapping_matches" == true ]] \
+        || die 'native endpoint does not match the explicitly selected container port mapping'
+    native_identity="$(native_psql_query "$identity_query")" \
+        || die 'native dump source identity check failed; diagnostics are not collected'
+    container_identity="$(timeout 45s podman exec --user postgres "$NATIVE_DUMP_CONTAINER" \
+        env -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE \
+        'PGOPTIONS=-c statement_timeout=30000 -c lock_timeout=5000' \
+        psql --host=/var/run/postgresql --port=5432 \
+        --username=postgres --dbname="$PGDATABASE" --no-psqlrc --no-password \
+        --quiet --set ON_ERROR_STOP=1 --tuples-only --no-align \
+        --command "$identity_query" 2> /dev/null)" \
+        || die 'container dump source identity check failed; diagnostics are not collected'
+    assert_equal 'native/container database identity, OID and server version' \
+        "$native_identity" "$container_identity"
+}
+
+native_schema_dump() {
+    verify_native_dump_source
+    if [[ -n "$NATIVE_DUMP_CONTAINER" ]]; then
+        timeout 90s podman exec --user postgres "$NATIVE_DUMP_CONTAINER" \
+            env -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE \
+            'PGOPTIONS=-c statement_timeout=30000 -c lock_timeout=5000' \
+            pg_dump --host=/var/run/postgresql --port=5432 \
+            --username=postgres --dbname="$PGDATABASE" --no-password \
+            --schema-only --no-owner --no-privileges --no-comments 2> /dev/null
+    else
+        timeout 90s pg_dump --no-password --schema-only --no-owner --no-privileges --no-comments 2> /dev/null
+    fi
+}
+
+assert_native_table_inventory() {
+    local kind="$1"
+    "expected_${kind}_tables" > "$VALIDATION_ROOT/expected-${kind}-catalog-tables"
+    native_psql_query "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename" \
+        > "$VALIDATION_ROOT/actual-${kind}-catalog-tables"
+    diff -u "$VALIDATION_ROOT/expected-${kind}-catalog-tables" "$VALIDATION_ROOT/actual-${kind}-catalog-tables" \
+        || die "unexpected public table inventory in $kind target"
+}
+
 
 assert_equal() {
     local label="$1"
@@ -598,10 +707,10 @@ assert_zero_application_rows() {
 assert_api_catalog() {
     assert_equal 'API pgcrypto extension count' 1 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
-    assert_equal 'API foreign-key constraint count' 27 \
+    assert_equal 'API foreign-key constraint count' 29 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
-    assert_equal 'API required security/schema column count' 7 \
-        "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND (table_name = 'users' AND column_name IN ('name','first_name','last_name','email_verification_generation') OR table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted') OR table_name = 'email_verification_tokens' AND column_name = 'generation')")"
+    assert_equal 'API required security/schema column count' 8 \
+        "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND (table_name = 'users' AND column_name IN ('name','first_name','last_name','email_verification_generation','role') OR table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted') OR table_name = 'email_verification_tokens' AND column_name = 'generation')")"
 }
 
 assert_web_catalog() {
@@ -633,7 +742,7 @@ assert_fresh_catalog() {
     local expected_tables history_table history_count
 
     if [[ "$kind" == api ]]; then
-        expected_tables=19
+        expected_tables=22
         history_table=_sqlx_migrations
     else
         expected_tables=3
@@ -656,197 +765,272 @@ assert_fresh_catalog() {
 assert_migrated_catalog() {
     local kind="$1"
     local directory="$2"
-
+    assert_native_table_inventory "$kind"
     if [[ "$kind" == api ]]; then
         assert_api_catalog
+        assert_equal 'API failed migration rows' 0 \
+            "$(psql_query api 'SELECT count(*) FROM public._sqlx_migrations WHERE NOT success')"
     else
-        assert_equal 'Web API/Auth table count' 0 \
-            "$(psql_query web "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename IN ('users','sessions','refresh_tokens','oauth_accounts','security_events','password_reset_tokens','oauth_states','recovery_codes','auth_challenges','two_factor_pending','email_change_tokens','email_verification_tokens','password_reset_cycles','password_reset_delivery_reservations','email_outbox','registration_work','_sqlx_migrations')")"
         assert_web_catalog
     fi
-
     assert_migration_history "$kind" "$directory"
     assert_zero_application_rows "$kind"
 }
 
-run_api_health_check() {
-    local health_attempt
-    podman run --detach --name "$API_APP_CONTAINER" \
-        --network "$NETWORK_NAME" \
-        --volume "$REPO_ROOT:/workspace:ro,Z" \
-        --volume "$VALIDATION_ROOT/api-target:/workspace/apps/api/target:Z" \
-        --volume "$VALIDATION_ROOT/cargo:/usr/local/cargo/registry:Z" \
-        --workdir /workspace/apps/api \
-        --env "DATABASE_URL=$(api_database_url)" \
-        --env APP_ENV=development \
-        --env APP_HOST=0.0.0.0 \
-        --env APP_PORT=3000 \
-        --env JWT_ACCESS_SECRET=development-schema-validation-secret-32 \
-        --env EMAIL_PROVIDER=disabled \
-        --env GOOGLE_OAUTH_ENABLED=false \
-        --env TURNSTILE_ENABLED=false \
-        --env REDIS_ENABLED=false \
-        --env AUTH_CLIENT_IP_MODE=local-development \
-        --env RUST_LOG=warn \
-        "$API_TOOL_IMAGE" \
-        cargo run --quiet --bin api >/dev/null
+select_native_target() {
+    local kind="$1" path="$2"
+    NATIVE_ACTIVE_KIND="$kind"
+    if [[ "$path" == canonical ]]; then
+        PGDATABASE="${CANONICAL_DATABASES[$kind]}"
+    else
+        PGDATABASE="${SNAPSHOT_DATABASES[$kind]}"
+    fi
+    export PGDATABASE
+}
 
-    for health_attempt in $(seq 1 180); do
-        if podman exec "$API_APP_CONTAINER" curl --fail --silent \
-            http://127.0.0.1:3000/api/health/db >/dev/null 2>&1; then
-            return 0
+assert_native_identity() {
+    local identity server_version effective_role
+    effective_role="${SCHEMA_NATIVE_OWNER_ROLE:-$PGUSER}"
+    identity="$(native_psql_query 'SELECT current_database(), session_user, current_user')"
+    assert_equal 'native database/login/effective-role identity' \
+        "$PGDATABASE|$PGUSER|$effective_role" "$identity"
+    if [[ -n "${SCHEMA_NATIVE_OWNER_ROLE:-}" ]]; then
+        assert_equal 'native object owner NOLOGIN' t \
+            "$(native_psql_query 'SELECT NOT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = current_user')"
+    fi
+    server_version="$(native_psql_query 'SHOW server_version_num')"
+    [[ "$server_version" =~ ^[0-9]+$ && "$server_version" -ge 190000 && "$server_version" -lt 200000 ]] \
+        || die 'schema workflows require the approved PostgreSQL 19 server'
+    verify_native_dump_source
+}
+
+assert_native_empty() {
+    assert_equal 'native target user objects' 0 \
+        "$(native_psql_query "SELECT (SELECT count(*) FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace) + (SELECT count(*) FROM pg_catalog.pg_proc WHERE pronamespace = 'public'::regnamespace) + (SELECT count(*) FROM pg_catalog.pg_type WHERE typnamespace = 'public'::regnamespace)")"
+    assert_equal 'native target additional schemas' 0 \
+        "$(native_psql_query "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname NOT IN ('public','information_schema') AND nspname !~ '^pg_'")"
+    assert_equal 'native target additional extensions' 0 \
+        "$(native_psql_query "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql'")"
+}
+
+native_preflight() {
+    local operation="$1" kind path database initial_database="${PGDATABASE:-}" dump_major declared_pnpm actual_pnpm
+    shift
+    local -A seen=()
+    [[ "${SCHEMA_NATIVE_AUTHORIZED:-}" == true ]] \
+        || die 'runtime schema commands require SCHEMA_NATIVE_AUTHORIZED=true and explicit isolated target pairs'
+    [[ "${PGHOST:-}" == 127.0.0.1 || "${PGHOST:-}" == ::1 ]] \
+        || die 'native schema commands require an explicit loopback PGHOST'
+    [[ "${PGPORT:-}" =~ ^[0-9]{1,5}$ ]] || die 'an explicit numeric PGPORT is required'
+    (( 10#$PGPORT > 0 && 10#$PGPORT <= 65535 )) || die 'PGPORT is out of range'
+    [[ "${PGUSER:-}" =~ ^[a-z_][a-z0-9_]*$ && -n "${PGPASSWORD:-}" ]] \
+        || die 'an explicit PostgreSQL role and private PGPASSWORD are required'
+    [[ -z "${PGOPTIONS:-}${PGSERVICE:-}${PGSERVICEFILE:-}${PGHOSTADDR:-}${PGPASSFILE:-}" ]] \
+        || die 'native schema commands reject alternate libpq routing/options/password-file settings'
+    if [[ -n "${SCHEMA_NATIVE_OWNER_ROLE:-}" ]]; then
+        [[ "$SCHEMA_NATIVE_OWNER_ROLE" =~ ^aa_rbac_[a-z0-9_]+_owner$ ]] \
+            || die 'SCHEMA_NATIVE_OWNER_ROLE must select an isolated aa_rbac_*_owner role'
+    fi
+    require_tool psql
+    require_tool python3
+    require_tool rg
+    require_tool sha256sum
+    require_tool timeout
+    if [[ -n "$NATIVE_DUMP_CONTAINER" ]]; then
+        [[ "$NATIVE_DUMP_CONTAINER" == postgre ]] \
+            || die 'only the explicitly authorized existing postgre dump container is supported'
+        require_tool podman
+    else
+        require_tool pg_dump
+    fi
+    for kind in "$@"; do
+        if [[ "$kind" == api ]]; then
+            CANONICAL_DATABASES[$kind]="${SCHEMA_NATIVE_API_DATABASE:-${SCHEMA_NATIVE_DATABASE:-}}"
+            SNAPSHOT_DATABASES[$kind]="${SCHEMA_NATIVE_API_SNAPSHOT_DATABASE:-${SCHEMA_NATIVE_SNAPSHOT_DATABASE:-}}"
+            require_tool cargo
+        else
+            CANONICAL_DATABASES[$kind]="${SCHEMA_NATIVE_WEB_DATABASE:-}"
+            SNAPSHOT_DATABASES[$kind]="${SCHEMA_NATIVE_WEB_SNAPSHOT_DATABASE:-}"
+            require_tool pnpm
+            declared_pnpm="$(python3 - "$REPO_ROOT/package.json" <<'PYVERSION'
+import json, sys
+with open(sys.argv[1]) as source:
+    manager = json.load(source).get('packageManager', '')
+if not manager.startswith('pnpm@'):
+    raise SystemExit('the project must declare its pnpm version')
+print(manager.removeprefix('pnpm@').split('+', 1)[0])
+PYVERSION
+            )"
+            actual_pnpm="$(cd "$REPO_ROOT" && COREPACK_ENABLE_NETWORK=0 pnpm --version 2> /dev/null)" \
+                || die 'the declared native pnpm version is unavailable'
+            assert_equal 'declared native pnpm version' "$declared_pnpm" "$actual_pnpm"
         fi
-        sleep 1
+        for path in canonical snapshot; do
+            if [[ "$path" == canonical ]]; then database="${CANONICAL_DATABASES[$kind]}"; else database="${SNAPSHOT_DATABASES[$kind]}"; fi
+            [[ "$database" =~ ^aa_rbac_[a-z0-9_]+$ && "${#database}" -le 63 ]] \
+                || die "an explicit precreated isolated aa_rbac_* $kind $path database is required"
+            [[ -z "${seen[$database]:-}" ]] || die 'all selected canonical/snapshot targets must be distinct'
+            seen[$database]=true
+        done
     done
-
-    podman logs "$API_APP_CONTAINER" 2>&1 | tail -n 80 >&2 || true
-    die 'API /api/health/db did not pass in the disposable validation container'
+    [[ -z "$initial_database" || -n "${seen[$initial_database]:-}" ]] \
+        || die 'inherited PGDATABASE is outside the explicitly selected isolated targets'
+    dump_major="$(native_dump_version | sed -nE 's/.*\) ([0-9]+)\..*/\1/p')"
+    [[ "$dump_major" == 19 ]] || die 'schema workflows require a matching PostgreSQL 19 pg_dump before mutation'
+    umask 077
+    VALIDATION_ROOT="$(mktemp -d /tmp/atlas-schema-native.XXXXXX)"
+    export PGCONNECT_TIMEOUT=5 PGAPPNAME=aa-schema-native
+    export PGOPTIONS='-c statement_timeout=30000 -c lock_timeout=5000'
+    if [[ -n "${SCHEMA_NATIVE_OWNER_ROLE:-}" ]]; then PGOPTIONS+=" -c role=$SCHEMA_NATIVE_OWNER_ROLE"; fi
+    for kind in "$@"; do
+        validate_migration_versions "$(migration_directory "$kind")"
+        SOURCE_FINGERPRINTS[$kind]="$(source_fingerprint "$(migration_directory "$kind")")"
+        if [[ "$operation" != generate ]]; then validate_snapshot_static "$kind"; fi
+        for path in canonical snapshot; do
+            select_native_target "$kind" "$path"
+            assert_native_identity
+            assert_native_empty
+        done
+    done
 }
 
-validate_fresh() {
-    require_tool podman
-    require_tool rg
-    require_tool sha256sum
-    [[ -f "$REPO_ROOT/schemas/api/schema.sql" ]] || die 'generate snapshots first'
-    [[ -f "$REPO_ROOT/schemas/web/schema.sql" ]] || die 'generate snapshots first'
-
-    init_validation_workspace
-    validate_migration_versions apps/api/migrations
-    validate_migration_versions apps/web/server/db/migrations
-    ensure_tool_images
-
-    # Snapshot-only path: the final snapshot is the complete schema and must
-    # not be followed by a replay of the canonical migrations.
-    start_database api schemas/api/schema.sql
-    start_database web schemas/web/schema.sql
-    validate_snapshot_static api
-    validate_snapshot_static web
-    assert_fresh_catalog api
-    assert_fresh_catalog web
-
-    # Canonical path: use a different empty database state and apply every
-    # migration from the source tree.
-    reset_database_container api
-    start_database api
-    run_api_migrations
-    assert_migrated_catalog api apps/api/migrations
-    run_api_health_check
-
-    reset_database_container web
-    start_database web
-    run_web_migrations
-    assert_migrated_catalog web apps/web/server/db/migrations
-
-    printf '%s\n' 'Fresh snapshot-only and canonical migration validation passed.'
+native_database_url() {
+    python3 - <<'PYURL'
+import os
+from urllib.parse import quote
+host = os.environ['PGHOST']
+if ':' in host:
+    host = '[' + host + ']'
+print('postgresql://' + quote(os.environ['PGUSER'], safe='') + ':'
+      + quote(os.environ['PGPASSWORD'], safe='') + '@' + host + ':'
+      + os.environ['PGPORT'] + '/' + quote(os.environ['PGDATABASE'], safe='')
+      + '?options=' + quote(os.environ['PGOPTIONS'], safe=''))
+PYURL
 }
 
-canonical_dump() {
-    local kind="$1"
-    local output="$2"
-    reset_database_container "$kind"
-    start_database "$kind"
+native_run_migrations() {
+    local kind="$1" private_url
+    private_url="$(native_database_url)"
     if [[ "$kind" == api ]]; then
-        run_api_migrations
+        if ! (cd "$REPO_ROOT" && DATABASE_URL="$private_url" APP_ENV=development \
+            timeout 300s cargo run --offline --quiet --manifest-path apps/api/Cargo.toml --bin api-db-migrate) > /dev/null 2>&1; then
+            unset private_url
+            die 'native canonical API migration failed; credential-bearing output is not collected'
+        fi
     else
-        run_web_migrations
+        if ! (cd "$REPO_ROOT" && NUXT_WEB_DB_URL="$private_url" COREPACK_ENABLE_NETWORK=0 \
+            timeout 120s pnpm --filter web run db:migrate) > /dev/null 2>&1; then
+            unset private_url
+            die 'native canonical Web migration failed; credential-bearing output is not collected'
+        fi
     fi
-    dump_database "$kind" "$output"
+    unset private_url
 }
 
-snapshot_bootstrap_dump() {
+native_restore_snapshot() {
+    local file="$1"
+    timeout 90s psql --no-psqlrc --no-password --quiet --set ON_ERROR_STOP=1 \
+        --single-transaction --file "$file" > /dev/null 2>&1 \
+        || die 'isolated snapshot restore failed; credential-bearing output is not collected'
+}
+
+assert_source_unchanged() {
     local kind="$1"
-    local output="$2"
-    reset_database_container "$kind"
-    if [[ "$kind" == api ]]; then
-        start_database api schemas/api/schema.sql
-        assert_fresh_catalog api
+    assert_equal "$kind source fingerprint remains unchanged" "${SOURCE_FINGERPRINTS[$kind]}" \
+        "$(source_fingerprint "$(migration_directory "$kind")")"
+}
+
+native_workflow() {
+    local operation="$1" kind canonical_dump snapshot_dump candidate source_file
+    shift
+    native_preflight "$operation" "$@"
+    for kind in "$@"; do
+        select_native_target "$kind" canonical
+        assert_native_identity
+        assert_native_empty
+        native_run_migrations "$kind"
+        assert_source_unchanged "$kind"
+        assert_migrated_catalog "$kind" "$(migration_directory "$kind")"
+        if [[ -n "${SCHEMA_NATIVE_OWNER_ROLE:-}" ]]; then
+            assert_equal "$kind migrated table ownership" 0 \
+                "$(native_psql_query "SELECT count(*) FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r','p','S') AND relowner <> current_user::regrole")"
+        fi
+        canonical_dump="$VALIDATION_ROOT/$kind-canonical.sql"
+        if ! native_schema_dump | normalize_dump > "$canonical_dump"; then die "$kind canonical schema dump failed"; fi
+        assert_source_unchanged "$kind"
+        if [[ "$operation" == generate ]]; then
+            candidate="$(mktemp "$REPO_ROOT/schemas/$kind/.schema.sql.native.XXXXXX")"
+            SNAPSHOT_CANDIDATES+=("$candidate")
+            CANDIDATES[$kind]="$candidate"
+            snapshot_content "$kind" "$canonical_dump" "${SOURCE_FINGERPRINTS[$kind]}" > "$candidate"
+            validate_snapshot_static "$kind" "$candidate"
+            source_file="$candidate"
+        else
+            source_file="$REPO_ROOT/schemas/$kind/schema.sql"
+        fi
+        select_native_target "$kind" snapshot
+        assert_native_identity
+        assert_native_empty
+        native_restore_snapshot "$source_file"
+        assert_native_table_inventory "$kind"
+        assert_fresh_catalog "$kind"
+        snapshot_dump="$VALIDATION_ROOT/$kind-snapshot.sql"
+        if ! native_schema_dump | normalize_dump > "$snapshot_dump"; then die "$kind restored schema dump failed"; fi
+        cmp -- "$canonical_dump" "$snapshot_dump" \
+            || die "$kind canonical-migrations and snapshot-restored schema dumps differ"
+        assert_source_unchanged "$kind"
+        printf '%s\n' "$kind canonical/snapshot schema equivalence verified."
+    done
+    if [[ "$operation" == generate ]]; then
+        # Every selected artifact is accepted before any existing snapshot is replaced
+        for kind in "$@"; do
+            assert_source_unchanged "$kind"
+            validate_snapshot_static "$kind" "${CANDIDATES[$kind]}"
+        done
+        for kind in "$@"; do
+            mv -- "${CANDIDATES[$kind]}" "$REPO_ROOT/schemas/$kind/schema.sql"
+        done
+        printf '%s\n' 'Selected PostgreSQL 19 snapshots generated and independently restored.'
     else
-        start_database web schemas/web/schema.sql
-        assert_fresh_catalog web
+        printf '%s\n' 'Selected fresh-schema and complete schema-drift checks passed.'
     fi
-    dump_database "$kind" "$output"
-}
-
-check_drift() {
-    local canonical_api snapshot_api canonical_web snapshot_web
-    require_tool podman
-    require_tool rg
-    require_tool sha256sum
-    [[ -f "$REPO_ROOT/schemas/api/schema.sql" ]] || die 'generate snapshots first'
-    [[ -f "$REPO_ROOT/schemas/web/schema.sql" ]] || die 'generate snapshots first'
-
-    init_validation_workspace
-    validate_migration_versions apps/api/migrations
-    validate_migration_versions apps/web/server/db/migrations
-    ensure_tool_images
-    canonical_api="$VALIDATION_ROOT/canonical-api.sql"
-    snapshot_api="$VALIDATION_ROOT/snapshot-api.sql"
-    canonical_web="$VALIDATION_ROOT/canonical-web.sql"
-    snapshot_web="$VALIDATION_ROOT/snapshot-web.sql"
-
-    canonical_dump api "$canonical_api"
-    snapshot_bootstrap_dump api "$snapshot_api"
-    cmp -- "$canonical_api" "$snapshot_api" \
-        || die 'API canonical-migrations-only and snapshot-bootstrap catalogs differ'
-
-    canonical_dump web "$canonical_web"
-    snapshot_bootstrap_dump web "$snapshot_web"
-    cmp -- "$canonical_web" "$snapshot_web" \
-        || die 'Web canonical-migrations-only and snapshot-bootstrap catalogs differ'
-
-    printf '%s\n' 'Canonical-vs-snapshot drift validation passed.'
-}
-
-generate() {
-    local api_dump web_dump
-    require_tool podman
-    require_tool rg
-    require_tool sha256sum
-
-    init_validation_workspace
-    validate_migration_versions apps/api/migrations
-    validate_migration_versions apps/web/server/db/migrations
-    ensure_tool_images
-    start_database api
-    run_api_migrations
-    api_dump="$VALIDATION_ROOT/api-schema.sql"
-    dump_database api "$api_dump"
-    write_snapshot api "$api_dump"
-
-    start_database web
-    run_web_migrations
-    web_dump="$VALIDATION_ROOT/web-schema.sql"
-    dump_database web "$web_dump"
-    write_snapshot web "$web_dump"
-
-    validate_snapshot_static api
-    validate_snapshot_static web
-    printf '%s\n' 'Schema snapshots generated and statically validated.'
 }
 
 main() {
-    local command="${1:-}"
+    local command="${1:-}" native_requested=false scope="" option
+    local -a kinds=()
+    [[ "$#" -gt 0 ]] || { usage >&2; exit 2; }
+    shift
+    case "$command" in -h|--help|help) usage; return ;; esac
+    while [[ "$#" -gt 0 ]]; do
+        option="$1"
+        case "$option" in
+            --native) native_requested=true ;;
+            --all|--api|--web)
+                [[ -z "$scope" ]] || die 'select exactly one schema scope'
+                scope="$option"
+                ;;
+            --dump-container)
+                shift
+                [[ "$#" -gt 0 && -z "$NATIVE_DUMP_CONTAINER" ]] || die 'provide one explicit dump container name'
+                NATIVE_DUMP_CONTAINER="$1"
+                ;;
+            *) die 'unexpected command arguments' ;;
+        esac
+        shift
+    done
+    if [[ -z "$scope" && "$command" == generate && "$native_requested" == true ]]; then scope=--api; fi
+    case "$scope" in --api) kinds=(api) ;; --web) kinds=(web) ;; *) kinds=(api web) ;; esac
     case "$command" in
-        generate)
-            generate
-            ;;
         validate-static)
-            validate_static
+            [[ "$native_requested" == false && -z "$NATIVE_DUMP_CONTAINER" ]] || die 'static validation accepts only a schema scope'
+            validate_static "${kinds[@]}"
             ;;
-        validate-fresh)
-            validate_fresh
-            ;;
-        check-drift)
-            check_drift
-            ;;
-        -h|--help|help)
-            usage
-            ;;
-        *)
-            usage >&2
-            exit 2
-            ;;
+        generate|validate-fresh|check-drift) native_workflow "$command" "${kinds[@]}" ;;
+        *) usage >&2; exit 2 ;;
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

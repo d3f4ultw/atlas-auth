@@ -1,16 +1,18 @@
 //! SMTP sender backed by `lettre`'s async transport on the existing
 //! Tokio runtime.
 //!
-//! Selected with `EMAIL_PROVIDER=smtp`. TLS mode follows `SMTP_SECURE`:
+//! Selected with `EMAIL_PROVIDER=smtp`. Transport mode follows `SMTP_TLS_MODE`:
 //!
-//! | `SMTP_SECURE` | Constructor                              | Typical port |
-//! |---------------|------------------------------------------|--------------|
-//! | `true`        | [`AsyncSmtpTransport::relay`] (implicit TLS) | 465       |
-//! | `false`       | [`AsyncSmtpTransport::starttls_relay`] (STARTTLS) | 587 |
+//! | `SMTP_TLS_MODE` | Constructor                                  | Typical port |
+//! |-----------------|----------------------------------------------|--------------|
+//! | `implicit`      | [`AsyncSmtpTransport::relay`]                | 465          |
+//! | `starttls`      | [`AsyncSmtpTransport::starttls_relay`]       | 587          |
+//! | `none`          | local loopback plaintext without auth       | 1025         |
 //!
-//! The SMTP password is only ever read through [`Sensitive::expose`]
-//! when building lettre credentials; it is never logged or included in
-//! error messages.
+//! `none` is restricted to development with a literal loopback IP and empty
+//! SMTP credentials. The other modes require their selected TLS behavior and
+//! never fall back to plaintext. The SMTP password is only read through
+//! [`Sensitive::expose`] when building credentials; it is never logged.
 //!
 //! This module has **zero template knowledge**.  It receives a
 //! pre-rendered [`OutgoingEmail`](super::OutgoingEmail), builds a
@@ -20,12 +22,12 @@
 use lettre::{
     address::Address,
     message::{Mailbox, Message, MultiPart},
-    transport::smtp::{authentication::Credentials, AsyncSmtpTransport},
+    transport::smtp::{authentication::Credentials, client::Tls, AsyncSmtpTransport},
     AsyncTransport, Tokio1Executor,
 };
 use std::time::Duration;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SmtpTlsMode};
 
 use super::{EmailError, EmailSender, OutgoingEmail};
 
@@ -49,6 +51,10 @@ impl SmtpSender {
     /// the host for TLS purposes but do not open a connection, so this
     /// never performs network I/O.
     pub fn from_config(config: &AppConfig) -> Result<Self, EmailError> {
+        config.validate_smtp_transport().map_err(|_| {
+            EmailError::Unavailable("invalid SMTP transport configuration".to_string())
+        })?;
+
         if config.smtp_host.trim().is_empty() {
             return Err(EmailError::Unavailable(
                 "SMTP_HOST must be set when EMAIL_PROVIDER=smtp".to_string(),
@@ -65,16 +71,21 @@ impl SmtpSender {
         })?;
         let from = Mailbox::new(config.email_from_name.clone(), address);
 
-        let builder = if config.smtp_secure {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host)
-        } else {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host)
+        let builder = match config.smtp_tls_mode {
+            SmtpTlsMode::Implicit => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.smtp_host),
+            SmtpTlsMode::Starttls => {
+                AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.smtp_host)
+            }
+            SmtpTlsMode::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+                &config.smtp_host,
+            )
+            .tls(Tls::None)),
         }
         .map_err(|err| EmailError::Unavailable(format!("invalid SMTP configuration: {err}")))?
         .port(config.smtp_port)
         .timeout(Some(SMTP_TIMEOUT));
 
-        let builder = if config.smtp_user.is_empty() {
+        let builder = if config.smtp_tls_mode == SmtpTlsMode::None || config.smtp_user.is_empty() {
             builder
         } else {
             builder.credentials(Credentials::new(
@@ -166,7 +177,7 @@ mod tests {
             smtp_port: 465,
             smtp_user: "mailer".to_string(),
             smtp_pass: crate::common::email::config::Sensitive::new("secret".to_string()),
-            smtp_secure: true,
+            smtp_tls_mode: SmtpTlsMode::Implicit,
             ..AppConfig::default()
         }
     }
@@ -188,7 +199,7 @@ mod tests {
         assert!(secure.is_ok());
 
         let starttls = SmtpSender::from_config(&AppConfig {
-            smtp_secure: false,
+            smtp_tls_mode: SmtpTlsMode::Starttls,
             smtp_port: 587,
             ..smtp_config()
         });
@@ -225,5 +236,209 @@ mod tests {
         let email = outgoing_email("not-an-address");
         let result = sender.send(email).await;
         assert!(matches!(result, Err(EmailError::PermanentDelivery)));
+    }
+
+    #[tokio::test]
+    async fn plaintext_loopback_transport_sends_without_auth_or_starttls() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 local test SMTP\r\n")
+                .await
+                .unwrap();
+
+            let mut commands = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let command = line.trim_end().to_string();
+                let upper = command.to_ascii_uppercase();
+                commands.push(upper.clone());
+
+                if upper.starts_with("EHLO ") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250-local test\r\n250 SIZE 1000000\r\n")
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("MAIL FROM:") || upper.starts_with("RCPT TO:") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250 accepted\r\n")
+                        .await
+                        .unwrap();
+                } else if upper == "DATA" {
+                    reader
+                        .get_mut()
+                        .write_all(b"354 send data\r\n")
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut data_line = String::new();
+                        if reader.read_line(&mut data_line).await.unwrap() == 0 {
+                            break;
+                        }
+                        if data_line == ".\r\n" {
+                            break;
+                        }
+                    }
+                    reader
+                        .get_mut()
+                        .write_all(b"250 message accepted\r\n")
+                        .await
+                        .unwrap();
+                } else if upper == "QUIT" {
+                    reader
+                        .get_mut()
+                        .write_all(b"221 goodbye\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                } else {
+                    reader
+                        .get_mut()
+                        .write_all(b"500 unsupported\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+            commands
+        });
+
+        let config = AppConfig {
+            app_env: "development".to_string(),
+            email_provider: "smtp".to_string(),
+            email_from: "no-reply@atlas.test".to_string(),
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: port,
+            smtp_user: String::new(),
+            smtp_pass: crate::common::email::config::Sensitive::new(String::new()),
+            smtp_tls_mode: SmtpTlsMode::None,
+            ..AppConfig::default()
+        };
+        let sender = SmtpSender::from_config(&config).unwrap();
+        sender
+            .send(outgoing_email("smtp-probe@atlas.test"))
+            .await
+            .unwrap();
+
+        let commands = server.await.unwrap();
+        assert!(commands.iter().any(|command| command.starts_with("EHLO ")));
+        assert!(commands.iter().any(|command| command == "DATA"));
+        assert!(!commands.iter().any(|command| command.starts_with("AUTH")));
+        assert!(!commands.iter().any(|command| command == "STARTTLS"));
+    }
+
+    #[tokio::test]
+    async fn starttls_mode_rejects_server_without_tls_before_mail_data() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 local test SMTP\r\n")
+                .await
+                .unwrap();
+
+            let mut commands = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let command = line.trim_end().to_ascii_uppercase();
+                commands.push(command.clone());
+                if command.starts_with("EHLO ") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250-local test\r\n250 SIZE 1000000\r\n")
+                        .await
+                        .unwrap();
+                } else if command == "STARTTLS" {
+                    reader
+                        .get_mut()
+                        .write_all(b"454 TLS not available\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                } else if command.starts_with("MAIL FROM:") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250 unexpected plaintext mail\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                } else {
+                    reader
+                        .get_mut()
+                        .write_all(b"500 unsupported\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+            commands
+        });
+
+        let config = AppConfig {
+            app_env: "development".to_string(),
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: port,
+            smtp_user: String::new(),
+            smtp_tls_mode: SmtpTlsMode::Starttls,
+            ..smtp_config()
+        };
+        let sender = SmtpSender::from_config(&config).unwrap();
+        assert!(sender
+            .send(outgoing_email("smtp-probe@atlas.test"))
+            .await
+            .is_err());
+
+        let commands = server.await.unwrap();
+        assert!(commands.iter().any(|command| command.starts_with("EHLO ")));
+        assert!(!commands
+            .iter()
+            .any(|command| command.starts_with("MAIL FROM:")));
+        assert!(!commands.iter().any(|command| command.starts_with("AUTH")));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the configured loopback Mailpit SMTP sink"]
+    async fn configured_development_transport_delivers_to_mailpit() {
+        let recipient = std::env::var("ATLAS_SMTP_PROBE_RECIPIENT")
+            .expect("set a unique synthetic ATLAS_SMTP_PROBE_RECIPIENT");
+        let subject = std::env::var("ATLAS_SMTP_PROBE_SUBJECT")
+            .expect("set a unique ATLAS_SMTP_PROBE_SUBJECT");
+        dotenvy::dotenv().expect("load the API .env configuration");
+        let config = AppConfig::from_env().expect("parse the local API configuration");
+        assert_eq!(config.email_provider, "smtp");
+        assert_eq!(config.smtp_tls_mode, SmtpTlsMode::None);
+
+        let sender = SmtpSender::from_config(&config).unwrap();
+        sender
+            .send(OutgoingEmail {
+                to: recipient,
+                subject,
+                plain_body: "Local AuthServer SMTP transport probe".to_string(),
+                html_body: "<p>Local AuthServer SMTP transport probe</p>".to_string(),
+                template_kind: "local_smtp_probe".to_string(),
+                sensitive_code: String::new(),
+            })
+            .await
+            .unwrap();
     }
 }

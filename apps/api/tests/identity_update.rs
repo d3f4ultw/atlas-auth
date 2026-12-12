@@ -1,9 +1,13 @@
+mod support {
+    #[path = "auth_closure.rs"]
+    pub mod auth_closure;
+}
+
 use api::common::{email::DynEmailSender, jwt::encode_access_token};
 use api::config::AppConfig;
 use api::{build_app, AppState};
 use axum::{body::Body, extract::ConnectInfo, http::Request, Router};
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -31,25 +35,26 @@ async fn request(app: Router, method: &str, token: &str, body: Value) -> (u16, V
 
 #[tokio::test]
 async fn identity_update_persists_only_session_owner_and_preserves_security() {
-    dotenvy::dotenv().ok();
-    // Fail instead of silently skipping when database validation is unavailable.
-    let pool = PgPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required"))
+    let pools = support::auth_closure::try_pools(8)
         .await
-        .unwrap();
+        .expect("explicit isolated AuthServer PostgreSQL pools are required");
+    let setup_pool = &pools.setup;
+    let runtime_pool = &pools.runtime;
     let config = AppConfig::default();
     let owner = Uuid::new_v4();
     let other = Uuid::new_v4();
     for id in [owner, other] {
         sqlx::query("INSERT INTO users (id, email, name, password_hash, status) VALUES ($1, $2, 'Legacy User', 'unchanged-hash', 'active')")
-            .bind(id).bind(format!("identity-{id}@example.com")).execute(&pool).await.unwrap();
+            .bind(id).bind(format!("identity-{id}@example.com")).execute(setup_pool).await.unwrap();
     }
-    let session = api::modules::sessions::repository::create_session(&pool, owner, None, None)
-        .await
-        .unwrap();
+    let session =
+        api::modules::sessions::repository::create_session(runtime_pool, owner, None, None)
+            .await
+            .unwrap();
     let jwt = encode_access_token(&config.jwt_access_secret, owner, session.id, 900).unwrap();
     let app = build_app(AppState::new(
         config,
-        pool.clone(),
+        runtime_pool.clone(),
         None,
         reqwest::Client::new(),
         DynEmailSender::Disabled,
@@ -75,7 +80,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
             "invalid input status {status}"
         );
     }
-    let unchanged = api::modules::users::repository::find_user_by_id(&pool, owner)
+    let unchanged = api::modules::users::repository::find_user_by_id(setup_pool, owner)
         .await
         .unwrap()
         .unwrap();
@@ -102,7 +107,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
         assert_eq!(updated["data"]["name"], format!("{first} {last}"));
         assert!(updated["data"]["password_hash"].is_null());
         assert!(updated["data"]["access_token"].is_null());
-        let row = api::modules::users::repository::find_user_by_id(&pool, owner)
+        let row = api::modules::users::repository::find_user_by_id(setup_pool, owner)
             .await
             .unwrap()
             .unwrap();
@@ -113,7 +118,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
         assert!(row.email_verified_at.is_none());
         assert_eq!(row.status, "active");
     }
-    let other_row = api::modules::users::repository::find_user_by_id(&pool, other)
+    let other_row = api::modules::users::repository::find_user_by_id(setup_pool, other)
         .await
         .unwrap()
         .unwrap();
@@ -122,7 +127,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
     assert_eq!(request(app.clone(), "GET", &jwt, Value::Null).await.0, 200);
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE user_id = $1")
         .bind(owner)
-        .fetch_one(&pool)
+        .fetch_one(setup_pool)
         .await
         .unwrap();
     assert_eq!(count, 1);
@@ -137,7 +142,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
         .0,
         401
     );
-    api::modules::sessions::repository::revoke_session(&pool, session.id)
+    api::modules::sessions::repository::revoke_session(runtime_pool, session.id)
         .await
         .unwrap();
     assert_eq!(
@@ -154,7 +159,7 @@ async fn identity_update_persists_only_session_owner_and_preserves_security() {
     for id in [owner, other] {
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(id)
-            .execute(&pool)
+            .execute(setup_pool)
             .await
             .unwrap();
     }

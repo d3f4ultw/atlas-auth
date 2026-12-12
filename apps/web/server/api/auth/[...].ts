@@ -1,6 +1,7 @@
 import type { CredentialsProvider as CredentialsProviderFn } from 'next-auth/providers/credentials'
 import CredentialsProviderImport from 'next-auth/providers/credentials'
 import { NuxtAuthHandler } from '#auth'
+import { getRequiredServerSecret } from '~/server/utils/server-secret'
 
 // next-auth/providers/credentials is a CJS module. Under Vite/Nitro ESM
 // interop the function lives on the `.default` property.
@@ -40,10 +41,12 @@ export interface AuthJwtPayload {
   tokens?: AuthJwtTokens
 }
 
+const authSecret = getRequiredServerSecret()
+
 export default NuxtAuthHandler({
   // Auth.js secret for signing/sealing the session cookie.
-  // Use the same value as Nuxt runtimeConfig.secret (NUXT_SECRET).
-  secret: process.env.NUXT_SECRET,
+  // Load the session secret through the server-only runtime-secret helper
+  secret: authSecret,
 
   // The BFF-only credentials provider is used exclusively for server-side
   // session creation. The BFF routes call `/api/auth/callback/bff` internally
@@ -59,7 +62,7 @@ export default NuxtAuthHandler({
         // Server-only gate: only the BFF routes know the secret, so a direct
         // browser POST to `/api/auth/callback/bff` cannot create a session.
         const creds = credentials as Record<string, string> | undefined
-        if (creds?.serverToken !== process.env.NUXT_SECRET) {
+        if (creds?.serverToken !== authSecret) {
           return null
         }
 

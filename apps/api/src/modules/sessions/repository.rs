@@ -42,6 +42,40 @@ pub async fn create_session(
     .map_err(AppError::from)
 }
 
+/// Record proof only on the session and account created in the same transaction
+pub(crate) async fn record_authentication(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    session_id: Uuid,
+    user_id: Uuid,
+    primary_method: Option<&str>,
+    primary_verified_at: Option<DateTime<Utc>>,
+    second_factor: Option<&str>,
+    second_factor_verified_at: Option<DateTime<Utc>>,
+    security_epoch: i64,
+) -> AppResult<()> {
+    let result = sqlx::query(
+        "UPDATE sessions SET primary_authentication_method = $3, \
+             primary_authentication_verified_at = $4, second_factor_type = $5, \
+             second_factor_verified_at = $6, administrative_security_epoch = $7 \
+         WHERE id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(primary_method)
+    .bind(primary_verified_at)
+    .bind(second_factor)
+    .bind(second_factor_verified_at)
+    .bind(security_epoch)
+    .execute(executor)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(AppError::Internal(
+            "session authentication binding failed".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn revoke_session(
     executor: impl Executor<'_, Database = sqlx::Postgres>,
     id: Uuid,

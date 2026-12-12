@@ -9,7 +9,7 @@ ARG WEB_SOURCE_FINGERPRINT
 WORKDIR /repo
 
 # Enable Corepack and pin pnpm to the exact version declared in package.json.
-RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
+RUN corepack enable && corepack prepare pnpm@12.25.1 --activate
 
 # Dependency manifests and config files required for `pnpm install` and
 # `nuxt prepare` must be copied before source to keep layer caching effective.
@@ -20,6 +20,7 @@ COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/w
 COPY apps/web/i18n ./apps/web/i18n
 COPY apps/web/server/client-ip-cidr.ts apps/web/server/client-ip-parser.ts ./apps/web/server/
 COPY apps/web/server/utils/client-ip.ts apps/web/server/utils/client-ip-request.ts apps/web/server/utils/server-secret.ts ./apps/web/server/utils/
+COPY apps/web/server/utils/runtime-secret.mjs apps/web/server/utils/runtime-secret.d.mts ./apps/web/server/utils/
 COPY apps/web/server/utils/dev-ingress-peer-proof.ts ./apps/web/server/utils/
 COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
 
@@ -73,8 +74,8 @@ ENV NODE_ENV=production \
     NITRO_HOST=0.0.0.0 \
     NITRO_PORT=3001
 
-# Runtime configuration is injected through environment variables only.
-# Expected (canonical Nuxt runtime overrides): NUXT_WEB_DB_URL, NUXT_SECRET,
+# Runtime secrets are mounted as private files. Non-secret configuration remains
+# in environment variables. Expected: NUXT_WEB_DB_URL_FILE, NUXT_SECRET_FILE,
 # NUXT_AUTH_SERVER_BASE_URL, AUTH_ORIGIN,
 # NUXT_PUBLIC_WEB_URL, and applicable public values.
 

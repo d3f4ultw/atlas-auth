@@ -3,16 +3,17 @@
   "private": true,
   "version": "0.0.1",
   "description": "Advanced authentication fullstack monorepo: Nuxt 4 frontend + Rust (Axum/sqlx) backend.",
-  "packageManager": "pnpm@11.4.0",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
-    "node": ">=20.0.0",
-    "pnpm": ">=11.4.0"
+    "node": "^22.22.3 || ^24.15.0 || >=26.0.0",
+    "pnpm": "12.25.1"
   },
   "scripts": {
     "dev": "pnpm --filter web dev",
     "build": "pnpm --filter web build",
     "lint": "pnpm --filter web lint",
     "typecheck": "pnpm --filter web typecheck",
+    "test:deployment-security": "node --test scripts/deployment-scripts-security.test.mjs",
     "test:auth:local": "node scripts/test-auth-local.mjs",
     "test:auth:local:extended": "node scripts/test-auth-local-extended.mjs",
     "test:auth:production:smoke": "node scripts/test-auth-production-smoke.mjs",

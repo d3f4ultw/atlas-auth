@@ -1,6 +1,9 @@
 packages:
   - "apps/web"
 
+# Resolve the exact packageManager pin when the active pnpm differs.
+pmOnFail: download
+
 allowBuilds:
   '@parcel/watcher': true
   esbuild: true

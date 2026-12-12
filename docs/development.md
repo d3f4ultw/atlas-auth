@@ -5,8 +5,8 @@ networking, two PostgreSQL services, health checks, or final artifacts matter.
 
 ## Requirements
 
-- Node.js `>=20` and pnpm `11.4.0`;
-- Rust stable for native API work;
+- Node.js `^22.22.3 || ^24.15.0 || >=26.0.0` and pnpm `12.25.1`;
+- Rust stable `>=1.88` for native API work;
 - PostgreSQL client tools (`psql`, `pg_isready`) for database checks;
 - Podman and a Compose provider for local containers;
 - OpenSSH for VPS database tunnels;
@@ -20,23 +20,23 @@ migration runner before starting the application.
 
 ## First clone
 
+Select Sharp's bundled libvips before installing dependencies so a machine's
+global libvips does not trigger a source build. In Bash, run
+`export SHARP_IGNORE_GLOBAL_LIBVIPS=1`; in PowerShell, run
+`$env:SHARP_IGNORE_GLOBAL_LIBVIPS = '1'` before the commands below.
+
 Install dependencies from the repository root:
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-For native Web/API processes, copy the development examples into the locations
-loaded by each process and replace the local-only secret placeholders:
-
-```bash
-cp env-example/.env.web.development.example apps/web/.env
-cp env-example/.env.api.development.example apps/api/.env
-```
-
-The native examples use `localhost:3001` for Web and loopback PostgreSQL
-publications `15433`/`15434`. Change those database URLs if using native
-PostgreSQL on another port or an SSH tunnel. Never copy a production `.env`.
+Before any native startup recipe below, follow the database and private
+configuration contracts in [native setup](native-setup.md). Initialize fresh
+PostgreSQL 19 databases, apply both migration sets, and configure the two service
+`.env` files. Reuse those configured files without overwriting them with blank
+templates. Keep `localhost:3001` for Web and use the PostgreSQL port selected
+during setup or for the SSH tunnel. Never copy a production `.env`.
 
 ## Windows native
 
@@ -45,9 +45,7 @@ This mode does not require WSL.
 PowerShell:
 
 ```powershell
-Copy-Item env-example/.env.web.development.example apps/web/.env
-Copy-Item env-example/.env.api.development.example apps/api/.env
-pnpm install
+pnpm install --frozen-lockfile
 pnpm --filter web dev
 ```
 
@@ -55,7 +53,7 @@ In a second PowerShell window:
 
 ```powershell
 Push-Location apps/api
-cargo run
+cargo run --locked --bin api
 Pop-Location
 ```
 
@@ -64,12 +62,12 @@ the processes:
 
 ```powershell
 Test-NetConnection 127.0.0.1 -Port 3000
-Test-NetConnection 127.0.0.1 -Port 15433
+Test-NetConnection 127.0.0.1 -Port ([int](Read-Host 'Configured PostgreSQL port'))
 Invoke-WebRequest http://127.0.0.1:3000/api/health
 ```
 
-Use Windows OpenSSH for the remote database path; see
-[`postgres-development.md`](postgres-development.md). Install Caddy for
+Use native PostgreSQL 19 and separate migration/runtime identities; see
+[the native setup guide](native-setup.md). Install Caddy for
 Windows only when HTTPS/proxy behavior is being tested. Install
 `cloudflared.exe` only for a dedicated external QA hostname.
 
@@ -82,9 +80,7 @@ Node/pnpm, Rust, and OpenSSH inside the selected WSL distribution.
 Bash inside WSL:
 
 ```bash
-cp env-example/.env.web.development.example apps/web/.env
-cp env-example/.env.api.development.example apps/api/.env
-pnpm install
+pnpm install --frozen-lockfile
 pnpm --filter web dev --host 0.0.0.0 --port 3001
 ```
 
@@ -92,7 +88,7 @@ In a second WSL shell:
 
 ```bash
 cd apps/api
-cargo run
+cargo run --locked --bin api
 ```
 
 Check from WSL and then from Windows:
@@ -100,7 +96,7 @@ Check from WSL and then from Windows:
 ```bash
 curl http://127.0.0.1:3001/api/health
 curl http://127.0.0.1:3000/api/health
-ss -ltn | grep -E ':(3000|3001|1543[34])\\b'
+ss -ltn '( sport = :3000 or sport = :3001 )'
 ```
 
 ```powershell
@@ -116,11 +112,9 @@ container `127.0.0.1` is the WSL host.
 Use the same Bash workflow as WSL without the Windows browser forwarding step:
 
 ```bash
-cp env-example/.env.web.development.example apps/web/.env
-cp env-example/.env.api.development.example apps/api/.env
-pnpm install
+pnpm install --frozen-lockfile
 pnpm --filter web dev
-(cd apps/api && cargo run)
+(cd apps/api && cargo run --locked --bin api)
 ```
 
 Use a local PostgreSQL, local Podman PostgreSQL publication, or the loopback
@@ -285,7 +279,7 @@ snapshots.
 ## Hot development and final images
 
 The development Compose file mounts source and uses a Nuxt dev server/HMR.
-Rust runs `cargo run`; restart the API after Rust edits unless a separately
+Rust runs `cargo run --locked --bin api`; restart the API after Rust edits unless a separately
 installed reload strategy has been intentionally added. Cargo and pnpm caches
 are development-only named volumes.
 

@@ -182,10 +182,10 @@ test('authserver has no fixed challenge-cookie literal and resolves runtime conf
   }
 })
 
-test('all challenge flows retain the shared server cookie owner', () => {
+test('challenge and registration flows retain their respective server cookie owners', () => {
   const expectations: ReadonlyArray<readonly [string, readonly string[]]> = [
     ['server/api/bff/auth/login.post.ts', ['setChallengeCookie']],
-    ['server/api/bff/auth/register.post.ts', ['clearChallengeCookie']],
+    ['server/api/bff/auth/register.post.ts', ['setRegistrationContinuationCookie']],
     ['server/api/bff/auth/oauth/google/callback.get.ts', ['setChallengeCookie']],
     ['server/api/bff/auth/challenge/index.get.ts', ['getChallengeCookie']],
     ['server/plugins/challenge-status.ts', ['getChallengeCookie']],
