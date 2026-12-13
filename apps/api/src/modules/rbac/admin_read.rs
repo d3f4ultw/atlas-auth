@@ -1,4 +1,4 @@
-use sqlx::{Postgres, Transaction};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -49,7 +49,8 @@ async fn session_denial(
 
 impl<'a> ReadScope<'a> {
     async fn begin(
-        state: &'a AppState,
+        state: &AppState,
+        connection: &'a mut PgConnection,
         token: &str,
         permission: Permission,
     ) -> Result<Self, AdminError> {
@@ -62,7 +63,7 @@ impl<'a> ReadScope<'a> {
         if claims.sub.is_nil() || claims.sid.is_nil() {
             return Err(AdminError::AuthRequired);
         }
-        let mut transaction = state.db.begin().await.map_err(database_error)?;
+        let mut transaction = connection.begin().await.map_err(database_error)?;
         for command in [
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
             "SET LOCAL statement_timeout = '5s'",
@@ -220,9 +221,16 @@ fn capabilities(role: EffectiveRole) -> Vec<dto::AdminCapability> {
 
 pub(crate) async fn context(
     state: &AppState,
+    connection: &mut PgConnection,
     token: &str,
 ) -> Result<dto::AdminContext, AdminError> {
-    let scope = ReadScope::begin(state, token, Permission::AccessAdministrativePanel).await?;
+    let scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
     let (assigned_role, effective_role) = match scope.role {
         EffectiveRole::Owner => (dto::AssignedRole::User, dto::EffectiveRole::Owner),
         EffectiveRole::Admin => (dto::AssignedRole::Admin, dto::EffectiveRole::Admin),
@@ -243,10 +251,11 @@ pub(crate) async fn context(
 
 pub(crate) async fn list_users(
     state: &AppState,
+    connection: &mut PgConnection,
     token: &str,
     query: dto::UsersQuery,
 ) -> Result<dto::UsersPage, AdminError> {
-    let mut scope = ReadScope::begin(state, token, Permission::ListUsers).await?;
+    let mut scope = ReadScope::begin(state, connection, token, Permission::ListUsers).await?;
     let target_scope = scope.target_scope();
     let (items, total) = repository::list_accounts_with_total_in_scope(
         &mut *scope.transaction,
@@ -273,10 +282,12 @@ pub(crate) async fn list_users(
 
 pub(crate) async fn user_detail(
     state: &AppState,
+    connection: &mut PgConnection,
     token: &str,
     user_id: Uuid,
 ) -> Result<dto::AdminUserDetail, AdminError> {
-    let mut scope = ReadScope::begin(state, token, Permission::ViewAccountDetails).await?;
+    let mut scope =
+        ReadScope::begin(state, connection, token, Permission::ViewAccountDetails).await?;
     let target_scope = scope.target_scope();
     let item = repository::find_account_in_scope(&mut *scope.transaction, target_scope, user_id)
         .await
@@ -316,11 +327,13 @@ fn scope_parameters(scope: TargetScope) -> (Uuid, Vec<String>, Vec<String>) {
 
 pub(crate) async fn user_sessions(
     state: &AppState,
+    connection: &mut PgConnection,
     token: &str,
     user_id: Uuid,
     query: dto::SmallPageQuery,
 ) -> Result<dto::SessionPage, AdminError> {
-    let mut scope = ReadScope::begin(state, token, Permission::ViewThirdPartySessions).await?;
+    let mut scope =
+        ReadScope::begin(state, connection, token, Permission::ViewThirdPartySessions).await?;
     let (actor, roles, statuses) = scope_parameters(scope.target_scope());
     let rows = sqlx::query_as::<_, SessionRow>(
         "WITH target AS MATERIALIZED (SELECT id FROM public.users u WHERE u.id = $1 \
@@ -488,10 +501,17 @@ fn audit_item(row: AuditRow) -> Result<dto::AuditView, AdminError> {
 
 pub(crate) async fn audit(
     state: &AppState,
+    connection: &mut PgConnection,
     token: &str,
     query: dto::AuditQuery,
 ) -> Result<dto::AuditPage, AdminError> {
-    let mut scope = ReadScope::begin(state, token, Permission::ViewAdministrativeAudit).await?;
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::ViewAdministrativeAudit,
+    )
+    .await?;
     let (actor, roles, statuses) = scope_parameters(scope.target_scope());
     let rows = sqlx::query_as::<_, AuditRow>(
         "SELECT e.event_id, e.happened_at, e.actor_kind, e.actor_user_id, e.target_user_id, e.action, e.outcome, e.reason, \

@@ -1770,6 +1770,7 @@ async fn s01_z_begin_expiry_between_session_and_authority_checks() {
 }
 
 struct C02Fixture {
+    spare: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     pools: auth_closure::TestPools,
     runtime: PgPool,
     app: Router,
@@ -1847,14 +1848,23 @@ async fn c02_fixture() -> C02Fixture {
     // The fixture has already validated this exact restricted runtime URL
     let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
     let runtime = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
+        .max_connections(2)
         .acquire_timeout(std::time::Duration::from_secs(5))
         .after_connect(|connection, _| Box::pin(async move {
             sqlx::query("SELECT pg_catalog.set_config('statement_timeout','10s',false), pg_catalog.set_config('lock_timeout','3s',false)")
                 .execute(&mut *connection).await?;
             Ok(())
         }))
-        .connect(&url).await.unwrap_or_else(|_| panic!("isolated single runtime connection unavailable"));
+        .connect(&url).await.unwrap_or_else(|_| panic!("isolated restricted runtime pool unavailable"));
+    // Keep one connection checked out so the other is the only possible HTTP backend
+    let spare = runtime
+        .acquire()
+        .await
+        .expect("reserve isolated spare connection");
+    let expected_backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&runtime)
+        .await
+        .expect("identify sole available backend");
     type DbIdentity = (String, String, String, String, i32);
     let identity = "SELECT current_database()::text,session_user::text,current_user::text,inet_server_addr()::text,inet_server_port()::integer";
     let expected: DbIdentity = sqlx::query_as(identity)
@@ -1896,8 +1906,16 @@ async fn c02_fixture() -> C02Fixture {
         .iter()
         .all(|item| item["user_id"] != old_hidden.to_string()));
 
-    // A fresh one-connection pool guarantees these are statements prepared by the HTTP request above
+    // The reserved spare leaves a single backend for both HTTP and cached-statement inspection
     let mut connection = runtime.acquire().await.unwrap();
+    let actual_backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        actual_backend, expected_backend,
+        "HTTP statement cache must use the sole available backend"
+    );
     let cached: Vec<(String, Vec<String>)> = sqlx::query_as(
         "SELECT statement, ARRAY(SELECT arg::text FROM unnest(parameter_types) AS arg) FROM pg_catalog.pg_prepared_statements WHERE statement LIKE 'WITH scoped AS MATERIALIZED (%'",
     ).fetch_all(&mut *connection).await.expect("capture production C02 prepared statement");
@@ -1930,6 +1948,7 @@ async fn c02_fixture() -> C02Fixture {
     );
     drop(connection);
     C02Fixture {
+        spare: Some(spare),
         pools,
         runtime,
         app,
@@ -2014,7 +2033,7 @@ fn c02_ids(body: &Value) -> Vec<Uuid> {
 async fn s01_zz_c02_cursor_snapshot_survives_committed_target_change() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
     use sqlx::Acquire;
-    let f = c02_fixture().await;
+    let mut f = c02_fixture().await;
     let mut connection = f.runtime.acquire().await.unwrap();
     let mut reader = connection.begin().await.unwrap();
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -2098,6 +2117,7 @@ async fn s01_zz_c02_cursor_snapshot_survives_committed_target_change() {
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&f.old_visible) && ids.contains(&new_visible));
     assert!(!ids.contains(&f.old_hidden) && !ids.contains(&new_hidden));
+    drop(f.spare.take());
     f.runtime.close().await;
     }).await.expect("bounded C02 scenario exceeded its deadline");
 }
@@ -2107,7 +2127,7 @@ async fn s01_zz_c02_cursor_snapshot_survives_committed_target_change() {
 async fn s01_zzz_c02_split_statement_negative_control() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use sqlx::Acquire;
-        let f = c02_fixture().await;
+        let mut f = c02_fixture().await;
         let (scoped, _) = f
             .list_sql
             .split_once("), page AS (")
@@ -2159,8 +2179,846 @@ async fn s01_zzz_c02_split_statement_negative_control() {
         assert_eq!(body["data"]["total"], 2);
         assert!(ids.contains(&f.old_visible) && ids.contains(&new_visible));
         assert!(!ids.contains(&f.old_hidden) && !ids.contains(&new_hidden));
+        drop(f.spare.take());
         f.runtime.close().await;
     })
     .await
     .expect("bounded C02 scenario exceeded its deadline");
+}
+
+struct AdmissionTasks(Vec<tokio::task::JoinHandle<(StatusCode, String, Value)>>);
+
+impl Drop for AdmissionTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+async fn admission_blocked_backend(
+    observer: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    blocker: i32,
+) -> (i32, chrono::DateTime<chrono::Utc>) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let matches: Vec<(i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+                "SELECT a.pid,a.backend_start FROM pg_catalog.pg_stat_activity a \
+                 WHERE a.usename=current_user AND a.pid<>pg_backend_pid() \
+                   AND $1=ANY(pg_catalog.pg_blocking_pids(a.pid))",
+            )
+            .bind(blocker)
+            .fetch_all(&mut **observer)
+            .await
+            .unwrap();
+            assert!(
+                matches.len() <= 1,
+                "only one request may wait for this actor"
+            );
+            if let Some(identity) = matches.into_iter().next() {
+                return identity;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("administrative request did not reach its row-lock barrier")
+}
+
+fn assert_admission_unavailable(response: (StatusCode, String, Value)) {
+    assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.1, "private, no-store");
+    assert_eq!(
+        response.2,
+        serde_json::json!({
+            "status":"error", "error":{
+                "code":"ADMIN_SERVICE_UNAVAILABLE", "message":"Administrative service unavailable"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_zzzz_admission_shared_budget_revocation_and_cancellation() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let pools = auth_closure::try_pools(8).await.expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let first = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let second = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let ordinary = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+        let revoke_target = Uuid::new_v4();
+        sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+INTERVAL '1 hour')")
+            .bind(revoke_target).bind(ordinary.id).execute(&pools.setup).await.unwrap();
+
+        // The existing fixture verifies the restricted endpoint and role for this exact URL
+        let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
+        let connection_events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let after_connect_events = connection_events.clone();
+        let before_acquire_events = connection_events.clone();
+        let runtime = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(move |_, _| {
+                after_connect_events.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            })
+            .before_acquire(move |_, _| {
+                before_acquire_events.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&url).await.expect("isolated runtime pool unavailable");
+        let identity = "SELECT current_database()::text,session_user::text,current_user::text,inet_server_addr()::text,inet_server_port()::integer";
+        type DbIdentity = (String, String, String, String, i32);
+        let actual: DbIdentity = sqlx::query_as(identity).fetch_one(&runtime).await.unwrap();
+        let expected: DbIdentity = sqlx::query_as(identity).fetch_one(&pools.runtime).await.unwrap();
+        assert_eq!(actual, expected);
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(), totp_encryption_key: KEY.into(),
+            email_provider: "disabled".into(), google_oauth_enabled: false,
+            turnstile_enabled: false, ..AppConfig::default()
+        };
+        let state = AppState::new(config, runtime.clone(), None, reqwest::Client::new(), DynEmailSender::Disabled);
+        let first_app = build_app(state.clone());
+        let second_app = build_app(state.clone());
+        let mut first_gate = pools.setup.begin().await.unwrap();
+        let first_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *first_gate).await.unwrap();
+        sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+            .bind(first.id).fetch_one(&mut *first_gate).await.unwrap();
+        let mut second_gate = pools.setup.begin().await.unwrap();
+        let second_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *second_gate).await.unwrap();
+        sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+            .bind(second.id).fetch_one(&mut *second_gate).await.unwrap();
+        assert_ne!(first_blocker, second_blocker);
+        let mut observer = pools.runtime.acquire().await.unwrap();
+        let mut tasks = AdmissionTasks(Vec::new());
+        let app = first_app.clone();
+        let token = first.token.clone();
+        tasks.0.push(tokio::spawn(async move { request(&app, "/admin/context", Some(&token)).await }));
+        let first_backend = admission_blocked_backend(&mut observer, first_blocker).await;
+        let app = second_app.clone();
+        let token = second.token.clone();
+        tasks.0.push(tokio::spawn(async move { request(&app, "/admin/users", Some(&token)).await }));
+        let second_backend = admission_blocked_backend(&mut observer, second_blocker).await;
+        assert_ne!(first_backend, second_backend);
+        assert_eq!(runtime.size(), 2, "only the admitted requests acquired application pool connections");
+        let acquisitions_before = connection_events.load(Ordering::SeqCst);
+        let routes = [
+            "/admin/context".to_owned(), "/admin/users".to_owned(),
+            format!("/admin/users/{}", ordinary.id),
+            format!("/admin/users/{}/sessions", ordinary.id), "/admin/audit".to_owned()
+        ];
+        for route in routes {
+            for token in [&first.token, &ordinary.token] {
+                let response = tokio::time::timeout(std::time::Duration::from_secs(1), request(&second_app, &route, Some(token))).await.expect("overload rejection must be immediate");
+                assert_admission_unavailable(response);
+                assert_eq!(connection_events.load(Ordering::SeqCst), acquisitions_before, "rejected administrative work checked out or opened no connection");
+                assert_eq!(runtime.size(), 2);
+            }
+        }
+
+        assert_eq!(admission_blocked_backend(&mut observer, first_blocker).await, first_backend);
+        assert_eq!(admission_blocked_backend(&mut observer, second_blocker).await, second_backend);
+        let mut req = Request::builder().method("DELETE").uri(format!("/auth/sessions/{revoke_target}"))
+            .header("authorization", format!("Bearer {}", ordinary.token)).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(test_addr()));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), first_app.clone().oneshot(req))
+            .await.expect("ordinary session revocation must remain available").unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["data"]["revoked"], true);
+        let revoked: bool = sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM public.sessions WHERE id=$1 AND user_id=$2")
+            .bind(revoke_target).bind(ordinary.id).fetch_one(&pools.setup).await.unwrap();
+        assert!(revoked, "ordinary session revocation must commit");
+
+        assert_eq!(admission_blocked_backend(&mut observer, first_blocker).await, first_backend);
+        assert_eq!(admission_blocked_backend(&mut observer, second_blocker).await, second_backend);
+        let canceled = tasks.0.remove(0);
+        canceled.abort();
+        assert!(canceled.await.unwrap_err().is_cancelled());
+        assert_eq!(admission_blocked_backend(&mut observer, first_blocker).await, first_backend);
+        assert_admission_unavailable(request(&second_app, "/admin/context", Some(&ordinary.token)).await);
+        assert_eq!(admission_blocked_backend(&mut observer, first_blocker).await, first_backend);
+        first_gate.rollback().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let clean: (bool, bool) = sqlx::query_as(
+                    "SELECT a.pid IS NULL OR a.xact_start IS NULL, \
+                            a.pid IS NULL OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid=a.pid AND \
+                              (l.locktype IN ('transactionid','virtualxid') OR (l.locktype IN ('relation','tuple') AND \
+                               l.relation IN ('public.users'::regclass,'public.sessions'::regclass)))) \
+                     FROM (VALUES (1)) AS probe(n) LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid=$1 AND a.backend_start=$2"
+                ).bind(first_backend.0).bind(first_backend.1).fetch_one(&mut *observer).await.unwrap();
+                if clean == (true, true) { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("canceled backend retained its transaction or locks");
+        let (status, _, body) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = request(&first_app, "/admin/context", Some(&first.token)).await;
+                if response.0 != StatusCode::SERVICE_UNAVAILABLE { break response; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("admission did not recover after cancellation cleanup");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["actor_user_id"], first.id.to_string());
+        second_gate.rollback().await.unwrap();
+        let second_task = tasks.0.pop().unwrap();
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), second_task).await.unwrap().unwrap().0, StatusCode::OK);
+        let (status, _, _) = request(&first_app, "/admin/context", Some(&ordinary.token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(request(&second_app, "/admin/context", Some(&first.token)).await.0, StatusCode::OK);
+        drop(observer);
+        runtime.close().await;
+
+        let tiny_runtime = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&url).await.expect("isolated tiny runtime pool unavailable");
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(), totp_encryption_key: KEY.into(),
+            email_provider: "disabled".into(), google_oauth_enabled: false,
+            turnstile_enabled: false, ..AppConfig::default()
+        };
+        let tiny_app = build_app(AppState::new(config, tiny_runtime.clone(), None,
+            reqwest::Client::new(), DynEmailSender::Disabled));
+        assert_admission_unavailable(request(&tiny_app, "/admin/context", Some(&first.token)).await);
+        let (status, _, body) = request(&tiny_app, "/auth/me", Some(&ordinary.token)).await;
+        assert_eq!(status, StatusCode::OK, "a one-connection pool must retain ordinary authentication");
+        assert_eq!(body["status"], "ok");
+        tiny_runtime.close().await;
+    }).await.expect("bounded admission scenario exceeded its deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_zzzz_admission_canceled_lock_timeout_releases_permit() {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let pools = auth_closure::try_pools(8).await.expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let blocked_actor = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let other_actor = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let ordinary_actor = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+        let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
+        let runtime = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(&url).await.expect("isolated runtime pool unavailable");
+        type DbIdentity = (String, String, String, String, i32);
+        let identity = "SELECT current_database()::text,session_user::text,current_user::text,inet_server_addr()::text,inet_server_port()::integer";
+        let actual: DbIdentity = sqlx::query_as(identity).fetch_one(&runtime).await.unwrap();
+        let expected: DbIdentity = sqlx::query_as(identity).fetch_one(&pools.runtime).await.unwrap();
+        assert_eq!(actual, expected);
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(), totp_encryption_key: KEY.into(),
+            email_provider: "disabled".into(), google_oauth_enabled: false,
+            turnstile_enabled: false, ..AppConfig::default()
+        };
+        let app = build_app(AppState::new(config, runtime.clone(), None,
+            reqwest::Client::new(), DynEmailSender::Disabled));
+        let log_path = std::env::var("S01_TEST_SERVER_LOG").expect("private server log required");
+        let log_offset = std::fs::metadata(&log_path).unwrap().len() as usize;
+        let mut gate = pools.setup.begin().await.unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
+        sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+            .bind(blocked_actor.id).fetch_one(&mut *gate).await.unwrap();
+        let gate_xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+            .fetch_one(&mut *gate).await.unwrap();
+        let mut observer = pools.runtime.acquire().await.unwrap();
+        let pending_app = app.clone();
+        let token = blocked_actor.token.clone();
+        let mut tasks = AdmissionTasks(vec![tokio::spawn(async move {
+            request(&pending_app, "/admin/context", Some(&token)).await
+        })]);
+        let backend = admission_blocked_backend(&mut observer, gate_pid).await;
+        let pending = tasks.0.pop().unwrap();
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(admission_blocked_backend(&mut observer, gate_pid).await, backend);
+        let tag = format!("[{}] 55P03", backend.0);
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                let log = std::fs::read(&log_path).expect("read private PostgreSQL log");
+                assert!(log.len() >= log_offset);
+                let timed_out = String::from_utf8_lossy(&log[log_offset..]).lines()
+                    .any(|line| line.contains(&tag) && line.contains("lock timeout"));
+                let clean: (bool, bool) = sqlx::query_as(
+                    "SELECT a.pid IS NULL OR a.xact_start IS NULL, \
+                            a.pid IS NULL OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid=a.pid AND \
+                              (l.locktype IN ('transactionid','virtualxid') OR (l.locktype IN ('relation','tuple') AND \
+                               l.relation IN ('public.users'::regclass,'public.sessions'::regclass)))) \
+                     FROM (VALUES (1)) AS probe(n) LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid=$1 AND a.backend_start=$2"
+                ).bind(backend.0).bind(backend.1).fetch_one(&mut *observer).await.unwrap();
+                if timed_out && clean == (true, true) { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("canceled reader did not time out and release its transaction and locks");
+        let gate_still_open: bool = sqlx::query_scalar("SELECT pg_backend_pid()=$1 AND pg_current_xact_id()::text=$2 AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid=pg_backend_pid() AND relation='public.users'::regclass AND mode='RowShareLock' AND granted)")
+            .bind(gate_pid).bind(&gate_xid).fetch_one(&mut *gate).await.unwrap();
+        assert!(gate_still_open, "the actor-row writer gate must remain held");
+        let (_, _, body) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = request(&app, "/admin/context", Some(&other_actor.token)).await;
+                if response.0 == StatusCode::OK { break response; }
+                assert_admission_unavailable(response);
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("sole permit did not recover after canceled lock timeout");
+        assert_eq!(body["data"]["actor_user_id"], other_actor.id.to_string());
+        let denied = request(&app, "/admin/context", Some(&ordinary_actor.token)).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
+        assert_eq!(denied.2["error"]["code"], "ADMIN_FORBIDDEN");
+        assert_eq!(request(&app, "/admin/context", Some(&other_actor.token)).await.0, StatusCode::OK,
+            "the sole permit must recover after authorization denial");
+        let second_log_offset = std::fs::metadata(&log_path).unwrap().len() as usize;
+        let pending_app = app.clone();
+        let token = blocked_actor.token.clone();
+        tasks.0.push(tokio::spawn(async move {
+            request(&pending_app, "/admin/context", Some(&token)).await
+        }));
+        let second_backend = admission_blocked_backend(&mut observer, gate_pid).await;
+        let timed_out = tokio::time::timeout(std::time::Duration::from_secs(5), &mut tasks.0[0])
+            .await.expect("the database lock timeout must be bounded").unwrap();
+        tasks.0.pop();
+        assert_admission_unavailable(timed_out);
+        let log = std::fs::read(&log_path).expect("read private PostgreSQL log");
+        let second_tag = format!("[{}] 55P03", second_backend.0);
+        assert!(String::from_utf8_lossy(&log[second_log_offset..]).lines()
+            .any(|line| line.contains(&second_tag) && line.contains("lock timeout")),
+            "the non-canceled backend must report an actual PostgreSQL lock timeout");
+        assert_eq!(request(&app, "/admin/context", Some(&other_actor.token)).await.0, StatusCode::OK,
+            "the sole permit must recover after a database lock timeout error");
+        let gate_still_open: bool = sqlx::query_scalar("SELECT pg_backend_pid()=$1 AND pg_current_xact_id()::text=$2 AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid=pg_backend_pid() AND relation='public.users'::regclass AND mode='RowShareLock' AND granted)")
+            .bind(gate_pid).bind(&gate_xid).fetch_one(&mut *gate).await.unwrap();
+        assert!(gate_still_open, "the writer gate must remain held through recovery");
+        gate.rollback().await.unwrap();
+        drop(observer);
+        runtime.close().await;
+    }).await.expect("bounded canceled lock-timeout scenario exceeded its deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_zzzz_admission_zz_pool_saturation_rejections_preserve_budget() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let pools = auth_closure::try_pools(8).await.expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let first = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let second = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let overflow = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+
+        let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
+        let runtime = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(std::time::Duration::from_millis(250))
+            .connect(&url)
+            .await
+            .expect("isolated runtime pool unavailable");
+        type DbIdentity = (String, String, String, String, i32);
+        let identity = "SELECT current_database()::text,session_user::text,current_user::text,inet_server_addr()::text,inet_server_port()::integer";
+        let actual: DbIdentity = sqlx::query_as(identity).fetch_one(&runtime).await.unwrap();
+        let expected: DbIdentity = sqlx::query_as(identity)
+            .fetch_one(&pools.runtime)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(),
+            totp_encryption_key: KEY.into(),
+            email_provider: "disabled".into(),
+            google_oauth_enabled: false,
+            turnstile_enabled: false,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(
+            config,
+            runtime.clone(),
+            None,
+            reqwest::Client::new(),
+            DynEmailSender::Disabled,
+        );
+        let first_app = build_app(state.clone());
+        let second_app = build_app(state.clone());
+        let mut observer = pools.runtime.acquire().await.unwrap();
+
+        for _ in 0..2 {
+            let mut held = Vec::with_capacity(4);
+            for _ in 0..4 {
+                held.push(runtime.acquire().await.unwrap());
+            }
+            assert_eq!(runtime.size(), 4);
+            assert_eq!(runtime.num_idle(), 0);
+
+            for attempt in 0..5 {
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    request(&first_app, "/admin/context", Some(&overflow.token)),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("pool-saturation request {attempt} did not reject"));
+                assert_admission_unavailable(response);
+                assert_eq!(runtime.size(), 4, "the saturated pool must not grow");
+                assert_eq!(runtime.num_idle(), 0, "held connections remain checked out");
+            }
+
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while runtime.num_idle() != 4 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all held pool connections must return before recovery checks");
+
+            let mut first_gate = pools.setup.begin().await.unwrap();
+            let first_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *first_gate)
+                .await
+                .unwrap();
+            sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+                .bind(first.id)
+                .fetch_one(&mut *first_gate)
+                .await
+                .unwrap();
+            let mut second_gate = pools.setup.begin().await.unwrap();
+            let second_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *second_gate)
+                .await
+                .unwrap();
+            sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+                .bind(second.id)
+                .fetch_one(&mut *second_gate)
+                .await
+                .unwrap();
+            assert_ne!(first_blocker, second_blocker);
+
+            let mut tasks = AdmissionTasks(Vec::new());
+            let app = first_app.clone();
+            let token = first.token.clone();
+            tasks.0.push(tokio::spawn(async move {
+                request(&app, "/admin/context", Some(&token)).await
+            }));
+            let first_backend = admission_blocked_backend(&mut observer, first_blocker).await;
+            let app = second_app.clone();
+            let token = second.token.clone();
+            tasks.0.push(tokio::spawn(async move {
+                request(&app, "/admin/context", Some(&token)).await
+            }));
+            let second_backend = admission_blocked_backend(&mut observer, second_blocker).await;
+            assert_ne!(first_backend, second_backend);
+            assert_eq!(runtime.num_idle(), 2, "exactly two administrative requests hold pool connections");
+
+            let overflow_response = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                request(&first_app, "/admin/context", Some(&overflow.token)),
+            )
+            .await
+            .expect("excess administrative work must reject immediately");
+            assert_admission_unavailable(overflow_response);
+            assert_eq!(runtime.num_idle(), 2, "overload rejection must not check out a connection");
+            assert_eq!(admission_blocked_backend(&mut observer, first_blocker).await, first_backend);
+            assert_eq!(admission_blocked_backend(&mut observer, second_blocker).await, second_backend);
+
+            first_gate.rollback().await.unwrap();
+            second_gate.rollback().await.unwrap();
+            let first_response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                &mut tasks.0[0],
+            )
+            .await
+            .expect("first admitted read must finish after its row lock is released")
+            .unwrap();
+            let second_response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                &mut tasks.0[1],
+            )
+            .await
+            .expect("second admitted read must finish after its row lock is released")
+            .unwrap();
+            tasks.0.clear();
+            assert_eq!(first_response.0, StatusCode::OK);
+            assert_eq!(first_response.2["data"]["actor_user_id"], first.id.to_string());
+            assert_eq!(second_response.0, StatusCode::OK);
+            assert_eq!(second_response.2["data"]["actor_user_id"], second.id.to_string());
+            assert_eq!(runtime.num_idle(), 4, "both connections must return before the next recovery cycle");
+        }
+
+        drop(observer);
+        runtime.close().await;
+    })
+    .await
+    .expect("bounded pool-saturation recovery scenario exceeded its deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_zzzz_admission_zzz_failed_connects_release_permits_after_cleanup() {
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        let pools = auth_closure::try_pools(8).await.expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let first = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let second = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let overflow = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+
+        let fail_connect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let panic_on_connect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_hooks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed_backend_identities =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i32, String)>::new()));
+        let panicked_backend_identities =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i32, String)>::new()));
+        let initial_pair = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let fail_in_hook = fail_connect.clone();
+        let panic_in_hook = panic_on_connect.clone();
+        let failed_hooks_in_hook = failed_hooks.clone();
+        let failed_identities_in_hook = failed_backend_identities.clone();
+        let panicked_identities_in_hook = panicked_backend_identities.clone();
+        let initial_pair_in_hook = initial_pair.clone();
+
+        let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
+        let runtime = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(std::time::Duration::from_millis(250))
+            .after_connect(move |connection, _| {
+                let fail_in_hook = fail_in_hook.clone();
+                let panic_in_hook = panic_in_hook.clone();
+                let failed_hooks_in_hook = failed_hooks_in_hook.clone();
+                let failed_identities_in_hook = failed_identities_in_hook.clone();
+                let panicked_identities_in_hook = panicked_identities_in_hook.clone();
+                let initial_pair_in_hook = initial_pair_in_hook.clone();
+                Box::pin(async move {
+                    let backend_identity: (i32, String) = sqlx::query_as(
+                        "SELECT pid, backend_start::text FROM pg_catalog.pg_stat_activity \
+                         WHERE pid=pg_backend_pid()",
+                    )
+                    .fetch_one(&mut *connection)
+                    .await?;
+                    if panic_in_hook.load(Ordering::SeqCst) {
+                        panicked_identities_in_hook
+                            .lock()
+                            .expect("panicked connection identity list lock")
+                            .push(backend_identity.clone());
+                        panic!("task-controlled after_connect panic");
+                    }
+                    if fail_in_hook.load(Ordering::SeqCst) {
+                        let failure_number = failed_hooks_in_hook.fetch_add(1, Ordering::SeqCst);
+                        failed_identities_in_hook
+                            .lock()
+                            .expect("failed connection identity list lock")
+                            .push(backend_identity);
+                        if failure_number < 2 {
+                            initial_pair_in_hook.wait().await;
+                        }
+                        return Err(sqlx::Error::Protocol(
+                            "task-controlled after_connect failure".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("isolated runtime pool unavailable");
+        type DbIdentity = (String, String, String, String, i32);
+        let identity = "SELECT current_database()::text,session_user::text,current_user::text,inet_server_addr()::text,inet_server_port()::integer";
+        let mut held = runtime.acquire().await.unwrap();
+        let actual: DbIdentity = sqlx::query_as(identity)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let expected: DbIdentity = sqlx::query_as(identity)
+            .fetch_one(&pools.runtime)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let original_backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut *held)
+                .await
+                .unwrap(),
+            original_backend,
+            "the warmed connection must remain checked out through the failure phase"
+        );
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(runtime.num_idle(), 0);
+
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(),
+            totp_encryption_key: KEY.into(),
+            email_provider: "disabled".into(),
+            google_oauth_enabled: false,
+            turnstile_enabled: false,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(
+            config,
+            runtime.clone(),
+            None,
+            reqwest::Client::new(),
+            DynEmailSender::Disabled,
+        );
+        let first_app = build_app(state.clone());
+        let second_app = build_app(state.clone());
+        let mut observer = pools.runtime.acquire().await.unwrap();
+        fail_connect.store(true, Ordering::SeqCst);
+
+        let failed_before = failed_hooks.load(Ordering::SeqCst);
+        let mut tasks = AdmissionTasks(Vec::new());
+        let app = first_app.clone();
+        let token = first.token.clone();
+        tasks.0.push(tokio::spawn(async move {
+            request(&app, "/admin/context", Some(&token)).await
+        }));
+        let app = second_app.clone();
+        let token = second.token.clone();
+        tasks.0.push(tokio::spawn(async move {
+            request(&app, "/admin/context", Some(&token)).await
+        }));
+        let first_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut tasks.0[0],
+        )
+        .await
+        .expect("first concurrent acquisition failure must finish")
+        .unwrap();
+        let second_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut tasks.0[1],
+        )
+        .await
+        .expect("second concurrent acquisition failure must finish")
+        .unwrap();
+        tasks.0.clear();
+        assert_admission_unavailable(first_response);
+        assert_admission_unavailable(second_response);
+        assert!(
+            failed_hooks.load(Ordering::SeqCst) >= failed_before + 2,
+            "both concurrent requests must reach failing after_connect hooks"
+        );
+
+        for attempt in 0..3 {
+            let hooks_before = failed_hooks.load(Ordering::SeqCst);
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                request(&first_app, "/admin/context", Some(&overflow.token)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("acquisition failure request {attempt} did not finish"));
+            assert_admission_unavailable(response);
+            assert!(
+                failed_hooks.load(Ordering::SeqCst) > hooks_before,
+                "each request must reach a new failing after_connect hook"
+            );
+
+            let failed_identities = failed_backend_identities
+                .lock()
+                .expect("failed connection identity list lock")
+                .clone();
+            assert!(
+                failed_identities.len() > 2,
+                "more than the admission budget must fail"
+            );
+            let failed_pids = failed_identities
+                .iter()
+                .map(|(pid, _)| *pid)
+                .collect::<Vec<_>>();
+            let failed_backend_starts = failed_identities
+                .iter()
+                .map(|(_, backend_start)| backend_start.clone())
+                .collect::<Vec<_>>();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let live_failed_connections: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_catalog.pg_stat_activity a \
+                         WHERE EXISTS (SELECT FROM unnest($1::int4[],$2::text[]) \
+                                       AS failed(pid,backend_start) \
+                                       WHERE a.pid=failed.pid \
+                                         AND a.backend_start::text=failed.backend_start)",
+                    )
+                    .bind(&failed_pids)
+                    .bind(&failed_backend_starts)
+                    .fetch_one(&mut *observer)
+                    .await
+                    .unwrap();
+                    if live_failed_connections == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("every failed after_connect backend identity must be hard-closed before recovery");
+            assert_eq!(
+                sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *held)
+                    .await
+                    .unwrap(),
+                original_backend,
+                "failed new connections must not disturb the held healthy connection"
+            );
+            assert_eq!(runtime.size(), 1, "failed connections must leave no pool leases");
+            assert_eq!(runtime.num_idle(), 0);
+        }
+
+        fail_connect.store(false, Ordering::SeqCst);
+        panic_on_connect.store(true, Ordering::SeqCst);
+        let panic_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request(&first_app, "/admin/context", Some(&overflow.token)),
+        )
+        .await
+        .expect("supervisor termination during acquisition must finish");
+        assert_admission_unavailable(panic_response);
+        let panicked_identities = panicked_backend_identities
+            .lock()
+            .expect("panicked connection identity list lock")
+            .clone();
+        assert_eq!(
+            panicked_identities.len(),
+            1,
+            "the controlled supervisor-termination hook must run once"
+        );
+        let panicked_pids = panicked_identities
+            .iter()
+            .map(|(pid, _)| *pid)
+            .collect::<Vec<_>>();
+        let panicked_backend_starts = panicked_identities
+            .iter()
+            .map(|(_, backend_start)| backend_start.clone())
+            .collect::<Vec<_>>();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let live_panicked_connections: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_catalog.pg_stat_activity a \
+                     WHERE EXISTS (SELECT FROM unnest($1::int4[],$2::text[]) \
+                                   AS panicked(pid,backend_start) \
+                                   WHERE a.pid=panicked.pid \
+                                     AND a.backend_start::text=panicked.backend_start)",
+                )
+                .bind(&panicked_pids)
+                .bind(&panicked_backend_starts)
+                .fetch_one(&mut *observer)
+                .await
+                .unwrap();
+                if live_panicked_connections == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("panicked after_connect backend identity must be disposed before recovery");
+        panic_on_connect.store(false, Ordering::SeqCst);
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                .fetch_one(&mut *held)
+                .await
+                .unwrap(),
+            original_backend,
+            "supervisor termination must not disturb the held healthy connection"
+        );
+
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while runtime.num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the original healthy connection must return to the pool");
+
+        let mut first_gate = pools.setup.begin().await.unwrap();
+        let first_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *first_gate)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+            .bind(first.id)
+            .fetch_one(&mut *first_gate)
+            .await
+            .unwrap();
+        let mut second_gate = pools.setup.begin().await.unwrap();
+        let second_blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second_gate)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+            .bind(second.id)
+            .fetch_one(&mut *second_gate)
+            .await
+            .unwrap();
+
+        let mut recovery_tasks = AdmissionTasks(Vec::new());
+        let app = first_app.clone();
+        let token = first.token.clone();
+        recovery_tasks.0.push(tokio::spawn(async move {
+            request(&app, "/admin/context", Some(&token)).await
+        }));
+        let first_backend = admission_blocked_backend(&mut observer, first_blocker).await;
+        assert_eq!(first_backend.0, original_backend);
+        let app = second_app.clone();
+        let token = second.token.clone();
+        recovery_tasks.0.push(tokio::spawn(async move {
+            request(&app, "/admin/context", Some(&token)).await
+        }));
+        let second_backend = admission_blocked_backend(&mut observer, second_blocker).await;
+        assert_ne!(first_backend, second_backend);
+        assert_eq!(runtime.size(), 2, "the same pool must grow for the second admitted request");
+
+        assert_admission_unavailable(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                request(&first_app, "/admin/context", Some(&overflow.token)),
+            )
+            .await
+            .expect("third administrative request must reject immediately"),
+        );
+        assert_eq!(runtime.size(), 2, "third request must not lease a connection");
+
+        first_gate.rollback().await.unwrap();
+        second_gate.rollback().await.unwrap();
+        let first_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut recovery_tasks.0[0],
+        )
+        .await
+        .expect("first recovered request must finish")
+        .unwrap();
+        let second_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            &mut recovery_tasks.0[1],
+        )
+        .await
+        .expect("second recovered request must finish")
+        .unwrap();
+        recovery_tasks.0.clear();
+        assert_eq!(first_response.0, StatusCode::OK);
+        assert_eq!(first_response.2["data"]["actor_user_id"], first.id.to_string());
+        assert_eq!(second_response.0, StatusCode::OK);
+        assert_eq!(second_response.2["data"]["actor_user_id"], second.id.to_string());
+        assert_eq!(runtime.num_idle(), 2, "both successful connections must return to the pool");
+
+        drop(observer);
+        runtime.close().await;
+    })
+    .await
+    .expect("bounded failed-connect recovery scenario exceeded its deadline");
 }
