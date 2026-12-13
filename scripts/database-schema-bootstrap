@@ -894,6 +894,17 @@ PYVERSION
     done
 }
 
+validate_native_web_environment() {
+    local selector
+    local -a selectors=(APP_ENV NUXT_APP_ENV NODE_ENV)
+
+    for selector in "${selectors[@]}"; do
+        if [[ -v "$selector" && "${!selector}" != development ]]; then
+            die "native Web workflows reject $selector unless it is development"
+        fi
+    done
+}
+
 native_database_url() {
     python3 - <<'PYURL'
 import os
@@ -918,7 +929,7 @@ native_run_migrations() {
             die 'native canonical API migration failed; credential-bearing output is not collected'
         fi
     else
-        if ! (cd "$REPO_ROOT" && NUXT_WEB_DB_URL="$private_url" COREPACK_ENABLE_NETWORK=0 \
+        if ! (cd "$REPO_ROOT" && APP_ENV=development NUXT_WEB_DB_URL="$private_url" COREPACK_ENABLE_NETWORK=0 \
             timeout 120s pnpm --filter web run db:migrate) > /dev/null 2>&1; then
             unset private_url
             die 'native canonical Web migration failed; credential-bearing output is not collected'
@@ -943,6 +954,12 @@ assert_source_unchanged() {
 native_workflow() {
     local operation="$1" kind canonical_dump snapshot_dump candidate source_file
     shift
+    for kind in "$@"; do
+        if [[ "$kind" == web ]]; then
+            validate_native_web_environment
+            break
+        fi
+    done
     native_preflight "$operation" "$@"
     for kind in "$@"; do
         select_native_target "$kind" canonical
