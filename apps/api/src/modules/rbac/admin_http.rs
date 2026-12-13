@@ -349,6 +349,389 @@ impl IntoResponse for AdminError {
     }
 }
 
+enum AdministrativeRead {
+    Context(String),
+    Users(String, UsersQuery),
+    User(String, Uuid),
+    Sessions(String, Uuid, SmallPageQuery),
+    Audit(String, AuditQuery),
+}
+
+impl AdministrativeRead {
+    fn token(&self) -> &str {
+        match self {
+            Self::Context(token)
+            | Self::Users(token, _)
+            | Self::User(token, _)
+            | Self::Sessions(token, _, _)
+            | Self::Audit(token, _) => token,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AdministrativeConnection(
+    std::sync::Arc<tokio::sync::Mutex<Option<sqlx::pool::PoolConnection<sqlx::Postgres>>>>,
+);
+
+struct AdministrativeAdmissionPermit(Option<tokio::sync::OwnedSemaphorePermit>);
+
+impl AdministrativeAdmissionPermit {
+    fn release(mut self) {
+        drop(self.0.take());
+    }
+
+    fn forget(mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.forget();
+        }
+    }
+}
+
+// Fail closed if the supervisor unwinds before cleanup proves its lease is resolved
+impl Drop for AdministrativeAdmissionPermit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.forget();
+        }
+    }
+}
+
+// Keep a checked-out lease reachable while the supervisor can still unwind
+struct AdministrativeReadRecovery {
+    connection: AdministrativeConnection,
+    local_connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    permit: Option<AdministrativeAdmissionPermit>,
+    handler: Option<tokio::task::AbortHandle>,
+    cleanup: Option<tokio::task::JoinHandle<()>>,
+    recovery_attempts: u8,
+}
+
+#[derive(Clone, Copy)]
+enum AdministrativeConnectionCleanup {
+    Close,
+    ReturnToPool,
+}
+
+impl AdministrativeReadRecovery {
+    fn new(connection: AdministrativeConnection, permit: AdministrativeAdmissionPermit) -> Self {
+        Self {
+            connection,
+            local_connection: None,
+            permit: Some(permit),
+            handler: None,
+            cleanup: None,
+            recovery_attempts: 0,
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            permit.release();
+        }
+    }
+
+    fn store_acquired_connection(
+        &mut self,
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> bool {
+        self.local_connection = Some(connection);
+        match self.connection.0.try_lock() {
+            Ok(mut slot) if slot.is_none() => {
+                *slot = self.local_connection.take();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn spawn_cleanup(&mut self, action: AdministrativeConnectionCleanup) {
+        let connection_owner = self.connection.clone();
+        let local_connection = self.local_connection.take();
+        self.cleanup = Some(tokio::spawn(async move {
+            let connection = match local_connection {
+                Some(connection) => Some(connection),
+                None => connection_owner.0.lock().await.take(),
+            };
+            let Some(connection) = connection else {
+                return;
+            };
+            match action {
+                AdministrativeConnectionCleanup::Close => {
+                    let _ = connection.close().await;
+                }
+                AdministrativeConnectionCleanup::ReturnToPool => {
+                    let mut connection = connection;
+                    connection.return_to_pool().await;
+                }
+            }
+        }));
+    }
+
+    async fn has_connection(&self) -> bool {
+        self.local_connection.is_some()
+            || match self.connection.0.try_lock() {
+                Ok(connection) => connection.is_some(),
+                Err(_) => true,
+            }
+    }
+
+    async fn close_owned(mut self) {
+        if self.cleanup.is_none() {
+            self.spawn_cleanup(AdministrativeConnectionCleanup::Close);
+        }
+        if let Some(cleanup) = self.cleanup.as_mut() {
+            let _ = cleanup.await;
+        }
+        self.cleanup.take();
+        if !self.has_connection().await {
+            self.release();
+        }
+    }
+
+    async fn return_owned(mut self) -> bool {
+        self.spawn_cleanup(AdministrativeConnectionCleanup::ReturnToPool);
+        let completed = if let Some(cleanup) = self.cleanup.as_mut() {
+            cleanup.await.is_ok()
+        } else {
+            false
+        };
+        self.cleanup.take();
+        if !self.has_connection().await {
+            self.release();
+            completed
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for AdministrativeReadRecovery {
+    fn drop(&mut self) {
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        if let Some(handler) = self.handler.take() {
+            handler.abort();
+        }
+
+        let has_connection = self.local_connection.is_some()
+            || self.cleanup.is_some()
+            || match self.connection.0.try_lock() {
+                Ok(connection) => connection.is_some(),
+                Err(_) => true,
+            };
+        if !has_connection {
+            permit.release();
+            return;
+        }
+        if self.recovery_attempts >= 2 {
+            permit.forget();
+            return;
+        }
+
+        // Transfer the shared lease to one recovery task after supervisor unwind
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            permit.forget();
+            if let Some(connection) = self.local_connection.take() {
+                std::mem::forget(connection);
+            }
+            std::mem::forget(self.connection.clone());
+            return;
+        };
+        let recovery = Self {
+            connection: self.connection.clone(),
+            local_connection: self.local_connection.take(),
+            permit: Some(permit),
+            handler: None,
+            cleanup: self.cleanup.take(),
+            recovery_attempts: self.recovery_attempts + 1,
+        };
+        drop(runtime.spawn(async move {
+            recovery.close_owned().await;
+        }));
+    }
+}
+
+async fn close_uncertain_connection(recovery: AdministrativeReadRecovery) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), recovery.close_owned()).await;
+}
+
+async fn dispatch_read(
+    state: AppState,
+    connection: AdministrativeConnection,
+    read: AdministrativeRead,
+) -> Response {
+    let mut guard = connection.0.lock().await;
+    let Some(database) = guard.as_mut() else {
+        return AdminError::ServiceUnavailable.into_response();
+    };
+    match read {
+        AdministrativeRead::Context(token) => admin_read::context(&state, database, &token)
+            .await
+            .map(ApiResponse::ok)
+            .into_response(),
+        AdministrativeRead::Users(token, query) => {
+            admin_read::list_users(&state, database, &token, query)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+        AdministrativeRead::User(token, user_id) => {
+            admin_read::user_detail(&state, database, &token, user_id)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+        AdministrativeRead::Sessions(token, user_id, query) => {
+            admin_read::user_sessions(&state, database, &token, user_id, query)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+        AdministrativeRead::Audit(token, query) => {
+            admin_read::audit(&state, database, &token, query)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+    }
+}
+
+async fn admitted_read(state: AppState, read: AdministrativeRead) -> Result<Response, AdminError> {
+    let claims = crate::common::jwt::decode_access_token(read.token(), &state.jwt_access_secret)
+        .map_err(|error| match error.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AdminError::SessionExpired,
+            _ => AdminError::AuthRequired,
+        })?;
+    if claims.sub.is_nil() || claims.sid.is_nil() {
+        return Err(AdminError::AuthRequired);
+    }
+    let permit = state
+        .administrative_read_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AdminError::ServiceUnavailable)?;
+    let permit = AdministrativeAdmissionPermit(Some(permit));
+    let connection = AdministrativeConnection(std::sync::Arc::new(tokio::sync::Mutex::new(None)));
+    let mut recovery = AdministrativeReadRecovery::new(connection.clone(), permit);
+    let (mut reply, response) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        use sqlx::Connection;
+
+        if reply.is_closed() {
+            recovery.release();
+            return;
+        }
+        let acquired = match state.db.acquire().await {
+            Ok(connection) => connection,
+            Err(_) => {
+                recovery.release();
+                let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+                return;
+            }
+        };
+        if !recovery.store_acquired_connection(acquired) {
+            close_uncertain_connection(recovery).await;
+            let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        }
+        let synchronized = {
+            let mut guard = connection.0.lock().await;
+            match guard.as_mut() {
+                Some(database) => matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(12), database.ping(),)
+                        .await,
+                    Ok(Ok(()))
+                ),
+                None => false,
+            }
+        };
+        if !synchronized {
+            close_uncertain_connection(recovery).await;
+            let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        }
+        let handler_response = if reply.is_closed() {
+            None
+        } else {
+            let handler_connection = connection.clone();
+            let mut handler = tokio::spawn(dispatch_read(state, handler_connection, read));
+            recovery.handler = Some(handler.abort_handle());
+            tokio::select! {
+                result = &mut handler => Some(result.unwrap_or_else(|_| AdminError::Internal.into_response())),
+                _ = reply.closed() => {
+                    handler.abort();
+                    let _ = handler.await;
+                    None
+                }
+            }
+        };
+        recovery.handler = None;
+        let mut guard = connection.0.lock().await;
+        let Some(database) = guard.as_mut() else {
+            drop(guard);
+            recovery.release();
+            let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        };
+        let uncertain = handler_response
+            .as_ref()
+            .is_none_or(|response| response.status().is_server_error());
+        if uncertain {
+            let rolled_back = match tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                sqlx::query("ROLLBACK").execute(&mut **database),
+            )
+            .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(_)) => {
+                    // A queued error from the canceled statement may precede the rollback
+                    matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(12),
+                            sqlx::query("ROLLBACK").execute(&mut **database),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                }
+                Err(_) => false,
+            };
+            if !rolled_back {
+                drop(guard);
+                close_uncertain_connection(recovery).await;
+                let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+                return;
+            }
+        }
+        let synchronized = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(12), database.ping()).await,
+            Ok(Ok(()))
+        );
+        if !synchronized {
+            drop(guard);
+            close_uncertain_connection(recovery).await;
+            let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        }
+        drop(guard);
+        match tokio::time::timeout(std::time::Duration::from_secs(3), recovery.return_owned()).await
+        {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+                return;
+            }
+        }
+        if let Some(response) = handler_response {
+            let _ = reply.send(response);
+        }
+    });
+    response.await.map_err(|_| AdminError::ServiceUnavailable)
+}
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/context", get(context_handler))
@@ -587,12 +970,12 @@ pub(crate) struct AdminErrorResponse {
 pub(crate) async fn context_handler(
     State(state): State<AppState>,
     request: Request,
-) -> Result<ApiResponse<AdminContext>, AdminError> {
+) -> Result<Response, AdminError> {
     let (token, uri) = validate_request(request).await?;
     if uri.query().is_some() {
         return Err(AdminError::InvalidRequest);
     }
-    Ok(ApiResponse::ok(admin_read::context(&state, &token).await?))
+    admitted_read(state, AdministrativeRead::Context(token)).await
 }
 
 #[utoipa::path(
@@ -614,12 +997,10 @@ pub(crate) async fn context_handler(
 pub(crate) async fn users_handler(
     State(state): State<AppState>,
     request: Request,
-) -> Result<ApiResponse<UsersPage>, AdminError> {
+) -> Result<Response, AdminError> {
     let (token, uri) = validate_request(request).await?;
     let query = users_query(&uri)?;
-    Ok(ApiResponse::ok(
-        admin_read::list_users(&state, &token, query).await?,
-    ))
+    admitted_read(state, AdministrativeRead::Users(token, query)).await
 }
 
 #[utoipa::path(
@@ -639,16 +1020,14 @@ pub(crate) async fn user_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
-) -> Result<ApiResponse<AdminUserDetail>, AdminError> {
+) -> Result<Response, AdminError> {
     let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
     let (token, uri) = validate_request(request).await?;
     if uri.query().is_some() {
         return Err(AdminError::InvalidRequest);
     }
     let target = target_uuid(&raw)?;
-    Ok(ApiResponse::ok(
-        admin_read::user_detail(&state, &token, target).await?,
-    ))
+    admitted_read(state, AdministrativeRead::User(token, target)).await
 }
 
 #[utoipa::path(
@@ -672,14 +1051,12 @@ pub(crate) async fn sessions_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
     request: Request,
-) -> Result<ApiResponse<SessionPage>, AdminError> {
+) -> Result<Response, AdminError> {
     let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
     let (token, uri) = validate_request(request).await?;
     let target = target_uuid(&raw)?;
     let query = small_page(&uri)?;
-    Ok(ApiResponse::ok(
-        admin_read::user_sessions(&state, &token, target, query).await?,
-    ))
+    admitted_read(state, AdministrativeRead::Sessions(token, target, query)).await
 }
 
 #[utoipa::path(
@@ -701,10 +1078,8 @@ pub(crate) async fn sessions_handler(
 pub(crate) async fn audit_handler(
     State(state): State<AppState>,
     request: Request,
-) -> Result<ApiResponse<AuditPage>, AdminError> {
+) -> Result<Response, AdminError> {
     let (token, uri) = validate_request(request).await?;
     let query = audit_query(&uri)?;
-    Ok(ApiResponse::ok(
-        admin_read::audit(&state, &token, query).await?,
-    ))
+    admitted_read(state, AdministrativeRead::Audit(token, query)).await
 }

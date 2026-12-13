@@ -65,6 +65,7 @@ pub struct AppState {
     /// Keyed on the JWT access secret for opaque account digests.
     /// Constructed once at boot; all state is process-local.
     pub rate_limiter: Arc<VolatileRateLimiter>,
+    pub(crate) administrative_read_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -95,6 +96,9 @@ impl AppState {
         let jwt_access_secret = config.jwt_access_secret.clone();
         let digest_provider = Box::new(HmacSha256Digest::new(&jwt_access_secret));
         let rate_limiter = Arc::new(VolatileRateLimiter::new(digest_provider));
+        let administrative_budget = (db.options().get_max_connections() / 2).min(4) as usize;
+        let administrative_read_admission =
+            Arc::new(tokio::sync::Semaphore::new(administrative_budget));
         Self {
             config,
             db,
@@ -104,6 +108,7 @@ impl AppState {
             google_oidc,
             email_sender,
             rate_limiter,
+            administrative_read_admission,
         }
     }
 }
