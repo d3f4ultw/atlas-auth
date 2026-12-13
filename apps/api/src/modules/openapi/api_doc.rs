@@ -21,8 +21,14 @@ use utoipa::{Modify, OpenApi};
         (name = "email-verification", description = "Email verification flow"),
         (name = "security-events", description = "Security audit log"),
         (name = "health", description = "Health check endpoints"),
+        (name = "admin", description = "Administrative read endpoints"),
     ),
     paths(
+        crate::modules::rbac::admin_http::context_handler,
+        crate::modules::rbac::admin_http::users_handler,
+        crate::modules::rbac::admin_http::user_handler,
+        crate::modules::rbac::admin_http::sessions_handler,
+        crate::modules::rbac::admin_http::audit_handler,
         // ── Health (4) ────────────────────────────────────────────────
         crate::modules::health::health,
         crate::modules::health::api_health,
@@ -81,6 +87,38 @@ use utoipa::{Modify, OpenApi};
     ),
     components(
         schemas(
+            crate::modules::rbac::admin_http::AdminSessionAssurance,
+            crate::modules::rbac::admin_http::AdminSuccessStatus,
+            crate::modules::rbac::admin_http::AdminFailureStatus,
+            crate::modules::rbac::admin_http::AdminErrorCode,
+            crate::modules::rbac::admin_http::AssignedRole,
+            crate::modules::rbac::admin_http::EffectiveRole,
+            crate::modules::rbac::admin_http::AuditRoleSnapshot,
+            crate::modules::rbac::admin_http::AccountStatus,
+            crate::modules::rbac::admin_http::AdminCapability,
+            crate::modules::rbac::admin_http::AdminOperation,
+            crate::modules::rbac::admin_http::AdminContext,
+            crate::modules::rbac::admin_http::AdminAccount,
+            crate::modules::rbac::admin_http::UsersPage,
+            crate::modules::rbac::admin_http::AdminUserDetail,
+            crate::modules::rbac::admin_http::DeviceCategory,
+            crate::modules::rbac::admin_http::SessionState,
+            crate::modules::rbac::admin_http::SessionView,
+            crate::modules::rbac::admin_http::SessionPage,
+            crate::modules::rbac::admin_http::AuditActorKind,
+            crate::modules::rbac::admin_http::AuditAction,
+            crate::modules::rbac::admin_http::AuditOutcome,
+            crate::modules::rbac::admin_http::AuditReason,
+            crate::modules::rbac::admin_http::AuditIdentity,
+            crate::modules::rbac::admin_http::AuditView,
+            crate::modules::rbac::admin_http::AuditPage,
+            crate::modules::rbac::admin_http::ContextResponse,
+            crate::modules::rbac::admin_http::UsersResponse,
+            crate::modules::rbac::admin_http::UserResponse,
+            crate::modules::rbac::admin_http::SessionsResponse,
+            crate::modules::rbac::admin_http::AuditResponse,
+            crate::modules::rbac::admin_http::AdminErrorDetail,
+            crate::modules::rbac::admin_http::AdminErrorResponse,
             // ── Wrapper schemas (openapi::dto) ────────────────────────
             crate::modules::openapi::dto::LoginApiResponse,
             crate::modules::openapi::dto::RefreshApiResponse,
@@ -169,9 +207,44 @@ use utoipa::{Modify, OpenApi};
             crate::modules::security_events::dto::SecurityEventListResponse,
         )
     ),
-    modifiers(&SecurityAddon),
+    modifiers(&SecurityAddon, &AdministrativeQueryDefaults),
 )]
 pub struct ApiDoc;
+
+/// Supplies machine-readable defaults for the administrative page parameters
+struct AdministrativeQueryDefaults;
+
+impl Modify for AdministrativeQueryDefaults {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{schema::Schema, RefOr};
+
+        for path in [
+            "/admin/users",
+            "/admin/users/{user_id}/sessions",
+            "/admin/audit",
+        ] {
+            let Some(parameters) = openapi
+                .paths
+                .paths
+                .get_mut(path)
+                .and_then(|item| item.get.as_mut())
+                .and_then(|operation| operation.parameters.as_mut())
+            else {
+                continue;
+            };
+            for parameter in parameters {
+                let default = match parameter.name.as_str() {
+                    "limit" => 20,
+                    "offset" => 0,
+                    _ => continue,
+                };
+                if let Some(RefOr::T(Schema::Object(schema))) = parameter.schema.as_mut() {
+                    schema.default = Some(default.into());
+                }
+            }
+        }
+    }
+}
 
 /// Registers the JWT Bearer security scheme so that `#[utoipa::path]`
 /// annotations can reference `bearer_auth` in their `security` attribute.
@@ -220,6 +293,11 @@ mod tests {
 
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
+            "GET /admin/context",
+            "GET /admin/users",
+            "GET /admin/users/{user_id}",
+            "GET /admin/users/{user_id}/sessions",
+            "GET /admin/audit",
             "GET /health",
             "GET /api/health",
             "GET /api/health/db",
