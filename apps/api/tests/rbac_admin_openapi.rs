@@ -745,6 +745,7 @@ fn s01_openapi_full_dto_and_example_constraints() {
 mod auth_closure;
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s01_openapi_actual_http_responses_match_documented_subset() {
     use api::common::{crypto, email::DynEmailSender, jwt::encode_access_token};
     use api::{build_app, config::AppConfig, AppState};
