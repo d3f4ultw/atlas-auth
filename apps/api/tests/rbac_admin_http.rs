@@ -73,6 +73,60 @@ async fn request(app: &Router, path: &str, token: Option<&str>) -> (StatusCode, 
     (status, cache, value)
 }
 
+async fn request_with_authorization(
+    app: &Router,
+    values: &[axum::http::HeaderValue],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri("/admin/context")
+        .body(Body::empty())
+        .unwrap();
+    for value in values {
+        req.headers_mut()
+            .append(axum::http::header::AUTHORIZATION, value.clone());
+    }
+    req.extensions_mut().insert(ConnectInfo(test_addr()));
+    let response = app.clone().oneshot(req).await.expect("router request");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("bounded response");
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).expect("JSON response"),
+    )
+}
+
+fn assert_auth_failure(
+    status: StatusCode,
+    headers: &axum::http::HeaderMap,
+    body: &Value,
+    code: &str,
+) {
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        headers.get(axum::http::header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+    assert_eq!(
+        headers.get(axum::http::header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+    let message = match code {
+        "AUTH_REQUIRED" => "Authentication required",
+        "SESSION_EXPIRED" => "Session expired",
+        "SESSION_REVOKED" => "Session revoked",
+        _ => panic!("unexpected authentication error code"),
+    };
+    assert_eq!(
+        *body,
+        serde_json::json!({"status":"error", "error":{"code":code, "message":message}})
+    );
+}
+
 async fn wait_for_blocker(pool: &PgPool, blocker: i32) {
     let runtime = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").expect("isolated runtime role");
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -109,6 +163,7 @@ fn exact_keys(value: &Value, expected: &[&str]) {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s01_http_role_scope_contracts_and_minimization() {
     let pools = auth_closure::try_pools(8)
         .await
@@ -197,6 +252,102 @@ async fn s01_http_role_scope_contracts_and_minimization() {
         DynEmailSender::Disabled,
     ));
 
+    // All variants exercise the same signed token without altering its bytes
+    assert!(owner.token.chars().any(|c| c.is_ascii_uppercase()));
+    assert!(owner.token.chars().any(|c| c.is_ascii_lowercase()));
+    let mut expected_context: Option<Value> = None;
+    for prefix in ["Bearer ", "bearer ", "BEARER ", "BeArEr ", "Bearer    "] {
+        let value = axum::http::HeaderValue::from_str(&format!("{prefix}{}", owner.token)).unwrap();
+        let (status, headers, body) = request_with_authorization(&app, &[value]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(axum::http::header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        assert!(headers.get(axum::http::header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(body["data"]["actor_user_id"], owner.id.to_string());
+        if let Some(expected) = &expected_context {
+            assert_eq!(&body, expected);
+        } else {
+            expected_context = Some(body);
+        }
+    }
+
+    let (status, headers, body) = request_with_authorization(&app, &[]).await;
+    assert_auth_failure(status, &headers, &body, "AUTH_REQUIRED");
+    for value in [
+        "".to_owned(),
+        "Bearer".to_owned(),
+        "Bearer ".to_owned(),
+        format!("Basic {}", owner.token),
+        format!("BearerX {}", owner.token),
+        format!("Bearer\t{}", owner.token),
+        format!("Bearer {} ", owner.token),
+        format!("Bearer {} {}", owner.token, owner.token),
+        "Bearer invalid.jwt.signature".to_owned(),
+        "Bearer abc:xyz".to_owned(),
+        "Bearer =abc".to_owned(),
+        "Bearer abc==x".to_owned(),
+        owner.token.clone(),
+    ] {
+        let value = axum::http::HeaderValue::from_str(&value).unwrap();
+        let (status, headers, body) = request_with_authorization(&app, &[value]).await;
+        assert_auth_failure(status, &headers, &body, "AUTH_REQUIRED");
+    }
+    let bad_bytes = axum::http::HeaderValue::from_bytes(b"Bearer \xff").unwrap();
+    let (status, headers, body) = request_with_authorization(&app, &[bad_bytes]).await;
+    assert_auth_failure(status, &headers, &body, "AUTH_REQUIRED");
+    let first = axum::http::HeaderValue::from_str(&format!("Bearer {}", owner.token)).unwrap();
+    let second = first.clone();
+    let (status, headers, body) = request_with_authorization(&app, &[first, second]).await;
+    assert_auth_failure(status, &headers, &body, "AUTH_REQUIRED");
+
+    let expired_jwt = encode_access_token(JWT_SECRET, owner.id, owner.session, -3600).unwrap();
+    let expired_session = Uuid::new_v4();
+    let revoked_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at) VALUES ($1,$2,clock_timestamp()-INTERVAL '1 hour')")
+        .bind(expired_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,revoked_at) VALUES ($1,$2,clock_timestamp()+INTERVAL '1 hour',clock_timestamp())")
+        .bind(revoked_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let expired_session_token =
+        encode_access_token(JWT_SECRET, owner.id, expired_session, 3600).unwrap();
+    let revoked_session_token =
+        encode_access_token(JWT_SECRET, owner.id, revoked_session, 3600).unwrap();
+    for (token, code) in [
+        (&expired_jwt, "SESSION_EXPIRED"),
+        (&expired_session_token, "SESSION_EXPIRED"),
+        (&revoked_session_token, "SESSION_REVOKED"),
+    ] {
+        let value = axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        let (status, headers, body) = request_with_authorization(&app, &[value]).await;
+        assert_auth_failure(status, &headers, &body, code);
+    }
+    for (token, code, message) in [
+        (
+            &user.token,
+            "ADMIN_FORBIDDEN",
+            "Administrative access denied",
+        ),
+        (
+            &unassured_token,
+            "ADMIN_ASSURANCE_REQUIRED",
+            "Administrative assurance required",
+        ),
+    ] {
+        let value = axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        let (status, headers, body) = request_with_authorization(&app, &[value]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get(axum::http::header::WWW_AUTHENTICATE).is_none());
+        assert_eq!(
+            headers.get(axum::http::header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({"status":"error", "error":{"code":code, "message":message}})
+        );
+    }
+
     let (status, _, schema) = request(&app, "/api-docs/openapi.json", None).await;
     assert_eq!(status, StatusCode::OK);
     for path in [
@@ -215,6 +366,11 @@ async fn s01_http_role_scope_contracts_and_minimization() {
             .unwrap()
             .iter()
             .any(|v| v.get("bearer_auth").is_some()));
+        assert_eq!(
+            schema["paths"][path]["get"]["responses"]["401"]["headers"]["WWW-Authenticate"]
+                ["schema"]["type"],
+            "string"
+        );
         for status in ["200", "400", "401", "403", "500", "503"] {
             assert!(
                 schema["paths"][path]["get"]["responses"][status].is_object(),
@@ -1119,14 +1275,67 @@ async fn s01_http_role_scope_contracts_and_minimization() {
         .fetch_one(&mut *cancel_gate)
         .await
         .unwrap();
+    // This observer is checked out before the request so it has a distinct backend
+    let mut observer = pools.runtime.acquire().await.unwrap();
     let pending_app = app.clone();
     let token = cancel_actor.token.clone();
     let canceled =
         tokio::spawn(async move { request(&pending_app, "/admin/context", Some(&token)).await });
-    wait_for_blocker(&pools.setup, blocker).await;
+    let (canceled_pid, canceled_start): (i32, chrono::DateTime<chrono::Utc>) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let blocked: Vec<(i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+                    "SELECT a.pid,a.backend_start FROM pg_catalog.pg_stat_activity a \
+                     WHERE a.usename=current_user AND a.pid<>pg_backend_pid() \
+                       AND $1=ANY(pg_catalog.pg_blocking_pids(a.pid))",
+                )
+                .bind(blocker)
+                .fetch_all(&mut *observer)
+                .await
+                .unwrap();
+                assert!(
+                    blocked.len() <= 1,
+                    "only one runtime request may wait on the controlled blocker"
+                );
+                if let Some(identity) = blocked.into_iter().next() {
+                    break identity;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("canceled request backend did not reach the controlled lock");
     canceled.abort();
     assert!(canceled.await.unwrap_err().is_cancelled());
     cancel_gate.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (transaction_ended, locks_released): (bool, bool) = sqlx::query_as(
+                "SELECT a.pid IS NULL OR a.xact_start IS NULL, \
+                        a.pid IS NULL OR NOT EXISTS ( \
+                            SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid=a.pid AND ( \
+                                l.locktype IN ('transactionid','virtualxid') OR \
+                                (l.locktype IN ('relation','tuple') AND l.relation IN \
+                                  ('public.users'::regclass,'public.sessions'::regclass)) \
+                            ) \
+                        ) \
+                 FROM (VALUES (1)) AS probe(n) LEFT JOIN pg_catalog.pg_stat_activity a \
+                   ON a.pid=$1 AND a.backend_start=$2",
+            )
+            .bind(canceled_pid)
+            .bind(canceled_start)
+            .fetch_one(&mut *observer)
+            .await
+            .unwrap();
+            if transaction_ended && locks_released {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled request backend retained an active transaction or relevant locks");
+    drop(observer);
     let (status, _, body) = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         request(&app, "/admin/context", Some(&cancel_actor.token)),
@@ -1136,7 +1345,7 @@ async fn s01_http_role_scope_contracts_and_minimization() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "cancellation releases the isolated transaction and locks"
+        "a valid request succeeds after cancellation cleanup"
     );
     assert_eq!(body["data"]["actor_user_id"], cancel_actor.id.to_string());
 
@@ -1411,6 +1620,7 @@ async fn s01_http_role_scope_contracts_and_minimization() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s01_z_begin_expiry_between_session_and_authority_checks() {
     let pools = auth_closure::try_pools(8)
         .await
@@ -1800,6 +2010,7 @@ fn c02_ids(body: &Value) -> Vec<Uuid> {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s01_zz_c02_cursor_snapshot_survives_committed_target_change() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
     use sqlx::Acquire;
@@ -1892,6 +2103,7 @@ async fn s01_zz_c02_cursor_snapshot_survives_committed_target_change() {
 }
 
 #[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s01_zzz_c02_split_statement_negative_control() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use sqlx::Acquire;

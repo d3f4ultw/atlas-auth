@@ -333,13 +333,19 @@ impl IntoResponse for AdminError {
                 "Internal server error",
             ),
         };
-        (
+        let mut response = (
             status,
             axum::Json(
                 serde_json::json!({"status":"error", "error":{"code":code,"message":message}}),
             ),
         )
-            .into_response()
+            .into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
     }
 }
 
@@ -357,6 +363,11 @@ pub(crate) async fn private_admin_cache(request: Request, next: Next) -> Respons
     let admin = path == "/admin" || path.starts_with("/admin/");
     let mut response = next.run(request).await;
     if admin {
+        if response.status() == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         if response.status() == StatusCode::INTERNAL_SERVER_ERROR {
             let previous_headers = std::mem::take(response.headers_mut());
             response = AdminError::Internal.into_response();
@@ -419,10 +430,20 @@ async fn validate_request(request: Request) -> Result<(String, Uri), AdminError>
         return Err(AdminError::AuthRequired);
     }
     let value = value.to_str().map_err(|_| AdminError::AuthRequired)?;
-    let token = value
-        .strip_prefix("Bearer ")
-        .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
-        .ok_or(AdminError::AuthRequired)?;
+    let (scheme, credentials) = value.split_once(' ').ok_or(AdminError::AuthRequired)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(AdminError::AuthRequired);
+    }
+    let token = credentials.trim_start_matches(' ');
+    let (base, padding) = token.split_once('=').unwrap_or((token, ""));
+    if base.is_empty()
+        || !base.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+        || !padding.bytes().all(|byte| byte == b'=')
+    {
+        return Err(AdminError::AuthRequired);
+    }
     let token = token.to_owned();
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), to_bytes(body, 8192))
         .await
@@ -557,7 +578,7 @@ pub(crate) struct AdminErrorResponse {
     responses(
         (status = 200, description = "Current eligible administrative context", body = ContextResponse),
         (status = 400, description = "ADMIN_INVALID_REQUEST: invalid query or body", body = AdminErrorResponse),
-        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
         (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
         (status = 500, description = "ADMIN_INTERNAL_ERROR: internal error", body = AdminErrorResponse),
         (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE: administrative service unavailable", body = AdminErrorResponse)
@@ -584,7 +605,7 @@ pub(crate) async fn context_handler(
     responses(
         (status = 200, description = "Scoped account page", body = UsersResponse),
         (status = 400, description = "ADMIN_INVALID_REQUEST: invalid query or body", body = AdminErrorResponse),
-        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
         (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
         (status = 500, description = "ADMIN_INTERNAL_ERROR: internal error", body = AdminErrorResponse),
         (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE: administrative service unavailable", body = AdminErrorResponse)
@@ -607,7 +628,7 @@ pub(crate) async fn users_handler(
     responses(
         (status = 200, description = "Scoped account detail", body = UserResponse),
         (status = 400, description = "ADMIN_INVALID_REQUEST: invalid target, query or body", body = AdminErrorResponse),
-        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
         (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
         (status = 404, description = "ADMIN_TARGET_NOT_FOUND: target unavailable", body = AdminErrorResponse),
         (status = 500, description = "ADMIN_INTERNAL_ERROR: internal error", body = AdminErrorResponse),
@@ -640,7 +661,7 @@ pub(crate) async fn user_handler(
     responses(
         (status = 200, description = "Minimized scoped session page", body = SessionsResponse),
         (status = 400, description = "ADMIN_INVALID_REQUEST: invalid target, query or body", body = AdminErrorResponse),
-        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
         (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
         (status = 404, description = "ADMIN_TARGET_NOT_FOUND: target unavailable", body = AdminErrorResponse),
         (status = 500, description = "ADMIN_INTERNAL_ERROR: internal error", body = AdminErrorResponse),
@@ -671,7 +692,7 @@ pub(crate) async fn sessions_handler(
     responses(
         (status = 200, description = "Minimized global administrative audit page", body = AuditResponse),
         (status = 400, description = "ADMIN_INVALID_REQUEST: invalid query or body", body = AdminErrorResponse),
-        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
         (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
         (status = 500, description = "ADMIN_INTERNAL_ERROR: internal error", body = AdminErrorResponse),
         (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE: administrative service unavailable", body = AdminErrorResponse)
