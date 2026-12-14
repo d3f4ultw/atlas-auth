@@ -176,7 +176,9 @@ pub async fn send_verification(
     }
 
     let generation = repository::allocate_generation(&mut *tx, user_id).await?;
-    let token_id = repository::insert_token(&mut *tx, user_id, &code_hash, generation).await?;
+    let token_id =
+        repository::insert_pending_delivery_token(&mut *tx, user_id, &code_hash, generation)
+            .await?;
     tx.commit().await?;
 
     // The transaction is committed BEFORE delivery — no database
@@ -194,7 +196,7 @@ pub async fn send_verification(
         user_name: display_name.as_deref(),
         verification_code: &raw_code,
         // expires_in_minutes: 15 must stay in sync with the
-        // `NOW() + INTERVAL '15 minutes'` in repository::insert_token.
+        // `NOW() + INTERVAL '15 minutes'` in the repository insert
         expires_in_minutes: 15,
         application_name: resolve_app_name(&state.config),
     };
@@ -795,8 +797,13 @@ pub async fn resend_via_challenge(
     }
 
     let generation = repository::allocate_generation(&mut *tx, challenge_user_id).await?;
-    let token_id =
-        repository::insert_token(&mut *tx, challenge_user_id, &code_hash, generation).await?;
+    let token_id = repository::insert_pending_delivery_token(
+        &mut *tx,
+        challenge_user_id,
+        &code_hash,
+        generation,
+    )
+    .await?;
     tx.commit().await?;
 
     let display_name = identity::display_name(

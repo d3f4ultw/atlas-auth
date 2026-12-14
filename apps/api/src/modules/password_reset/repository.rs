@@ -222,21 +222,12 @@ pub async fn latest_reset_token_within_cooldown(
         "SELECT EXISTS( \
          SELECT 1 FROM password_reset_tokens \
          WHERE user_id = $1 AND created_at > NOW() - INTERVAL '180 seconds' \
-         ) OR EXISTS(SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.target_user_id=$1 AND i.kind='password_recovery' AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown') AND t.expires_at>clock_timestamp())",
+         ) OR EXISTS(SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.target_user_id=$1 AND i.kind='password_recovery' AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown') AND t.used_at IS NULL AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .fetch_one(executor)
     .await
     .map_err(AppError::from)
-}
-
-/// Administrative recovery remains PostgreSQL-authoritative even with legacy Redis enabled
-pub(crate) async fn has_usable_administrative_token(
-    pool: &PgPool,
-    user_id: Uuid,
-    token_hash: &str,
-) -> AppResult<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM password_reset_tokens t JOIN administrative_email_intents i ON i.recovery_token_id=t.id WHERE t.user_id=$1 AND t.token_hash=$2 AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND i.kind='password_recovery' AND i.state IN ('submitted','dispatch_unknown'))").bind(user_id).bind(token_hash).fetch_one(pool).await?)
 }
 
 pub async fn find_valid_token_pg(

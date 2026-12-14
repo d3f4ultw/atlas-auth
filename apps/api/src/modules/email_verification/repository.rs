@@ -17,8 +17,8 @@ pub struct EmailVerificationTokenRow {
     pub created_at: DateTime<Utc>,
 }
 
-/// Shared resend cooldown: true when an active token was created within the
-/// last 180 seconds or a registration outbox delivery is still pending.
+/// Shared resend cooldown: true when any verification token was created within
+/// the last 180 seconds or a registration or administrative delivery is pending
 /// PostgreSQL's clock is the source of truth.
 pub async fn resend_cooldown_active(
     executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
@@ -29,7 +29,6 @@ pub async fn resend_cooldown_active(
              SELECT 1
              FROM email_verification_tokens
              WHERE user_id = $1
-               AND used_at IS NULL
                AND created_at > NOW() - INTERVAL '180 seconds'
          )
          OR EXISTS (
@@ -73,6 +72,28 @@ pub async fn insert_token(
         "INSERT INTO email_verification_tokens \
              (user_id, token_hash, generation, expires_at) \
          VALUES ($1, $2, $3, NOW() + INTERVAL '15 minutes') \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .bind(generation)
+    .fetch_one(executor)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Reserves a direct resend token from verification lookup until delivery is confirmed
+/// Matching `used_at` and `created_at` values distinguish this reservation from a used token
+pub async fn insert_pending_delivery_token(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+    token_hash: &str,
+    generation: i64,
+) -> AppResult<Uuid> {
+    sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO email_verification_tokens \
+             (user_id, token_hash, generation, expires_at, used_at) \
+         VALUES ($1, $2, $3, NOW() + INTERVAL '15 minutes', NOW()) \
          RETURNING id",
     )
     .bind(user_id)
@@ -138,8 +159,8 @@ pub async fn count_tokens_created_since(
 /// Finalizes a directly-sent token after delivery.
 ///
 /// The user row is the serialization point shared with resend allocation and
-/// verification. An older delivery can only invalidate itself when a newer
-/// active generation already exists; it never updates a newer generation.
+/// verification. A confirmed send retires only older generations, never a
+/// newer generation that may still be awaiting delivery.
 pub async fn finalize_token_delivery(
     pool: &PgPool,
     user_id: Uuid,
@@ -163,8 +184,8 @@ pub async fn finalize_token_delivery(
         return Ok(());
     }
 
-    let current = sqlx::query_as::<_, (i64, Option<DateTime<Utc>>, DateTime<Utc>)>(
-        "SELECT generation, used_at, expires_at
+    let current = sqlx::query_as::<_, (i64, DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>)>(
+        "SELECT generation, expires_at, used_at, created_at
          FROM email_verification_tokens
          WHERE id = $1 AND user_id = $2
          FOR UPDATE",
@@ -175,24 +196,38 @@ pub async fn finalize_token_delivery(
     .await
     .map_err(AppError::from)?;
 
-    let Some((generation, used_at, expires_at)) = current else {
+    let Some((generation, expires_at, used_at, created_at)) = current else {
         tx.commit().await.map_err(AppError::from)?;
         return Ok(());
     };
 
-    if used_at.is_some() || expires_at <= Utc::now() {
+    if expires_at <= Utc::now() {
         tx.commit().await.map_err(AppError::from)?;
         return Ok(());
     }
 
-    let newer_active = sqlx::query_scalar::<_, bool>(
+    if used_at.is_some_and(|used_at| used_at != created_at) {
+        tx.commit().await.map_err(AppError::from)?;
+        return Ok(());
+    }
+
+    let newer_confirmed_generation = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (
              SELECT 1
-             FROM email_verification_tokens
-             WHERE user_id = $1
-               AND generation > $2
-               AND used_at IS NULL
-               AND expires_at > NOW()
+             FROM email_verification_tokens AS newer
+             WHERE newer.user_id = $1
+               AND newer.generation > $2
+               AND newer.used_at IS NULL
+               AND newer.expires_at > clock_timestamp()
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM administrative_email_intents AS intent
+                   WHERE intent.verification_token_id = newer.id
+                     AND intent.state IN (
+                         'pending', 'dispatching', 'retry_pending',
+                         'dispatch_unknown', 'failed', 'cancelled'
+                     )
+               )
          )",
     )
     .bind(user_id)
@@ -200,31 +235,44 @@ pub async fn finalize_token_delivery(
     .fetch_one(&mut *tx)
     .await
     .map_err(AppError::from)?;
-
-    if newer_active {
-        sqlx::query(
-            "UPDATE email_verification_tokens
-             SET used_at = NOW()
-             WHERE id = $1 AND used_at IS NULL",
-        )
-        .bind(token_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
-    } else {
-        sqlx::query(
-            "UPDATE email_verification_tokens
-             SET used_at = NOW()
-             WHERE user_id = $1
-               AND generation < $2
-               AND used_at IS NULL",
-        )
-        .bind(user_id)
-        .bind(generation)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
+    if newer_confirmed_generation {
+        tx.commit().await.map_err(AppError::from)?;
+        return Ok(());
     }
+
+    let activated = sqlx::query(
+        "UPDATE email_verification_tokens
+         SET used_at = NULL
+         WHERE id = $1
+           AND user_id = $2
+           AND generation = $3
+           AND (used_at IS NULL OR used_at = created_at)
+           AND expires_at > clock_timestamp()",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .bind(generation)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::from)?
+    .rows_affected();
+    if activated != 1 {
+        tx.commit().await.map_err(AppError::from)?;
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE email_verification_tokens
+         SET used_at = NOW()
+         WHERE user_id = $1
+           AND generation < $2
+           AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(generation)
+    .execute(&mut *tx)
+    .await
+    .map_err(AppError::from)?;
 
     tx.commit().await.map_err(AppError::from)?;
     Ok(())
@@ -241,7 +289,7 @@ pub async fn find_latest_active_for_update(
                 failed_attempts, locked_until, created_at \
          FROM email_verification_tokens \
          WHERE user_id = $1 AND used_at IS NULL AND expires_at > NOW() \
-           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.verification_token_id=email_verification_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.verification_token_id=email_verification_tokens.id AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown','failed','cancelled')) \
          ORDER BY generation DESC \
          LIMIT 1 \
          FOR UPDATE",

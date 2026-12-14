@@ -132,11 +132,24 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
         "S04_EMAIL_INTENTS_TEST_RUNTIME_DATABASE_URL",
     )
     .await;
-    let runtime_role: String = sqlx::query_scalar("SELECT session_user::text")
-        .fetch_one(&pools.runtime)
-        .await
-        .expect("read the isolated runtime identity");
-    assert!(runtime_role.starts_with("aa_rbac_closure_s04_runtime"));
+    let setup_identity: (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(&pools.setup)
+            .await
+            .expect("read the canonical migration and owner identities");
+    assert_eq!(
+        setup_identity,
+        ("atlas_auth_migrator".into(), "atlas_auth_owner".into())
+    );
+    let runtime_identity: (String, String) =
+        sqlx::query_as("SELECT session_user::text, current_user::text")
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read the canonical runtime identity");
+    assert_eq!(
+        runtime_identity,
+        ("atlas_auth_dev".into(), "atlas_auth_dev".into())
+    );
     let migration_acl: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege('atlas_auth_dev', 'public.administrative_email_intents', 'SELECT'), \
                 has_table_privilege('atlas_auth_dev', 'public.administrative_email_intents', 'INSERT'), \
@@ -201,17 +214,50 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
     .expect("capture audit rows after S04");
     assert_eq!(preserved_snapshot, historical_snapshot);
 
-    // The closure harness uses a task-specific login. Mirror the verified
-    // production runtime column grants onto that isolated identity only.
-    let runtime_grants = format!(
-        "GRANT SELECT, INSERT ON TABLE public.administrative_email_intents TO {runtime_role}; \
-         GRANT UPDATE (state, claim_id, recovery_token_id, verification_token_id, token_finalized_at, last_error_category) \
-         ON TABLE public.administrative_email_intents TO {runtime_role}"
+    let canonical_owner_attributes: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls \
+         FROM pg_catalog.pg_roles WHERE rolname = 'atlas_auth_owner'",
+    )
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect the actual canonical owner role");
+    assert_eq!(
+        canonical_owner_attributes,
+        (false, false, false, false, false, false)
     );
-    sqlx::raw_sql(&runtime_grants)
-        .execute(&pools.setup)
-        .await
-        .expect("grant exact runtime privileges to the isolated closure login");
+    let table_owner: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_userbyid(relowner) FROM pg_catalog.pg_class \
+         WHERE oid = 'public.administrative_email_intents'::regclass",
+    )
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect the intent table owner");
+    assert_eq!(table_owner, "atlas_auth_owner");
+    let canonical_owner_privileges: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege('atlas_auth_owner', 'public.administrative_email_intents', 'SELECT'), \
+                has_table_privilege('atlas_auth_owner', 'public.administrative_email_intents', 'INSERT'), \
+                has_table_privilege('atlas_auth_owner', 'public.administrative_email_intents', 'UPDATE'), \
+                has_table_privilege('atlas_auth_owner', 'public.administrative_email_intents', 'DELETE')",
+    )
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect effective privileges of the canonical owner");
+    assert_eq!(canonical_owner_privileges, (true, true, true, true));
+    let fk_actions: (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE conname = 'administrative_email_intents_recovery_token_fkey' \
+                                  AND confdeltype = 'n' \
+                                  AND confrelid = 'public.password_reset_tokens'::regclass), \
+                count(*) FILTER (WHERE conname = 'administrative_email_intents_verification_token_fkey' \
+                                  AND confdeltype = 'n' \
+                                  AND confrelid = 'public.email_verification_tokens'::regclass) \
+         FROM pg_catalog.pg_constraint \
+         WHERE conrelid = 'public.administrative_email_intents'::regclass AND contype = 'f'",
+    )
+    .fetch_one(&pools.setup)
+    .await
+    .expect("inspect both token foreign-key delete actions");
+    assert_eq!(fk_actions, (1, 1));
+
     let effective_acl: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
         "SELECT has_table_privilege(current_user, 'public.administrative_email_intents', 'SELECT'), \
                 has_table_privilege(current_user, 'public.administrative_email_intents', 'INSERT'), \
@@ -224,6 +270,38 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
     .await
     .expect("inspect the effective isolated runtime ACL");
     assert_eq!(effective_acl, (true, true, true, true, true, true));
+
+    let orphan_recovery_user = create_local_user(&pools.setup, true, false).await;
+    let orphan_recovery_token = insert_recovery_token(&pools.setup, orphan_recovery_user).await;
+    sqlx::query("DELETE FROM public.password_reset_tokens WHERE id = $1")
+        .bind(orphan_recovery_token)
+        .execute(&pools.runtime)
+        .await
+        .expect("runtime cleanup must delete a recovery token without an intent");
+    let orphan_recovery_remains: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM public.password_reset_tokens WHERE id = $1)")
+            .bind(orphan_recovery_token)
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert!(!orphan_recovery_remains);
+
+    let orphan_verification_user = create_local_user(&pools.setup, true, false).await;
+    let orphan_verification_token =
+        insert_verification_token(&pools.setup, orphan_verification_user).await;
+    sqlx::query("DELETE FROM public.email_verification_tokens WHERE id = $1")
+        .bind(orphan_verification_token)
+        .execute(&pools.runtime)
+        .await
+        .expect("runtime cleanup must delete a verification token without an intent");
+    let orphan_verification_remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM public.email_verification_tokens WHERE id = $1)",
+    )
+    .bind(orphan_verification_token)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert!(!orphan_verification_remains);
 
     let target = create_local_user(&pools.setup, true, false).await;
     let recovery_token = insert_recovery_token(&pools.setup, target).await;
@@ -307,9 +385,9 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
 
     sqlx::query("DELETE FROM public.email_verification_tokens WHERE id = $1")
         .bind(verification_token)
-        .execute(&pools.setup)
+        .execute(&pools.runtime)
         .await
-        .expect("remove only the task-owned synthetic verification token");
+        .expect("runtime cleanup must delete the associated verification token");
     let verification_cleanup: (String, Option<Uuid>) = sqlx::query_as(
         "SELECT state, verification_token_id FROM public.administrative_email_intents \
          WHERE operation_id = $1",
@@ -320,6 +398,15 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
     .unwrap();
     assert_eq!(verification_cleanup.0, "pending");
     assert!(verification_cleanup.1.is_none());
+    let verification_audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events \
+         WHERE event_id = $1 AND action = 'email_verification_requested'",
+    )
+    .bind(verification_operation)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(verification_audit_count, 1);
 
     let invalid_operation = Uuid::new_v4();
     let invalid_message_id = format!("<s04-invalid-{invalid_operation}@example.test>");
@@ -495,9 +582,9 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
 
     sqlx::query("DELETE FROM public.password_reset_tokens WHERE id = $1")
         .bind(recovery_token)
-        .execute(&pools.setup)
+        .execute(&pools.runtime)
         .await
-        .expect("remove only the task-owned synthetic token");
+        .expect("runtime cleanup must delete the associated recovery token");
     let preserved: (String, Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
         "SELECT state, recovery_token_id, verification_token_id, claim_id \
          FROM public.administrative_email_intents WHERE operation_id = $1",
@@ -510,6 +597,15 @@ async fn administrative_email_intent_migration_enforces_lifecycle_and_preserves_
     assert!(preserved.1.is_none());
     assert!(preserved.2.is_none());
     assert_eq!(preserved.3, Some(claim_id));
+    let recovery_audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events \
+         WHERE event_id = $1 AND action = 'password_recovery_requested'",
+    )
+    .bind(operation_id)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(recovery_audit_count, 1);
 
     let rollback = sqlx::raw_sql(include_str!(
         "../migrations/20261214000001_administrative_email_intents.down.sql"

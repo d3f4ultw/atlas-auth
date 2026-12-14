@@ -1,6 +1,9 @@
 //! Bounded administrative email dispatch with conservative SMTP reconciliation
 
-use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgConnection};
@@ -14,8 +17,21 @@ use crate::modules::{email_verification, password_reset};
 use crate::AppState;
 
 const MAX_ATTEMPTS: i32 = 3;
-const SEND_DEADLINE: Duration = Duration::from_secs(30);
+const SEND_DEADLINE_SECONDS: u64 = 30;
+const SEND_DEADLINE: Duration = Duration::from_secs(SEND_DEADLINE_SECONDS);
 const IDLE_DELAY: Duration = Duration::from_millis(500);
+const TERMINAL_RETRY_BASE: Duration = Duration::from_secs(1);
+const TERMINAL_RETRY_MAX: Duration = Duration::from_secs(60);
+const DEFERRED_OPERATION_LIMIT: usize = 256;
+const COMPLETION_PERSISTENCE_ATTEMPTS: usize = 3;
+const COMPLETION_PERSISTENCE_RETRY_DELAY: Duration = Duration::from_millis(100);
+const COMPLETION_PERSISTENCE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bounds retained SMTP outcomes before the worker pauses new submissions
+const PENDING_COMPLETION_LIMIT: usize = 8;
+const SHUTDOWN_COMPLETION_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+const RECIPIENT_USE_INTERVAL_SECONDS: u64 = 120;
+/// Reserves the bounded send duration plus two minutes for the recipient to use the code
+const MINIMUM_TOKEN_REMAINING_SECONDS: u64 = SEND_DEADLINE_SECONDS + RECIPIENT_USE_INTERVAL_SECONDS;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,13 +99,139 @@ struct Claim {
     id: Uuid,
 }
 
+#[derive(Default)]
+struct RetryBackoff {
+    retry_at: Option<Instant>,
+    next_delay: Option<Duration>,
+}
+
+impl RetryBackoff {
+    fn defer(&mut self) {
+        let delay = self.next_delay.unwrap_or(TERMINAL_RETRY_BASE);
+        self.retry_at = Some(Instant::now() + delay);
+        self.next_delay = Some(delay.saturating_mul(2).min(TERMINAL_RETRY_MAX));
+    }
+}
+
+struct DeferredOperation {
+    operation_id: Uuid,
+    backoff: RetryBackoff,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CompletionTarget {
+    state: &'static str,
+    category: Option<&'static str>,
+}
+
+struct PendingCompletion {
+    operation_id: Uuid,
+    claim_id: Uuid,
+    target: CompletionTarget,
+    backoff: RetryBackoff,
+}
+
+enum CompletionPersistence {
+    Established,
+    Retry,
+    Superseded,
+}
+
+#[derive(Default)]
+pub(super) struct WorkerProgress {
+    claim_cursor: Option<Uuid>,
+    finalization_cursor: Option<Uuid>,
+    cleanup_cursor: Option<Uuid>,
+    pending_completions: VecDeque<PendingCompletion>,
+    finalization_backoff: VecDeque<DeferredOperation>,
+    cleanup_backoff: VecDeque<DeferredOperation>,
+    decryption_backoff: VecDeque<DeferredOperation>,
+}
+
+impl WorkerProgress {
+    fn defer_decryption(&mut self, operation_id: Uuid) {
+        defer_operation(&mut self.decryption_backoff, operation_id);
+    }
+
+    fn clear_decryption_defer(&mut self, operation_id: Uuid) {
+        clear_deferred_operation(&mut self.decryption_backoff, operation_id);
+    }
+
+    fn deferred_decryption_ids(&self) -> Vec<Uuid> {
+        deferred_operation_ids(&self.decryption_backoff)
+    }
+
+    fn defer_finalization(&mut self, operation_id: Uuid) {
+        defer_operation(&mut self.finalization_backoff, operation_id);
+    }
+
+    fn clear_finalization_defer(&mut self, operation_id: Uuid) {
+        clear_deferred_operation(&mut self.finalization_backoff, operation_id);
+    }
+
+    fn deferred_finalization_ids(&self) -> Vec<Uuid> {
+        deferred_operation_ids(&self.finalization_backoff)
+    }
+
+    fn defer_cleanup(&mut self, operation_id: Uuid) {
+        defer_operation(&mut self.cleanup_backoff, operation_id);
+    }
+
+    fn clear_cleanup_defer(&mut self, operation_id: Uuid) {
+        clear_deferred_operation(&mut self.cleanup_backoff, operation_id);
+    }
+
+    fn deferred_cleanup_ids(&self) -> Vec<Uuid> {
+        deferred_operation_ids(&self.cleanup_backoff)
+    }
+}
+
+fn defer_operation(queue: &mut VecDeque<DeferredOperation>, operation_id: Uuid) {
+    if let Some(deferred) = queue
+        .iter_mut()
+        .find(|deferred| deferred.operation_id == operation_id)
+    {
+        deferred.backoff.defer();
+        return;
+    }
+    if queue.len() == DEFERRED_OPERATION_LIMIT {
+        queue.pop_front();
+    }
+    let mut backoff = RetryBackoff::default();
+    backoff.defer();
+    queue.push_back(DeferredOperation {
+        operation_id,
+        backoff,
+    });
+}
+
+fn clear_deferred_operation(queue: &mut VecDeque<DeferredOperation>, operation_id: Uuid) {
+    queue.retain(|deferred| deferred.operation_id != operation_id);
+}
+
+fn deferred_operation_ids(queue: &VecDeque<DeferredOperation>) -> Vec<Uuid> {
+    let now = Instant::now();
+    queue
+        .iter()
+        .filter(|deferred| {
+            deferred
+                .backoff
+                .retry_at
+                .is_some_and(|retry_at| retry_at > now)
+        })
+        .map(|deferred| deferred.operation_id)
+        .collect()
+}
+
 /// The composition root owns cancellation and joins this single bounded loop
 pub async fn worker_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
+    let mut progress = WorkerProgress::default();
     loop {
         if *shutdown.borrow() {
+            drain_pending_completions_on_shutdown(&state, &mut progress).await;
             return;
         }
-        match process_one(&state).await {
+        match process_one_with_progress(&state, &mut progress).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(_) => tracing::warn!(
@@ -99,32 +241,129 @@ pub async fn worker_loop(state: AppState, mut shutdown: watch::Receiver<bool>) {
         }
         tokio::select! {
             _ = tokio::time::sleep(IDLE_DELAY) => {},
-            changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { return; },
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    drain_pending_completions_on_shutdown(&state, &mut progress).await;
+                    return;
+                }
+            },
         }
+    }
+}
+
+async fn drain_pending_completions_on_shutdown(state: &AppState, progress: &mut WorkerProgress) {
+    let deadline = Instant::now() + SHUTDOWN_COMPLETION_DRAIN_BUDGET;
+    let pending = progress
+        .pending_completions
+        .iter()
+        .map(|item| (item.operation_id, item.claim_id, item.target))
+        .collect::<Vec<_>>();
+    let mut established = Vec::new();
+
+    for (operation_id, claim_id, target) in pending {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let result = tokio::time::timeout(
+            remaining,
+            establish_claim_completion(state, operation_id, claim_id, target),
+        )
+        .await;
+        match result {
+            Ok(CompletionPersistence::Established) => {
+                progress
+                    .pending_completions
+                    .retain(|item| item.operation_id != operation_id || item.claim_id != claim_id);
+                established.push((operation_id, claim_id, target));
+            }
+            Ok(CompletionPersistence::Retry) => {
+                tracing::warn!(
+                    category = "administrative_email_shutdown_completion_retry_pending",
+                    "queued SMTP outcome remains unresolved during bounded shutdown"
+                );
+            }
+            Ok(CompletionPersistence::Superseded) => {
+                progress
+                    .pending_completions
+                    .retain(|item| item.operation_id != operation_id || item.claim_id != claim_id);
+                tracing::warn!(
+                    category = "administrative_email_shutdown_completion_superseded",
+                    "queued SMTP outcome is fenced by a missing or superseding claim"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    category = "administrative_email_shutdown_completion_deadline",
+                    "queued SMTP outcome remains unresolved at the shutdown deadline"
+                );
+                break;
+            }
+        }
+    }
+
+    for (operation_id, claim_id, target) in established {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if tokio::time::timeout(
+            remaining,
+            finish_claim_completion(state, operation_id, claim_id, target, progress),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                category = "administrative_email_shutdown_finalization_deadline",
+                "durable SMTP outcome was saved but follow-up work remains for worker restart"
+            );
+            break;
+        }
+    }
+
+    if !progress.pending_completions.is_empty() {
+        tracing::warn!(
+            category = "administrative_email_shutdown_completion_drain_incomplete",
+            "some queued SMTP outcomes will be reconciled by same-claim lease recovery"
+        );
     }
 }
 
 /// Processes at most one submission or one finalization, without replaying unknown sends
 pub async fn process_one(state: &AppState) -> AppResult<bool> {
-    tokio::time::timeout(Duration::from_secs(45), process_one_inner(state))
+    process_one_with_progress(state, &mut WorkerProgress::default()).await
+}
+
+pub(super) async fn process_one_with_progress(
+    state: &AppState,
+    progress: &mut WorkerProgress,
+) -> AppResult<bool> {
+    tokio::time::timeout(Duration::from_secs(45), process_one_inner(state, progress))
         .await
         .map_err(|_| {
             AppError::Internal("administrative email processing deadline exceeded".into())
         })?
 }
 
-async fn process_one_inner(state: &AppState) -> AppResult<bool> {
+async fn process_one_inner(state: &AppState, progress: &mut WorkerProgress) -> AppResult<bool> {
     recover_expired_claims(state).await?;
-    if finalize_one(state).await? {
+    if finalize_one(state, progress).await? {
         return Ok(true);
     }
-    if cleanup_one_failed(state).await? {
+    if cleanup_one_failed(state, progress).await? {
         return Ok(true);
+    }
+    if retry_pending_completion(state, progress).await? {
+        return Ok(true);
+    }
+    if progress.pending_completions.len() >= PENDING_COMPLETION_LIMIT {
+        return Ok(false);
     }
     if !state.email_sender.administrative_delivery_available() {
         return Ok(false);
     }
-    let Some(claim) = claim_one(state).await? else {
+    let Some(claim) = claim_one(state, progress).await? else {
         return Ok(false);
     };
     let outcome = match tokio::time::timeout(
@@ -138,7 +377,7 @@ async fn process_one_inner(state: &AppState) -> AppResult<bool> {
         Ok(outcome) => outcome,
         Err(_) => AdministrativeSubmission::Unknown,
     };
-    complete_claim(state, &claim.intent, claim.id, outcome).await?;
+    complete_claim(state, &claim.intent, claim.id, outcome, progress).await?;
     Ok(true)
 }
 
@@ -158,18 +397,38 @@ async fn recover_expired_claims(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-async fn claim_one(state: &AppState) -> AppResult<Option<Claim>> {
-    // Candidate discovery does not hold the intent lock before the account lock
+async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult<Option<Claim>> {
+    // A process-local keyset cursor keeps a repeatedly unreadable row from pinning the queue
+    let deferred_ids = progress.deferred_decryption_ids();
     let candidate = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT operation_id, target_user_id FROM administrative_email_intents \
          WHERE state IN ('pending','retry_pending') AND next_attempt_at <= NOW() \
-         AND attempt_count < 3 ORDER BY next_attempt_at, created_at LIMIT 1",
+         AND attempt_count < 3 AND NOT (operation_id = ANY($1::uuid[])) \
+         AND ($2::uuid IS NULL OR operation_id > $2::uuid) \
+         ORDER BY operation_id LIMIT 1",
     )
+    .bind(deferred_ids.clone())
+    .bind(progress.claim_cursor)
     .fetch_optional(&state.db)
     .await?;
+    let candidate = match candidate {
+        Some(candidate) => Some(candidate),
+        None => {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT operation_id, target_user_id FROM administrative_email_intents \
+                 WHERE state IN ('pending','retry_pending') AND next_attempt_at <= NOW() \
+                 AND attempt_count < 3 AND NOT (operation_id = ANY($1::uuid[])) \
+                 ORDER BY operation_id LIMIT 1",
+            )
+            .bind(deferred_ids.clone())
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
     let Some((operation_id, user_id)) = candidate else {
         return Ok(None);
     };
+    progress.claim_cursor = Some(operation_id);
     let mut tx = state.db.begin().await?;
     constrain_transaction(&mut tx).await?;
     let account = sqlx::query_as::<_, (String, String, bool, bool, bool)>(
@@ -190,29 +449,54 @@ async fn claim_one(state: &AppState) -> AppResult<Option<Claim>> {
         tx.commit().await?;
         return Ok(None);
     };
-    let payload = decrypt_payload(state, &intent);
-    let expected_hash = payload
-        .as_ref()
-        .map(|payload| crate::common::tokens::sha256_hex(&payload.sensitive_code))
-        .unwrap_or_default();
-    let token_valid = if account.is_some() {
+    let target_can_receive =
+        account
+            .as_ref()
+            .is_some_and(|(_, status, has_password, verified, owner)| {
+                !*owner
+                    && status == "active"
+                    && *has_password
+                    && (intent.kind != "email_verification" || !*verified)
+            });
+    if !target_can_receive {
+        lock_token_for_cleanup(&mut tx, &intent).await?;
+    }
+    let payload = if target_can_receive {
+        match decrypt_payload(state, &intent) {
+            Ok(payload) => {
+                progress.clear_decryption_defer(operation_id);
+                Some(payload)
+            }
+            Err(_) => {
+                tx.rollback().await?;
+                progress.defer_decryption(operation_id);
+                tracing::warn!(
+                    category = "administrative_email_payload_decryption_failed",
+                    "administrative email intent remains pending for recovery"
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+    let token_valid = if let Some(payload) = &payload {
+        let expected_hash = crate::common::tokens::sha256_hex(&payload.sensitive_code);
         validate_token(&mut tx, &intent, &expected_hash).await?
     } else {
         false
     };
-    let mut eligible = false;
-    if let (Some((email, status, has_password, verified, owner)), Ok(payload)) =
-        (&account, &payload)
-    {
-        if !owner
-            && status == "active"
-            && *has_password
-            && *email == payload.to
-            && (intent.kind != "email_verification" || !verified)
-        {
-            eligible = token_valid;
-        }
-    }
+    let token_has_useful_lifetime = if token_valid {
+        token_has_minimum_lifetime(&mut tx, &intent).await?
+    } else {
+        false
+    };
+    let target_email_matches = account
+        .as_ref()
+        .zip(payload.as_ref())
+        .is_some_and(|((email, _, _, _, _), payload)| email == &payload.to);
+    let eligible =
+        target_can_receive && target_email_matches && token_valid && token_has_useful_lifetime;
     // The final row lock follows the account and owning lifecycle locks
     let owned = sqlx::query_scalar::<_, Uuid>(
         "SELECT operation_id FROM administrative_email_intents WHERE operation_id = $1 \
@@ -245,6 +529,9 @@ async fn claim_one(state: &AppState) -> AppResult<Option<Claim>> {
         tx.commit().await?;
         return Ok(None);
     }
+    let payload = payload.ok_or_else(|| {
+        AppError::Internal("eligible administrative email payload is missing".into())
+    })?;
     let id = Uuid::new_v4();
     let count = sqlx::query(
         "UPDATE administrative_email_intents SET state='dispatching', claim_id=$2, last_error_category=NULL WHERE operation_id=$1 \
@@ -261,7 +548,7 @@ async fn claim_one(state: &AppState) -> AppResult<Option<Claim>> {
     intent.claim_id = Some(id);
     Ok(Some(Claim {
         intent,
-        email: payload?.into_email(),
+        email: payload.into_email(),
         id,
     }))
 }
@@ -288,65 +575,304 @@ async fn complete_claim(
     intent: &Intent,
     claim_id: Uuid,
     outcome: AdministrativeSubmission,
+    progress: &mut WorkerProgress,
 ) -> AppResult<()> {
-    let (next_state, category) = match outcome {
-        AdministrativeSubmission::Submitted => ("submitted", None),
-        AdministrativeSubmission::Unknown => ("dispatch_unknown", Some("smtp_uncertain")),
-        AdministrativeSubmission::PermanentNonacceptance => ("failed", Some("smtp_rejected")),
+    let target = match outcome {
+        AdministrativeSubmission::Submitted => CompletionTarget {
+            state: "submitted",
+            category: None,
+        },
+        AdministrativeSubmission::Unknown => CompletionTarget {
+            state: "dispatch_unknown",
+            category: Some("smtp_uncertain"),
+        },
+        AdministrativeSubmission::PermanentNonacceptance => CompletionTarget {
+            state: "failed",
+            category: Some("smtp_rejected"),
+        },
         AdministrativeSubmission::TransientNonacceptance
             if intent.attempt_count >= MAX_ATTEMPTS =>
         {
-            ("failed", Some("attempts_exhausted"))
+            CompletionTarget {
+                state: "failed",
+                category: Some("attempts_exhausted"),
+            }
         }
-        AdministrativeSubmission::TransientNonacceptance => {
-            ("retry_pending", Some("smtp_transient"))
-        }
+        AdministrativeSubmission::TransientNonacceptance => CompletionTarget {
+            state: "retry_pending",
+            category: Some("smtp_transient"),
+        },
     };
-    let result = sqlx::query(
-        "UPDATE administrative_email_intents SET state=$3,last_error_category=$4 \
-         WHERE operation_id=$1 AND claim_id=$2 AND state='dispatching' AND lease_expires_at>NOW()",
-    )
-    .bind(intent.operation_id)
-    .bind(claim_id)
-    .bind(next_state)
-    .bind(category)
-    .execute(&state.db)
-    .await;
-    if result.is_err() {
-        // Read the same identity after an uncertain database acknowledgement; never repeat SMTP
-        let persisted = sqlx::query_as::<_, (String, Option<Uuid>)>(
-            "SELECT state,claim_id FROM administrative_email_intents WHERE operation_id=$1",
-        )
-        .bind(intent.operation_id)
-        .fetch_optional(&state.db)
-        .await?;
-        if !matches!(persisted, Some((ref current, Some(id))) if current == next_state && id == claim_id)
-        {
-            return Err(AppError::Internal(
-                "administrative email completion not established".into(),
-            ));
+
+    match establish_claim_completion(state, intent.operation_id, claim_id, target).await {
+        CompletionPersistence::Established => {
+            finish_claim_completion(state, intent.operation_id, claim_id, target, progress).await;
         }
-    }
-    if next_state == "submitted" {
-        finalize_claim(state, intent.operation_id, claim_id).await?;
-    } else if next_state == "failed" {
-        cleanup_failed(state, intent.operation_id, claim_id).await?;
+        CompletionPersistence::Retry => {
+            queue_pending_completion(progress, intent.operation_id, claim_id, target)?;
+            tracing::warn!(
+                category = "administrative_email_completion_persistence_pending",
+                "SMTP outcome awaits durable state confirmation"
+            );
+        }
+        CompletionPersistence::Superseded => {
+            tracing::warn!(
+                category = "administrative_email_completion_superseded",
+                "SMTP outcome is fenced by a missing or superseding claim"
+            );
+        }
     }
     Ok(())
 }
 
-async fn finalize_one(state: &AppState) -> AppResult<bool> {
+fn queue_pending_completion(
+    progress: &mut WorkerProgress,
+    operation_id: Uuid,
+    claim_id: Uuid,
+    target: CompletionTarget,
+) -> AppResult<()> {
+    if let Some(pending) = progress
+        .pending_completions
+        .iter_mut()
+        .find(|pending| pending.operation_id == operation_id && pending.claim_id == claim_id)
+    {
+        if pending.target != target {
+            return Err(AppError::Internal(
+                "administrative email completion target conflicts for one claim".into(),
+            ));
+        }
+        pending.backoff.defer();
+        return Ok(());
+    }
+    if progress.pending_completions.len() >= PENDING_COMPLETION_LIMIT {
+        return Err(AppError::Internal(
+            "administrative email completion queue capacity invariant failed".into(),
+        ));
+    }
+    let mut backoff = RetryBackoff::default();
+    backoff.defer();
+    progress.pending_completions.push_back(PendingCompletion {
+        operation_id,
+        claim_id,
+        target,
+        backoff,
+    });
+    Ok(())
+}
+
+async fn establish_claim_completion(
+    state: &AppState,
+    operation_id: Uuid,
+    claim_id: Uuid,
+    target: CompletionTarget,
+) -> CompletionPersistence {
+    for attempt in 0..COMPLETION_PERSISTENCE_ATTEMPTS {
+        let result = tokio::time::timeout(
+            COMPLETION_PERSISTENCE_ATTEMPT_TIMEOUT,
+            sqlx::query(
+                "UPDATE administrative_email_intents SET state=$3,last_error_category=$4 \
+                 WHERE operation_id=$1 AND claim_id=$2 AND (state='dispatching' \
+                 OR (state='dispatch_unknown' AND last_error_category='lease_expired' \
+                     AND $3 IN ('submitted','retry_pending','failed')))",
+            )
+            .bind(operation_id)
+            .bind(claim_id)
+            .bind(target.state)
+            .bind(target.category)
+            .execute(&state.db),
+        )
+        .await;
+        if matches!(result, Ok(Ok(ref result)) if result.rows_affected() == 1) {
+            return CompletionPersistence::Established;
+        }
+
+        let persisted = tokio::time::timeout(
+            COMPLETION_PERSISTENCE_ATTEMPT_TIMEOUT,
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT state,last_error_category FROM administrative_email_intents \
+                 WHERE operation_id=$1 AND claim_id=$2",
+            )
+            .bind(operation_id)
+            .bind(claim_id)
+            .fetch_optional(&state.db),
+        )
+        .await;
+        match persisted {
+            Ok(Ok(Some((ref current, ref category))))
+                if completion_target_is_established(target, current, category.as_deref()) =>
+            {
+                return CompletionPersistence::Established;
+            }
+            Ok(Ok(Some((ref current, _)))) if current == "dispatching" => {}
+            Ok(Ok(Some((ref current, Some(ref category)))))
+                if target.state != "dispatch_unknown"
+                    && current == "dispatch_unknown"
+                    && category == "lease_expired" => {}
+            Ok(Ok(Some(_))) | Ok(Ok(None)) => {
+                return CompletionPersistence::Superseded;
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+
+        if attempt + 1 < COMPLETION_PERSISTENCE_ATTEMPTS {
+            tokio::time::sleep(COMPLETION_PERSISTENCE_RETRY_DELAY).await;
+        }
+    }
+
+    CompletionPersistence::Retry
+}
+
+fn completion_target_is_established(
+    target: CompletionTarget,
+    persisted_state: &str,
+    persisted_category: Option<&str>,
+) -> bool {
+    if persisted_state != target.state {
+        return false;
+    }
+    if target.state == "dispatch_unknown" {
+        matches!(persisted_category, Some("smtp_uncertain" | "lease_expired"))
+    } else {
+        persisted_category == target.category
+    }
+}
+
+async fn finish_claim_completion(
+    state: &AppState,
+    operation_id: Uuid,
+    claim_id: Uuid,
+    target: CompletionTarget,
+    progress: &mut WorkerProgress,
+) {
+    if target.state == "submitted" {
+        match finalize_claim(state, operation_id, claim_id).await {
+            Ok(()) => progress.clear_finalization_defer(operation_id),
+            Err(_) => {
+                progress.finalization_cursor = Some(operation_id);
+                progress.defer_finalization(operation_id);
+                tracing::warn!(
+                    category = "administrative_email_finalization_failed",
+                    "submitted administrative email remains durably pending finalization"
+                );
+            }
+        }
+    } else if target.state == "failed" {
+        match cleanup_failed(state, operation_id, claim_id).await {
+            Ok(()) => progress.clear_cleanup_defer(operation_id),
+            Err(_) => {
+                progress.cleanup_cursor = Some(operation_id);
+                progress.defer_cleanup(operation_id);
+                tracing::warn!(
+                    category = "administrative_email_cleanup_failed",
+                    "failed administrative email token cleanup remains pending"
+                );
+            }
+        }
+    }
+}
+
+async fn retry_pending_completion(
+    state: &AppState,
+    progress: &mut WorkerProgress,
+) -> AppResult<bool> {
+    let pending_count = progress.pending_completions.len();
+    for _ in 0..pending_count {
+        let Some(mut pending) = progress.pending_completions.pop_front() else {
+            break;
+        };
+        if pending
+            .backoff
+            .retry_at
+            .is_some_and(|retry_at| retry_at > Instant::now())
+        {
+            progress.pending_completions.push_back(pending);
+            continue;
+        }
+
+        match establish_claim_completion(
+            state,
+            pending.operation_id,
+            pending.claim_id,
+            pending.target,
+        )
+        .await
+        {
+            CompletionPersistence::Established => {
+                finish_claim_completion(
+                    state,
+                    pending.operation_id,
+                    pending.claim_id,
+                    pending.target,
+                    progress,
+                )
+                .await;
+                return Ok(true);
+            }
+            CompletionPersistence::Retry => {
+                pending.backoff.defer();
+                progress.pending_completions.push_back(pending);
+                tracing::warn!(
+                    category = "administrative_email_completion_persistence_retry_failed",
+                    "SMTP outcome remains pending durable state confirmation"
+                );
+                return Ok(false);
+            }
+            CompletionPersistence::Superseded => {
+                tracing::warn!(
+                    category = "administrative_email_completion_superseded",
+                    "pending SMTP outcome is fenced by a missing or superseding claim"
+                );
+                return Ok(false);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn finalize_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult<bool> {
+    let deferred_ids = progress.deferred_finalization_ids();
     let candidate = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT operation_id,claim_id FROM administrative_email_intents WHERE state='submitted' \
-         AND token_finalized_at IS NULL ORDER BY submitted_at LIMIT 1",
+         AND token_finalized_at IS NULL AND NOT (operation_id = ANY($1::uuid[])) \
+         AND ($2::uuid IS NULL OR operation_id > $2::uuid) \
+         ORDER BY operation_id LIMIT 1",
     )
+    .bind(deferred_ids.clone())
+    .bind(progress.finalization_cursor)
     .fetch_optional(&state.db)
     .await?;
+    let candidate = match candidate {
+        Some(candidate) => Some(candidate),
+        None => {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT operation_id,claim_id FROM administrative_email_intents \
+                 WHERE state='submitted' AND token_finalized_at IS NULL \
+                 AND NOT (operation_id = ANY($1::uuid[])) \
+                 ORDER BY operation_id LIMIT 1",
+            )
+            .bind(deferred_ids.clone())
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
     let Some((operation_id, claim_id)) = candidate else {
         return Ok(false);
     };
-    finalize_claim(state, operation_id, claim_id).await?;
-    Ok(true)
+    progress.finalization_cursor = Some(operation_id);
+    match finalize_claim(state, operation_id, claim_id).await {
+        Ok(()) => {
+            progress.clear_finalization_defer(operation_id);
+            Ok(true)
+        }
+        Err(_) => {
+            progress.defer_finalization(operation_id);
+            tracing::warn!(
+                category = "administrative_email_finalization_failed",
+                "submitted administrative email remains durably pending finalization"
+            );
+            Ok(false)
+        }
+    }
 }
 
 async fn finalize_claim(state: &AppState, operation_id: Uuid, claim_id: Uuid) -> AppResult<()> {
@@ -404,19 +930,51 @@ async fn cleanup_failed(state: &AppState, operation_id: Uuid, claim_id: Uuid) ->
     Ok(())
 }
 
-async fn cleanup_one_failed(state: &AppState) -> AppResult<bool> {
+async fn cleanup_one_failed(state: &AppState, progress: &mut WorkerProgress) -> AppResult<bool> {
+    let deferred_ids = progress.deferred_cleanup_ids();
     let candidate = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT operation_id,claim_id FROM administrative_email_intents WHERE state='failed' \
          AND (recovery_token_id IS NOT NULL OR verification_token_id IS NOT NULL) \
-         ORDER BY updated_at LIMIT 1",
+         AND NOT (operation_id = ANY($1::uuid[])) \
+         AND ($2::uuid IS NULL OR operation_id > $2::uuid) \
+         ORDER BY operation_id LIMIT 1",
     )
+    .bind(deferred_ids.clone())
+    .bind(progress.cleanup_cursor)
     .fetch_optional(&state.db)
     .await?;
+    let candidate = match candidate {
+        Some(candidate) => Some(candidate),
+        None => {
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT operation_id,claim_id FROM administrative_email_intents \
+                 WHERE state='failed' AND (recovery_token_id IS NOT NULL OR verification_token_id IS NOT NULL) \
+                 AND NOT (operation_id = ANY($1::uuid[])) \
+                 ORDER BY operation_id LIMIT 1",
+            )
+            .bind(deferred_ids.clone())
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
     let Some((operation_id, claim_id)) = candidate else {
         return Ok(false);
     };
-    cleanup_failed(state, operation_id, claim_id).await?;
-    Ok(true)
+    progress.cleanup_cursor = Some(operation_id);
+    match cleanup_failed(state, operation_id, claim_id).await {
+        Ok(()) => {
+            progress.clear_cleanup_defer(operation_id);
+            Ok(true)
+        }
+        Err(_) => {
+            progress.defer_cleanup(operation_id);
+            tracing::warn!(
+                category = "administrative_email_cleanup_failed",
+                "failed administrative email token cleanup remains pending"
+            );
+            Ok(false)
+        }
+    }
 }
 
 async fn load_terminal(
@@ -477,6 +1035,66 @@ async fn validate_token(
         }
         _ => Ok(false),
     }
+}
+
+async fn lock_token_for_cleanup(connection: &mut PgConnection, intent: &Intent) -> AppResult<()> {
+    let Some(token_id) = intent.token_id() else {
+        return Ok(());
+    };
+    match intent.kind.as_str() {
+        "password_recovery" => {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM password_reset_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE",
+            )
+            .bind(token_id)
+            .bind(intent.target_user_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+        }
+        "email_verification" => {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM email_verification_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE",
+            )
+            .bind(token_id)
+            .bind(intent.target_user_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn token_has_minimum_lifetime(
+    connection: &mut PgConnection,
+    intent: &Intent,
+) -> AppResult<bool> {
+    let Some(token_id) = intent.token_id() else {
+        return Ok(false);
+    };
+    let minimum_seconds = MINIMUM_TOKEN_REMAINING_SECONDS as f64;
+    let remaining = match intent.kind.as_str() {
+        "password_recovery" => sqlx::query_scalar::<_, bool>(
+            "SELECT expires_at > clock_timestamp() + (interval '1 second' * $3::double precision) \
+                 FROM password_reset_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE",
+        )
+        .bind(token_id)
+        .bind(intent.target_user_id)
+        .bind(minimum_seconds)
+        .fetch_optional(&mut *connection)
+        .await?,
+        "email_verification" => sqlx::query_scalar::<_, bool>(
+            "SELECT expires_at > clock_timestamp() + (interval '1 second' * $3::double precision) \
+                 FROM email_verification_tokens WHERE id=$1 AND user_id=$2 FOR UPDATE",
+        )
+        .bind(token_id)
+        .bind(intent.target_user_id)
+        .bind(minimum_seconds)
+        .fetch_optional(&mut *connection)
+        .await?,
+        _ => None,
+    };
+    Ok(remaining.unwrap_or(false))
 }
 
 async fn cleanup_token(connection: &mut PgConnection, intent: &Intent) -> AppResult<()> {
