@@ -91,12 +91,8 @@ pub(crate) async fn finalize(
 ) -> AppResult<()> {
     let generation=sqlx::query_scalar::<_,i64>("SELECT t.generation FROM email_verification_tokens t JOIN users u ON u.id=t.user_id WHERE t.id=$1 AND t.user_id=$2 AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND u.email_verified_at IS NULL FOR UPDATE OF t").bind(token_id).bind(user_id).fetch_optional(&mut *connection).await?;
     if let Some(generation) = generation {
-        let newer:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM email_verification_tokens WHERE user_id=$1 AND generation>$2 AND used_at IS NULL AND expires_at>clock_timestamp())").bind(user_id).bind(generation).fetch_one(&mut *connection).await?;
-        if newer {
-            sqlx::query("UPDATE email_verification_tokens SET used_at=clock_timestamp() WHERE id=$1 AND used_at IS NULL").bind(token_id).execute(&mut *connection).await?;
-        } else {
-            sqlx::query("UPDATE email_verification_tokens SET used_at=clock_timestamp() WHERE user_id=$1 AND generation<$2 AND used_at IS NULL").bind(user_id).bind(generation).execute(&mut *connection).await?;
-        }
+        sqlx::query("UPDATE email_verification_tokens SET used_at=clock_timestamp() WHERE user_id=$1 AND generation<$2 AND used_at IS NULL")
+            .bind(user_id).bind(generation).execute(&mut *connection).await?;
     }
     Ok(())
 }

@@ -22,16 +22,26 @@
 use lettre::{
     address::Address,
     message::{Mailbox, Message, MultiPart},
-    transport::smtp::{authentication::Credentials, client::Tls, AsyncSmtpTransport},
+    transport::smtp::{
+        authentication::{Credentials, DEFAULT_MECHANISMS},
+        client::{AsyncSmtpConnection, Tls, TlsParameters},
+        commands::{Auth, Data, Mail, Quit, Rcpt},
+        extension::{ClientId, Extension, MailBodyParameter, MailParameter},
+        response::Severity,
+        AsyncSmtpTransport,
+    },
     AsyncTransport, Tokio1Executor,
 };
 use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
 use crate::config::{AppConfig, SmtpTlsMode};
 
 use super::{AdministrativeSubmission, EmailError, EmailSender, OutgoingEmail};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
+const SMTP_PROTOCOL_BUDGET: Duration = Duration::from_secs(28);
+const SMTP_CLEANUP_BUDGET: Duration = Duration::from_secs(1);
 
 /// Sends pre-rendered emails over SMTP
 ///
@@ -42,6 +52,10 @@ const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SmtpSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
     from: Mailbox,
+    host: String,
+    port: u16,
+    tls_mode: SmtpTlsMode,
+    credentials: Option<Credentials>,
 }
 
 impl SmtpSender {
@@ -67,14 +81,129 @@ impl SmtpSender {
             Ok(message) => message,
             Err(_) => return AdministrativeSubmission::PermanentNonacceptance,
         };
-        match self.transport.send(message).await {
+        self.submit_with_data_acknowledgement(message).await
+    }
+
+    async fn submit_with_data_acknowledgement(&self, message: Message) -> AdministrativeSubmission {
+        let started_at = Instant::now();
+        let protocol_deadline = started_at + SMTP_PROTOCOL_BUDGET;
+        let protocol = timeout_at(protocol_deadline, self.open_and_submit(&message)).await;
+        let (mut connection, outcome) = match protocol {
+            Ok(Ok(result)) => result,
+            Ok(Err(outcome)) => return outcome,
+            // If DATA may have been written, a deadline cannot prove nonacceptance
+            Err(_) => return AdministrativeSubmission::Unknown,
+        };
+
+        // A QUIT failure or timeout cannot replace the authoritative DATA result
+        let cleanup_deadline =
+            (Instant::now() + SMTP_CLEANUP_BUDGET).min(protocol_deadline + SMTP_CLEANUP_BUDGET);
+        let _ = timeout_at(cleanup_deadline, connection.command(Quit)).await;
+        outcome
+    }
+
+    async fn open_and_submit(
+        &self,
+        message: &Message,
+    ) -> Result<(AsyncSmtpConnection, AdministrativeSubmission), AdministrativeSubmission> {
+        let hello_name = ClientId::default();
+        let tls_parameters = match self.tls_mode {
+            SmtpTlsMode::Implicit => {
+                Some(TlsParameters::new(self.host.clone()).map_err(classify_pre_data_error)?)
+            }
+            SmtpTlsMode::Starttls | SmtpTlsMode::None => None,
+        };
+        let mut connection = AsyncSmtpConnection::connect_tokio1(
+            (self.host.as_str(), self.port),
+            Some(SMTP_PROTOCOL_BUDGET),
+            &hello_name,
+            tls_parameters,
+            None,
+        )
+        .await
+        .map_err(classify_pre_data_error)?;
+
+        if self.tls_mode == SmtpTlsMode::Starttls {
+            let tls_parameters =
+                TlsParameters::new(self.host.clone()).map_err(classify_pre_data_error)?;
+            if let Err(error) = connection.starttls(tls_parameters, &hello_name).await {
+                return Ok((connection, classify_pre_data_error(error)));
+            }
+        }
+
+        if let Some(credentials) = &self.credentials {
+            match authenticate(&mut connection, credentials).await {
+                Ok(()) => {}
+                Err(outcome) => return Ok((connection, outcome)),
+            }
+        }
+
+        let envelope = message.envelope();
+        let formatted = message.formatted();
+        let mut mail_options = Vec::new();
+        let has_non_ascii_addresses = envelope.from().is_some_and(|address| {
+            let address: &str = address.as_ref();
+            !address.is_ascii()
+        }) || envelope.to().iter().any(|address| {
+            let address: &str = address.as_ref();
+            !address.is_ascii()
+        });
+        if has_non_ascii_addresses {
+            if !connection
+                .server_info()
+                .supports_feature(Extension::SmtpUtfEight)
+            {
+                return Ok((connection, AdministrativeSubmission::PermanentNonacceptance));
+            }
+            mail_options.push(MailParameter::SmtpUtfEight);
+        }
+        if !formatted.is_ascii() {
+            if !connection
+                .server_info()
+                .supports_feature(Extension::EightBitMime)
+            {
+                return Ok((connection, AdministrativeSubmission::PermanentNonacceptance));
+            }
+            mail_options.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+        }
+
+        match connection
+            .command(Mail::new(envelope.from().cloned(), mail_options))
+            .await
+        {
+            Ok(response) if response.has_code(250) => {}
+            Ok(response) => return Ok((connection, classify_pre_data_response(response))),
+            Err(error) => return Ok((connection, classify_pre_data_error(error))),
+        }
+
+        for recipient in envelope.to() {
+            match connection
+                .command(Rcpt::new(recipient.clone(), vec![]))
+                .await
+            {
+                Ok(response)
+                    if response.has_code(250)
+                        || response.has_code(251)
+                        || response.has_code(252) => {}
+                Ok(response) => {
+                    return Ok((connection, classify_pre_data_response(response)));
+                }
+                Err(error) => return Ok((connection, classify_pre_data_error(error))),
+            }
+        }
+
+        match connection.command(Data).await {
+            Ok(response) if response.has_code(354) => {}
+            Ok(response) => return Ok((connection, classify_pre_data_response(response))),
+            Err(error) => return Ok((connection, classify_pre_data_error(error))),
+        }
+
+        let outcome = match connection.message(&formatted).await {
             Ok(response) if response.has_code(250) => AdministrativeSubmission::Submitted,
             Ok(_) => AdministrativeSubmission::Unknown,
-            Err(error) if error.is_transient() => AdministrativeSubmission::TransientNonacceptance,
-            Err(error) if error.is_permanent() => AdministrativeSubmission::PermanentNonacceptance,
-            // A transport or response parsing failure may follow DATA acceptance
-            Err(_) => AdministrativeSubmission::Unknown,
-        }
+            Err(error) => classify_data_error(error),
+        };
+        Ok((connection, outcome))
     }
 
     /// Builds a sender from the validated application configuration.
@@ -118,18 +247,27 @@ impl SmtpSender {
         .port(config.smtp_port)
         .timeout(Some(SMTP_TIMEOUT));
 
-        let builder = if config.smtp_tls_mode == SmtpTlsMode::None || config.smtp_user.is_empty() {
-            builder
-        } else {
-            builder.credentials(Credentials::new(
-                config.smtp_user.clone(),
-                config.smtp_pass.expose().clone(),
-            ))
+        let credentials =
+            if config.smtp_tls_mode == SmtpTlsMode::None || config.smtp_user.is_empty() {
+                None
+            } else {
+                Some(Credentials::new(
+                    config.smtp_user.clone(),
+                    config.smtp_pass.expose().clone(),
+                ))
+            };
+        let builder = match &credentials {
+            Some(credentials) => builder.credentials(credentials.clone()),
+            None => builder,
         };
 
         Ok(Self {
             transport: builder.build::<Tokio1Executor>(),
             from,
+            host: config.smtp_host.clone(),
+            port: config.smtp_port,
+            tls_mode: config.smtp_tls_mode,
+            credentials,
         })
     }
 
@@ -170,6 +308,77 @@ impl SmtpSender {
             .await
             .map_err(classify_smtp_error)?;
         Ok(())
+    }
+}
+
+async fn authenticate(
+    connection: &mut AsyncSmtpConnection,
+    credentials: &Credentials,
+) -> Result<(), AdministrativeSubmission> {
+    let mechanism = connection
+        .server_info()
+        .get_auth_mechanism(DEFAULT_MECHANISMS)
+        .ok_or(AdministrativeSubmission::PermanentNonacceptance)?;
+    let mut response = connection
+        .command(Auth::new(mechanism, credentials.clone(), None).map_err(classify_pre_data_error)?)
+        .await
+        .map_err(classify_pre_data_error)?;
+    let mut challenges = 10;
+    while response.has_code(334) && challenges > 0 {
+        challenges -= 1;
+        let command = Auth::new_from_response(mechanism, credentials.clone(), &response)
+            .map_err(classify_pre_data_error)?;
+        response = connection
+            .command(command)
+            .await
+            .map_err(classify_pre_data_error)?;
+    }
+    if response.has_code(235) {
+        Ok(())
+    } else {
+        Err(classify_pre_data_response(response))
+    }
+}
+
+fn classify_pre_data_response(
+    response: lettre::transport::smtp::response::Response,
+) -> AdministrativeSubmission {
+    match response.code().severity {
+        Severity::TransientNegativeCompletion => AdministrativeSubmission::TransientNonacceptance,
+        Severity::PermanentNegativeCompletion => AdministrativeSubmission::PermanentNonacceptance,
+        Severity::PositiveCompletion | Severity::PositiveIntermediate => {
+            AdministrativeSubmission::TransientNonacceptance
+        }
+    }
+}
+
+fn classify_pre_data_error(error: lettre::transport::smtp::Error) -> AdministrativeSubmission {
+    match error.status().map(|code| code.severity) {
+        Some(Severity::TransientNegativeCompletion) => {
+            AdministrativeSubmission::TransientNonacceptance
+        }
+        Some(Severity::PermanentNegativeCompletion) => {
+            AdministrativeSubmission::PermanentNonacceptance
+        }
+        _ => {
+            // No message content was submitted, so transport failures are safe to retry
+            AdministrativeSubmission::TransientNonacceptance
+        }
+    }
+}
+
+fn classify_data_error(error: lettre::transport::smtp::Error) -> AdministrativeSubmission {
+    match error.status().map(|code| code.severity) {
+        Some(Severity::TransientNegativeCompletion) => {
+            AdministrativeSubmission::TransientNonacceptance
+        }
+        Some(Severity::PermanentNegativeCompletion) => {
+            AdministrativeSubmission::PermanentNonacceptance
+        }
+        _ => {
+            // Loss of the DATA acknowledgement can follow remote acceptance
+            AdministrativeSubmission::Unknown
+        }
     }
 }
 
@@ -223,6 +432,36 @@ mod tests {
             html_body: "<p>Hello!</p>".to_string(),
             template_kind: "email_verification".to_string(),
             sensitive_code: "9b4e4bc2".to_string(),
+        }
+    }
+
+    #[test]
+    fn s04_pre_data_response_severity_classifies_auth_and_command_rejections() {
+        for (raw_response, expected) in [
+            (
+                "451 temporary rejection\r\n",
+                AdministrativeSubmission::TransientNonacceptance,
+            ),
+            (
+                "535 authentication rejected\r\n",
+                AdministrativeSubmission::PermanentNonacceptance,
+            ),
+            (
+                "550 command rejected\r\n",
+                AdministrativeSubmission::PermanentNonacceptance,
+            ),
+            (
+                "250 unexpected positive response\r\n",
+                AdministrativeSubmission::TransientNonacceptance,
+            ),
+            (
+                "354 unexpected intermediate response\r\n",
+                AdministrativeSubmission::TransientNonacceptance,
+            ),
+        ] {
+            let response: lettre::transport::smtp::response::Response =
+                raw_response.parse().unwrap();
+            assert_eq!(classify_pre_data_response(response), expected);
         }
     }
 
@@ -367,6 +606,207 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(observed, expected);
+            assert!(
+                receiver.await.unwrap(),
+                "receiver must observe the stable message identity"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s04_permanent_recipient_rejection_never_submits_data() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let receiver = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"220 private SMTP\r\n")
+                .await
+                .unwrap();
+            let mut saw_data = false;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                let command = line.to_ascii_uppercase();
+                if command.starts_with("EHLO ") || command.starts_with("MAIL FROM:") {
+                    reader
+                        .get_mut()
+                        .write_all(b"250 accepted\r\n")
+                        .await
+                        .unwrap();
+                } else if command.starts_with("RCPT TO:") {
+                    reader
+                        .get_mut()
+                        .write_all(b"550 recipient rejected\r\n")
+                        .await
+                        .unwrap();
+                } else if command == "DATA\r\n" {
+                    saw_data = true;
+                    reader
+                        .get_mut()
+                        .write_all(b"354 continue\r\n")
+                        .await
+                        .unwrap();
+                } else if command == "QUIT\r\n" {
+                    return saw_data;
+                } else {
+                    panic!("unexpected SMTP command");
+                }
+            }
+        });
+        let sender = SmtpSender::from_config(&AppConfig {
+            app_env: "development".into(),
+            email_provider: "smtp".into(),
+            email_from: "sender@atlas.test".into(),
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: port,
+            smtp_user: String::new(),
+            smtp_pass: crate::common::email::config::Sensitive::new(String::new()),
+            smtp_tls_mode: SmtpTlsMode::None,
+            ..AppConfig::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            sender
+                .submit_administrative(outgoing_email("s04@atlas.test"), "<s04-reject@atlas.test>",)
+                .await,
+            AdministrativeSubmission::PermanentNonacceptance
+        );
+        assert!(!receiver.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn s04_data_acknowledgement_survives_quit_rejection_interruption_and_timeout() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone, Copy)]
+        enum QuitBehavior {
+            Reject,
+            Close,
+            Stall,
+        }
+
+        for (data_reply, quit_behavior, expected) in [
+            (
+                "250 accepted\r\n",
+                QuitBehavior::Reject,
+                AdministrativeSubmission::Submitted,
+            ),
+            (
+                "250 accepted\r\n",
+                QuitBehavior::Close,
+                AdministrativeSubmission::Submitted,
+            ),
+            (
+                "250 accepted\r\n",
+                QuitBehavior::Stall,
+                AdministrativeSubmission::Submitted,
+            ),
+            (
+                "451 unavailable\r\n",
+                QuitBehavior::Stall,
+                AdministrativeSubmission::TransientNonacceptance,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let receiver = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader
+                    .get_mut()
+                    .write_all(b"220 private SMTP\r\n")
+                    .await
+                    .unwrap();
+                let mut has_message_id = false;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    let command = line.to_ascii_uppercase();
+                    if command.starts_with("EHLO ") {
+                        reader
+                            .get_mut()
+                            .write_all(b"250 private SMTP\r\n")
+                            .await
+                            .unwrap();
+                    } else if command.starts_with("MAIL FROM:") || command.starts_with("RCPT TO:") {
+                        reader
+                            .get_mut()
+                            .write_all(b"250 accepted\r\n")
+                            .await
+                            .unwrap();
+                    } else if command == "DATA\r\n" {
+                        reader
+                            .get_mut()
+                            .write_all(b"354 continue\r\n")
+                            .await
+                            .unwrap();
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            has_message_id |= line == "Message-ID: <s04-probe@atlas.test>\r\n";
+                            if line == ".\r\n" {
+                                break;
+                            }
+                        }
+                        reader
+                            .get_mut()
+                            .write_all(data_reply.as_bytes())
+                            .await
+                            .unwrap();
+                        let mut quit = String::new();
+                        assert_ne!(reader.read_line(&mut quit).await.unwrap(), 0);
+                        assert_eq!(quit, "QUIT\r\n");
+                        match quit_behavior {
+                            QuitBehavior::Reject => {
+                                reader
+                                    .get_mut()
+                                    .write_all(b"500 QUIT rejected\r\n")
+                                    .await
+                                    .unwrap();
+                            }
+                            QuitBehavior::Close => {}
+                            QuitBehavior::Stall => tokio::time::sleep(Duration::from_secs(2)).await,
+                        }
+                        return has_message_id;
+                    } else {
+                        panic!("unexpected SMTP command");
+                    }
+                }
+            });
+            let sender = SmtpSender::from_config(&AppConfig {
+                app_env: "development".into(),
+                email_provider: "smtp".into(),
+                email_from: "sender@atlas.test".into(),
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: port,
+                smtp_user: String::new(),
+                smtp_pass: crate::common::email::config::Sensitive::new(String::new()),
+                smtp_tls_mode: SmtpTlsMode::None,
+                ..AppConfig::default()
+            })
+            .unwrap();
+            let started_at = tokio::time::Instant::now();
+            let observed = tokio::time::timeout(
+                Duration::from_secs(4),
+                sender.submit_administrative(
+                    outgoing_email("s04@atlas.test"),
+                    "<s04-probe@atlas.test>",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed, expected);
+            if matches!(quit_behavior, QuitBehavior::Stall) {
+                assert!(started_at.elapsed() < Duration::from_millis(1800));
+            }
             assert!(
                 receiver.await.unwrap(),
                 "receiver must observe the stable message identity"

@@ -239,6 +239,13 @@ BEGIN
             OR (OLD.state = 'dispatching' AND NEW.state IN (
                 'retry_pending', 'submitted', 'failed', 'dispatch_unknown'
             ))
+            OR (OLD.state = 'dispatch_unknown' AND NEW.state = 'submitted'
+                AND OLD.last_error_category IS NOT DISTINCT FROM 'lease_expired'
+                AND NEW.claim_id IS NOT DISTINCT FROM OLD.claim_id)
+            OR (OLD.state = 'dispatch_unknown'
+                AND OLD.last_error_category IS NOT DISTINCT FROM 'lease_expired'
+                AND NEW.state IN ('retry_pending', 'failed')
+                AND NEW.claim_id IS NOT DISTINCT FROM OLD.claim_id)
         ) THEN
             RAISE EXCEPTION 'invalid administrative email intent state transition'
                 USING ERRCODE = '23514';
@@ -260,6 +267,38 @@ BEGIN
         RAISE EXCEPTION 'administrative email intent finalization must preserve its claim'
             USING ERRCODE = '23514';
     END IF;
+    IF OLD.state = 'dispatch_unknown' AND NEW.state = 'submitted'
+        AND (NEW.attempt_count IS DISTINCT FROM OLD.attempt_count
+            OR NEW.next_attempt_at IS DISTINCT FROM OLD.next_attempt_at
+            OR NEW.recovery_token_id IS DISTINCT FROM OLD.recovery_token_id
+            OR NEW.verification_token_id IS DISTINCT FROM OLD.verification_token_id
+            OR NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at
+            OR NEW.submitted_at IS DISTINCT FROM OLD.submitted_at
+            OR NEW.token_finalized_at IS DISTINCT FROM OLD.token_finalized_at) THEN
+        RAISE EXCEPTION 'late administrative email acknowledgement cannot change intent details'
+            USING ERRCODE = '23514';
+    END IF;
+    IF OLD.state = 'dispatch_unknown' AND NEW.state IN ('retry_pending', 'failed')
+        AND (OLD.last_error_category IS DISTINCT FROM 'lease_expired'
+            OR NEW.claim_id IS DISTINCT FROM OLD.claim_id
+            OR NEW.attempt_count IS DISTINCT FROM OLD.attempt_count
+            OR NEW.next_attempt_at IS DISTINCT FROM OLD.next_attempt_at
+            OR NEW.recovery_token_id IS DISTINCT FROM OLD.recovery_token_id
+            OR NEW.verification_token_id IS DISTINCT FROM OLD.verification_token_id
+            OR NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at
+            OR NEW.submitted_at IS DISTINCT FROM OLD.submitted_at
+            OR NEW.token_finalized_at IS DISTINCT FROM OLD.token_finalized_at
+            OR (NEW.state = 'retry_pending'
+                AND (OLD.attempt_count >= 3
+                    OR NEW.last_error_category IS DISTINCT FROM 'smtp_transient'))
+            OR (NEW.state = 'failed'
+                AND NEW.last_error_category IS DISTINCT FROM 'smtp_rejected'
+                AND NEW.last_error_category IS DISTINCT FROM 'attempts_exhausted')
+            OR (NEW.last_error_category IS NOT DISTINCT FROM 'attempts_exhausted'
+                AND OLD.attempt_count < 3)) THEN
+        RAISE EXCEPTION 'late administrative email rejection cannot change intent details'
+            USING ERRCODE = '23514';
+    END IF;
 
     IF token_cleanup_only THEN
         NEW.updated_at := now_at;
@@ -278,7 +317,11 @@ BEGIN
         NEW.token_finalized_at := NULL;
         NEW.last_error_category := NULL;
     ELSIF NEW.state = 'retry_pending' THEN
-        IF OLD.state <> 'dispatching' OR OLD.attempt_count >= 3 THEN
+        IF (OLD.state <> 'dispatching'
+                AND NOT (OLD.state = 'dispatch_unknown'
+                    AND OLD.last_error_category IS NOT DISTINCT FROM 'lease_expired'
+                    AND NEW.claim_id IS NOT DISTINCT FROM OLD.claim_id))
+            OR OLD.attempt_count >= 3 THEN
             RAISE EXCEPTION 'administrative email intent retry limit reached'
                 USING ERRCODE = '23514';
         END IF;
@@ -292,6 +335,11 @@ BEGIN
         NEW.lease_expires_at := NULL;
         NEW.submitted_at := now_at;
         NEW.token_finalized_at := NULL;
+    ELSIF NEW.state = 'submitted' AND OLD.state = 'dispatch_unknown' THEN
+        NEW.lease_expires_at := NULL;
+        NEW.submitted_at := now_at;
+        NEW.token_finalized_at := NULL;
+        NEW.last_error_category := NULL;
     ELSIF NEW.state = 'submitted' AND OLD.state = 'submitted' THEN
         IF OLD.token_finalized_at IS NOT NULL OR NEW.token_finalized_at IS NULL THEN
             RAISE EXCEPTION 'administrative email token finalization is already complete'
@@ -320,7 +368,7 @@ CREATE TRIGGER administrative_email_intents_advance
     FOR EACH ROW EXECUTE FUNCTION public.advance_administrative_email_intent();
 
 REVOKE ALL ON TABLE public.administrative_email_intents
-    FROM PUBLIC, atlas_auth_dev, atlas_auth_owner, atlas_auth_provisioner;
+    FROM PUBLIC, atlas_auth_dev, atlas_auth_provisioner;
 GRANT SELECT, INSERT ON TABLE public.administrative_email_intents TO atlas_auth_dev;
 GRANT UPDATE (
     state, claim_id, recovery_token_id, verification_token_id,

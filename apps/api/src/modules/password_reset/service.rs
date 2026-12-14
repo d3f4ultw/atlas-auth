@@ -392,11 +392,7 @@ pub async fn verify_password_reset(
 
     // ── Identity-key / validity: exact match → matched row UUID;
     // identity-only lookup as fallback when no exact row resolves. ─────
-    let administrative_token =
-        repository::has_usable_administrative_token(&state.db, user.id, &code_hash).await?;
-    let (reset_identity_key, valid) = if let Some(redis_client) =
-        state.redis.as_ref().filter(|_| !administrative_token)
-    {
+    let (reset_identity_key, valid) = if let Some(redis_client) = state.redis.as_ref() {
         let mut conn = redis_client.clone();
         let key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::PasswordReset),
@@ -557,10 +553,7 @@ pub async fn confirm_password_reset(
 
     // ── Identity-key / validity: exact match → matched row UUID;
     // identity-only lookup as fallback when no exact row resolves. ─────
-    let administrative_token =
-        repository::has_usable_administrative_token(&state.db, user.id, &code_hash).await?;
-    let (reset_identity_key, valid, transaction) = if let Some(redis_client) =
-        state.redis.as_ref().filter(|_| !administrative_token)
+    let (reset_identity_key, valid, transaction) = if let Some(redis_client) = state.redis.as_ref()
     {
         let mut conn = redis_client.clone();
         let key = RateLimitKey::Composite(Box::new([

@@ -556,6 +556,97 @@ FROM inputs;
 Do not treat `pg_default_acl` as an existing `sessions` grant. Its separate
 result concerns functions created in the future by the Owner role.
 
+## Focused S04 worker tests
+
+The S04 worker selectors are ignored integration tests inside the API library.
+Give each selector its own fresh disposable PostgreSQL 19 database. Each
+database must use the case prefix in the table, the restricted setup/runtime
+roles from the native S04 test preparation, the same loopback PostgreSQL
+endpoint for both URLs, and the migrated S04 schema. The setup URL must select
+the setup login role; the runtime URL must select the restricted runtime login
+role. `auth_closure::pools_for_case` verifies the database name, role identities,
+loopback host, endpoint, runtime privileges, and PostgreSQL version. The fixture
+also rejects a database that already contains administrative email intents.
+
+| Environment-key prefix | Required database prefix | Ignored test selector |
+| --- | --- | --- |
+| `S04_WORKER_SMTP` | `aa_rbac_closure_s04_worker_smtp_` | `s04_worker_real_smtp_claims_uncertainty_and_finalization_recovery` |
+| `S04_WORKER_SHUTDOWN` | `aa_rbac_closure_s04_worker_shutdown_` | `s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_send` |
+| `S04_RECOVERY_FINALIZATION` | `aa_rbac_closure_s04_recovery_finalization_` | `s04_worker_recovery_finalization_preserves_newer_token_from_older_started_transaction` |
+| `S04_WORKER_INELIGIBLE` | `aa_rbac_closure_s04_worker_ineligible_` | `s04_worker_ineligible_token_retention_observes_user_token_intent_lock_order` |
+| `S04_WORKER_DATABASE_ACK` | `aa_rbac_closure_s04_worker_database_ack_` | `s04_worker_database_acknowledgement_uncertainty_never_repeats_smtp` |
+| `S04_WORKER_QUEUE_PROGRESS` | `aa_rbac_closure_s04_worker_queue_progress_` | `s04_worker_queue_progress_survives_finalization_failures` |
+| `S04_WORKER_DECRYPTION_RECOVERY` | `aa_rbac_closure_s04_worker_decryption_recovery_` | `s04_worker_decryption_failure_recovers_without_duplicate_submission` |
+| `S04_WORKER_NEAR_EXPIRY` | `aa_rbac_closure_s04_worker_near_expiry_` | `s04_worker_cancels_insufficient_remaining_lifetime_before_smtp` |
+
+For every row, export `<prefix>_DATABASE_NAME`,
+`<prefix>_SETUP_DATABASE_URL`, and `<prefix>_RUNTIME_DATABASE_URL`; for example,
+the first row uses `S04_WORKER_SMTP_DATABASE_NAME`,
+`S04_WORKER_SMTP_SETUP_DATABASE_URL`, and
+`S04_WORKER_SMTP_RUNTIME_DATABASE_URL`. Database names need a unique suffix
+after the required prefix. Keep the URLs and passwords in a private, mode-0600
+environment file outside the repository. Also set `AUTH_CLOSURE_ISOLATED=1`,
+`RBAC_TEST_ISOLATED=1`, and the three existing `AUTH_CLOSURE_*_ROLE` values.
+Do not set ambient `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`,
+`PGSERVICE`, or `PGPASSFILE` for Cargo; the fixture rejects ambient PostgreSQL
+routing and credentials. Do not use `DATABASE_URL` as a shared fallback.
+
+Use a bracketed IPv6 loopback host (`[::1]`) in both database URLs for
+`S04_WORKER_DATABASE_ACK` when the native PostgreSQL cluster listens on IPv6;
+that selector exercises the proxy's bracketed-host path. The other cases may
+use `127.0.0.1` or `[::1]`.
+
+Source the private environment file with shell tracing disabled, then run all
+eight selectors concurrently against their separate databases:
+
+```bash
+set +x
+set -a
+. "$S04_WORKER_TEST_ENV_FILE"
+set +a
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGOPTIONS PGSERVICE PGSERVICEFILE PGPASSFILE PGSSLMODE PGSSLROOTCERT PGSSLCERT PGSSLKEY
+
+cleanup_s04_worker_databases() {
+  local test_status=$?
+  local cleanup_status=0
+  trap - EXIT
+  set +e
+  for database in \
+    "$S04_WORKER_SMTP_DATABASE_NAME" \
+    "$S04_WORKER_SHUTDOWN_DATABASE_NAME" \
+    "$S04_RECOVERY_FINALIZATION_DATABASE_NAME" \
+    "$S04_WORKER_INELIGIBLE_DATABASE_NAME" \
+    "$S04_WORKER_DATABASE_ACK_DATABASE_NAME" \
+    "$S04_WORKER_QUEUE_PROGRESS_DATABASE_NAME" \
+    "$S04_WORKER_DECRYPTION_RECOVERY_DATABASE_NAME" \
+    "$S04_WORKER_NEAR_EXPIRY_DATABASE_NAME"
+  do
+    if [[ "$database" =~ ^aa_rbac_closure_s04_[A-Za-z0-9_]+$ ]]; then
+      PGPASSFILE="$S04_WORKER_CLEANUP_PGPASSFILE" dropdb \
+        --if-exists --host 127.0.0.1 --port "$S04_WORKER_PGPORT" \
+        --username "$S04_WORKER_DATABASE_ADMIN_ROLE" "$database" || cleanup_status=1
+    else
+      printf '%s\n' 'Refusing to drop an unrecognized S04 test database name' >&2
+      cleanup_status=1
+    fi
+  done
+  if (( test_status != 0 )); then exit "$test_status"; fi
+  if (( cleanup_status != 0 )); then exit "$cleanup_status"; fi
+}
+trap cleanup_s04_worker_databases EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cargo test --locked --manifest-path apps/api/Cargo.toml --lib 's04_worker_' -- \
+  --ignored --test-threads=8 --nocapture
+```
+
+The exit trap drops all eight case databases whether Cargo succeeds, fails, or
+is interrupted. It only accepts names under the S04 disposable prefix and uses
+the private cleanup password file only for `dropdb`; no cleanup credential is
+passed to the tests. Confirm the trap reports no cleanup error and that no
+`aa_rbac_closure_s04_*` database remains before reusing the native cluster.
+
 ## Validate and start
 
 From the root, check the Web and API with the locked dependencies:
