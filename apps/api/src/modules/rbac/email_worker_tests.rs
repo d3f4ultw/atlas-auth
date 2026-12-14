@@ -287,6 +287,69 @@ impl Fixture {
             .unwrap();
     }
 
+    async fn install_submission_ack_pause(&self, operation_id: Uuid) {
+        sqlx::query("CREATE SEQUENCE s04_worker_submission_ack_pause_attempts")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE s04_worker_submission_ack_pause_targets (operation_id uuid PRIMARY KEY)",
+        )
+        .execute(&self.setup)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO s04_worker_submission_ack_pause_targets(operation_id) VALUES($1)")
+            .bind(operation_id)
+            .execute(&self.setup)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"CREATE FUNCTION s04_pause_worker_submission_ack()
+               RETURNS trigger
+               LANGUAGE plpgsql
+               SECURITY DEFINER
+               SET search_path=pg_catalog,public
+               AS $$
+               BEGIN
+                   IF OLD.state='dispatching' AND NEW.state='submitted' AND EXISTS (
+                       SELECT 1 FROM public.s04_worker_submission_ack_pause_targets
+                       WHERE operation_id=NEW.operation_id
+                   ) THEN
+                       PERFORM nextval('public.s04_worker_submission_ack_pause_attempts'::regclass);
+                       PERFORM pg_catalog.pg_sleep(2);
+                       RAISE EXCEPTION 'isolated cancellation persistence pause elapsed';
+                   END IF;
+                   RETURN NEW;
+               END $$"#,
+        )
+        .execute(&self.setup)
+        .await
+        .unwrap();
+        sqlx::query("CREATE TRIGGER s04_pause_worker_submission_ack BEFORE UPDATE ON administrative_email_intents FOR EACH ROW EXECUTE FUNCTION s04_pause_worker_submission_ack()")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+    }
+
+    async fn remove_submission_ack_pause(&self) {
+        sqlx::query("DROP TRIGGER s04_pause_worker_submission_ack ON administrative_email_intents")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION s04_pause_worker_submission_ack()")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE s04_worker_submission_ack_pause_targets")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+        sqlx::query("DROP SEQUENCE s04_worker_submission_ack_pause_attempts")
+            .execute(&self.setup)
+            .await
+            .unwrap();
+    }
+
     async fn install_transient_completion_failure(&self, operation_id: Uuid) {
         sqlx::query("CREATE SEQUENCE s04_worker_transient_completion_attempts")
             .execute(&self.setup)
@@ -1694,7 +1757,7 @@ async fn s04_worker_queue_progress_survives_finalization_failures() {
 
 #[tokio::test]
 #[ignore = "requires its fresh, isolated S04 worker decryption-recovery database"]
-async fn s04_worker_decryption_failure_recovers_without_duplicate_submission() {
+async fn s04_worker_cancellation_and_decryption_recovery_preserve_eligible_intents() {
     let mut receiver = Receiver::start().await;
     let fixture = Fixture::new(receiver.port, S04_WORKER_DATABASE_CASES[6]).await;
     let (unreadable, unreadable_user, unreadable_token) =
@@ -1736,6 +1799,30 @@ async fn s04_worker_decryption_failure_recovers_without_duplicate_submission() {
     .fetch_one(&fixture.setup)
     .await
     .unwrap());
+    let (expired, _, expired_token) = fixture.intent_with_operation(Uuid::from_u128(2)).await;
+    sqlx::query(
+        "UPDATE email_verification_tokens \
+         SET expires_at=clock_timestamp()-INTERVAL '1 second' WHERE id=$1",
+    )
+    .bind(expired_token)
+    .execute(&fixture.setup)
+    .await
+    .unwrap();
+    assert!(!process_one_with_progress(&wrong_key_state, &mut progress)
+        .await
+        .unwrap());
+    assert_eq!(
+        fixture.row(expired).await,
+        ("cancelled".into(), 0, false, false),
+        "an irreversibly expired token is canceled despite an unreadable payload"
+    );
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM email_verification_tokens WHERE id=$1)",
+    )
+    .bind(expired_token)
+    .fetch_one(&fixture.setup)
+    .await
+    .unwrap());
     for _ in 0..3 {
         assert!(!process_one_with_progress(&wrong_key_state, &mut progress)
             .await
@@ -1744,7 +1831,7 @@ async fn s04_worker_decryption_failure_recovers_without_duplicate_submission() {
     assert_eq!(receiver.observed_count, 0);
 
     let (unrelated, _, _) = fixture
-        .intent_with_operation_and_key(Uuid::from_u128(2), Some(&wrong_key))
+        .intent_with_operation_and_key(Uuid::from_u128(3), Some(&wrong_key))
         .await;
     let state = wrong_key_state.clone();
     let mut unrelated_submission = tokio::spawn(async move {
@@ -1808,6 +1895,119 @@ async fn s04_worker_decryption_failure_recovers_without_duplicate_submission() {
         .await
         .unwrap());
     assert_eq!(receiver.observed_count, 2);
+
+    let (cancelled_persistence, _, _) = fixture.intent_with_operation(Uuid::from_u128(4)).await;
+    fixture
+        .install_submission_ack_pause(cancelled_persistence)
+        .await;
+    let mut processing = Box::pin(process_one_with_progress(&fixture.state, &mut progress));
+    tokio::select! {
+        result = &mut processing => panic!(
+            "submission must reach SMTP before the test acknowledges DATA: {result:?}"
+        ),
+        observed = receiver.received.recv() => {
+            observed.expect("submission reaches the private SMTP receiver");
+            receiver.observed_count += 1;
+        },
+    }
+    receiver.reply.send(Some("250 accepted\r\n")).unwrap();
+    let mut pause_wait = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pause_started: bool = sqlx::query_scalar(
+                "SELECT is_called FROM s04_worker_submission_ack_pause_attempts",
+            )
+            .fetch_one(&fixture.setup)
+            .await
+            .unwrap();
+            if pause_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }));
+    tokio::select! {
+        result = &mut processing => panic!(
+            "SMTP completion must remain pending in the controlled persistence pause: {result:?}"
+        ),
+        observed = &mut pause_wait => observed
+            .expect("completion persistence enters the controlled pre-update pause"),
+    }
+    drop(pause_wait);
+    drop(processing);
+    assert_eq!(
+        fixture.row(cancelled_persistence).await,
+        ("dispatching".into(), 1, false, false),
+        "canceling persistence leaves the durable claim for same-claim recovery"
+    );
+    assert!(progress.pending_completions.iter().any(|pending| {
+        pending.operation_id == cancelled_persistence
+            && pending.target.state == "submitted"
+            && pending.target.category.is_none()
+    }));
+
+    fixture.remove_submission_ack_pause().await;
+    fixture
+        .install_submission_ack_pause(cancelled_persistence)
+        .await;
+    progress
+        .pending_completions
+        .iter_mut()
+        .find(|pending| pending.operation_id == cancelled_persistence)
+        .expect("the known SMTP result remains queued after cancellation")
+        .backoff
+        .retry_at = Some(std::time::Instant::now() - Duration::from_millis(1));
+    let mut retrying = Box::pin(retry_pending_completion(&fixture.state, &mut progress));
+    let mut retry_pause_wait = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pause_started: bool = sqlx::query_scalar(
+                "SELECT is_called FROM s04_worker_submission_ack_pause_attempts",
+            )
+            .fetch_one(&fixture.setup)
+            .await
+            .unwrap();
+            if pause_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }));
+    tokio::select! {
+        result = &mut retrying => panic!(
+            "completion retry must remain pending in the controlled persistence pause: {result:?}"
+        ),
+        observed = &mut retry_pause_wait => observed
+            .expect("completion retry enters the controlled pre-update pause"),
+    }
+    drop(retry_pause_wait);
+    drop(retrying);
+    assert_eq!(
+        fixture.row(cancelled_persistence).await,
+        ("dispatching".into(), 1, false, false),
+        "canceling a completion retry keeps the same durable claim"
+    );
+    assert!(progress.pending_completions.iter().any(|pending| {
+        pending.operation_id == cancelled_persistence
+            && pending.target.state == "submitted"
+            && pending.backoff.retry_at.is_some()
+    }));
+    fixture.remove_submission_ack_pause().await;
+    progress
+        .pending_completions
+        .iter_mut()
+        .find(|pending| pending.operation_id == cancelled_persistence)
+        .expect("the known SMTP result remains queued after retry cancellation")
+        .backoff
+        .retry_at = Some(std::time::Instant::now() - Duration::from_millis(1));
+    assert!(retry_pending_completion(&fixture.state, &mut progress)
+        .await
+        .unwrap());
+    assert_eq!(
+        fixture.row(cancelled_persistence).await,
+        ("submitted".into(), 1, true, true),
+        "same-process retry persists and finalizes the retained DATA 250"
+    );
+    assert_eq!(receiver.observed_count, 3);
+    assert!(receiver.received.try_recv().is_err());
     receiver.finish().await;
 }
 

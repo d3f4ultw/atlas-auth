@@ -166,7 +166,57 @@ pub async fn finalize_token_delivery(
     user_id: Uuid,
     token_id: Uuid,
 ) -> AppResult<()> {
-    let mut tx = pool.begin().await.map_err(AppError::from)?;
+    let generation = sqlx::query_scalar::<_, i64>(
+        "SELECT generation FROM email_verification_tokens WHERE id = $1 AND user_id = $2",
+    )
+    .bind(token_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    if let Some(generation) = generation {
+        finalize_token_delivery_for_generation(pool, user_id, token_id, generation).await?;
+    }
+
+    Ok(())
+}
+
+/// Finalizes only the exact generation whose SMTP acceptance was confirmed
+/// Repeated database attempts never resend the email
+pub async fn finalize_token_delivery_for_generation(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_id: Uuid,
+    expected_generation: i64,
+) -> AppResult<()> {
+    const MAX_ATTEMPTS: u8 = 3;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        match finalize_token_delivery_attempt(pool, user_id, token_id, expected_generation).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt + 1 < MAX_ATTEMPTS && retryable_finalization_error(&error) => {
+                let delay = std::time::Duration::from_millis(10_u64 << attempt);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    "email verification token finalization failed; retrying database operation"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(AppError::from(error)),
+        }
+    }
+
+    unreachable!("the bounded finalization loop returns on every attempt")
+}
+
+async fn finalize_token_delivery_attempt(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_id: Uuid,
+    expected_generation: i64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
 
     let user_verified = sqlx::query_scalar::<_, bool>(
         "SELECT email_verified_at IS NOT NULL
@@ -176,11 +226,10 @@ pub async fn finalize_token_delivery(
     )
     .bind(user_id)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(AppError::from)?;
+    .await?;
 
     if user_verified {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     }
 
@@ -193,21 +242,25 @@ pub async fn finalize_token_delivery(
     .bind(token_id)
     .bind(user_id)
     .fetch_optional(&mut *tx)
-    .await
-    .map_err(AppError::from)?;
+    .await?;
 
     let Some((generation, expires_at, used_at, created_at)) = current else {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     };
 
+    if generation != expected_generation {
+        tx.commit().await?;
+        return Ok(());
+    }
+
     if expires_at <= Utc::now() {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     }
 
     if used_at.is_some_and(|used_at| used_at != created_at) {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     }
 
@@ -233,10 +286,9 @@ pub async fn finalize_token_delivery(
     .bind(user_id)
     .bind(generation)
     .fetch_one(&mut *tx)
-    .await
-    .map_err(AppError::from)?;
+    .await?;
     if newer_confirmed_generation {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     }
 
@@ -253,11 +305,10 @@ pub async fn finalize_token_delivery(
     .bind(user_id)
     .bind(generation)
     .execute(&mut *tx)
-    .await
-    .map_err(AppError::from)?
+    .await?
     .rows_affected();
     if activated != 1 {
-        tx.commit().await.map_err(AppError::from)?;
+        tx.commit().await?;
         return Ok(());
     }
 
@@ -271,11 +322,22 @@ pub async fn finalize_token_delivery(
     .bind(user_id)
     .bind(generation)
     .execute(&mut *tx)
-    .await
-    .map_err(AppError::from)?;
+    .await?;
 
-    tx.commit().await.map_err(AppError::from)?;
+    tx.commit().await?;
     Ok(())
+}
+
+fn retryable_finalization_error(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(database_error) => database_error.code().is_some_and(|code| {
+            code.starts_with("08")
+                || code.starts_with("40")
+                || matches!(code.as_ref(), "55P03" | "57P03")
+        }),
+        _ => false,
+    }
 }
 
 /// Loads the latest active (unused, unexpired) token for a user, locking
@@ -289,7 +351,27 @@ pub async fn find_latest_active_for_update(
                 failed_attempts, locked_until, created_at \
          FROM email_verification_tokens \
          WHERE user_id = $1 AND used_at IS NULL AND expires_at > NOW() \
-           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.verification_token_id=email_verification_tokens.id AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown','failed','cancelled')) \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.verification_token_id=email_verification_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
+           AND NOT (
+               EXISTS (
+                   SELECT 1 FROM administrative_email_intents unresolved_intent \
+                   WHERE unresolved_intent.verification_token_id = email_verification_tokens.id \
+                     AND unresolved_intent.state = 'dispatch_unknown' \
+                     AND unresolved_intent.token_finalized_at IS NULL
+               )
+               AND EXISTS (
+                   SELECT 1 FROM email_verification_tokens older_token \
+                   WHERE older_token.user_id = email_verification_tokens.user_id \
+                     AND older_token.generation < email_verification_tokens.generation \
+                     AND older_token.used_at IS NULL \
+                     AND older_token.expires_at > NOW() \
+                     AND NOT EXISTS (
+                         SELECT 1 FROM administrative_email_intents older_intent \
+                         WHERE older_intent.verification_token_id = older_token.id \
+                           AND older_intent.state IN ('pending','dispatching','retry_pending','failed','cancelled')
+                     )
+               )
+           ) \
          ORDER BY generation DESC \
          LIMIT 1 \
          FOR UPDATE",

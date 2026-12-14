@@ -468,13 +468,16 @@ async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult
                 Some(payload)
             }
             Err(_) => {
-                tx.rollback().await?;
-                progress.defer_decryption(operation_id);
-                tracing::warn!(
-                    category = "administrative_email_payload_decryption_failed",
-                    "administrative email intent remains pending for recovery"
-                );
-                return Ok(None);
+                if token_can_still_be_used(&mut tx, &intent).await? {
+                    tx.rollback().await?;
+                    progress.defer_decryption(operation_id);
+                    tracing::warn!(
+                        category = "administrative_email_payload_decryption_failed",
+                        "eligible administrative email intent remains pending for recovery"
+                    );
+                    return Ok(None);
+                }
+                None
             }
         }
     } else {
@@ -604,18 +607,21 @@ async fn complete_claim(
         },
     };
 
+    // Record the known SMTP result before the first cancellable persistence await
+    queue_pending_completion(progress, intent.operation_id, claim_id, target)?;
     match establish_claim_completion(state, intent.operation_id, claim_id, target).await {
         CompletionPersistence::Established => {
+            clear_pending_completion(progress, intent.operation_id, claim_id);
             finish_claim_completion(state, intent.operation_id, claim_id, target, progress).await;
         }
         CompletionPersistence::Retry => {
-            queue_pending_completion(progress, intent.operation_id, claim_id, target)?;
             tracing::warn!(
                 category = "administrative_email_completion_persistence_pending",
                 "SMTP outcome awaits durable state confirmation"
             );
         }
         CompletionPersistence::Superseded => {
+            clear_pending_completion(progress, intent.operation_id, claim_id);
             tracing::warn!(
                 category = "administrative_email_completion_superseded",
                 "SMTP outcome is fenced by a missing or superseding claim"
@@ -658,6 +664,12 @@ fn queue_pending_completion(
         backoff,
     });
     Ok(())
+}
+
+fn clear_pending_completion(progress: &mut WorkerProgress, operation_id: Uuid, claim_id: Uuid) {
+    progress
+        .pending_completions
+        .retain(|pending| pending.operation_id != operation_id || pending.claim_id != claim_id);
 }
 
 async fn establish_claim_completion(
@@ -775,58 +787,43 @@ async fn retry_pending_completion(
     state: &AppState,
     progress: &mut WorkerProgress,
 ) -> AppResult<bool> {
-    let pending_count = progress.pending_completions.len();
-    for _ in 0..pending_count {
-        let Some(mut pending) = progress.pending_completions.pop_front() else {
-            break;
-        };
-        if pending
+    let now = Instant::now();
+    let pending_index = progress.pending_completions.iter().position(|pending| {
+        pending
             .backoff
             .retry_at
-            .is_some_and(|retry_at| retry_at > Instant::now())
-        {
-            progress.pending_completions.push_back(pending);
-            continue;
-        }
+            .is_none_or(|retry_at| retry_at <= now)
+    });
+    let Some(pending_index) = pending_index else {
+        return Ok(false);
+    };
+    let pending = &mut progress.pending_completions[pending_index];
+    let (operation_id, claim_id, target) = (pending.operation_id, pending.claim_id, pending.target);
+    // Keep a bounded retry deadline even if the persistence future is canceled
+    pending.backoff.defer();
 
-        match establish_claim_completion(
-            state,
-            pending.operation_id,
-            pending.claim_id,
-            pending.target,
-        )
-        .await
-        {
-            CompletionPersistence::Established => {
-                finish_claim_completion(
-                    state,
-                    pending.operation_id,
-                    pending.claim_id,
-                    pending.target,
-                    progress,
-                )
-                .await;
-                return Ok(true);
-            }
-            CompletionPersistence::Retry => {
-                pending.backoff.defer();
-                progress.pending_completions.push_back(pending);
-                tracing::warn!(
-                    category = "administrative_email_completion_persistence_retry_failed",
-                    "SMTP outcome remains pending durable state confirmation"
-                );
-                return Ok(false);
-            }
-            CompletionPersistence::Superseded => {
-                tracing::warn!(
-                    category = "administrative_email_completion_superseded",
-                    "pending SMTP outcome is fenced by a missing or superseding claim"
-                );
-                return Ok(false);
-            }
+    match establish_claim_completion(state, operation_id, claim_id, target).await {
+        CompletionPersistence::Established => {
+            clear_pending_completion(progress, operation_id, claim_id);
+            finish_claim_completion(state, operation_id, claim_id, target, progress).await;
+            Ok(true)
+        }
+        CompletionPersistence::Retry => {
+            tracing::warn!(
+                category = "administrative_email_completion_persistence_retry_failed",
+                "SMTP outcome remains pending durable state confirmation"
+            );
+            Ok(false)
+        }
+        CompletionPersistence::Superseded => {
+            clear_pending_completion(progress, operation_id, claim_id);
+            tracing::warn!(
+                category = "administrative_email_completion_superseded",
+                "pending SMTP outcome is fenced by a missing or superseding claim"
+            );
+            Ok(false)
         }
     }
-    Ok(false)
 }
 
 async fn finalize_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult<bool> {
@@ -1063,6 +1060,49 @@ async fn lock_token_for_cleanup(connection: &mut PgConnection, intent: &Intent) 
         _ => {}
     }
     Ok(())
+}
+
+async fn token_can_still_be_used(
+    connection: &mut PgConnection,
+    intent: &Intent,
+) -> AppResult<bool> {
+    let Some(token_id) = intent.token_id() else {
+        return Ok(false);
+    };
+    let eligible = match intent.kind.as_str() {
+        "password_recovery" => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT token.used_at IS NULL AND token.expires_at > clock_timestamp() \
+             AND EXISTS(SELECT 1 FROM public.password_reset_delivery_reservations reservation \
+                       WHERE reservation.token_id=token.id) \
+             AND EXISTS(SELECT 1 FROM public.users user_row WHERE user_row.id=token.user_id \
+                       AND user_row.status='active' AND user_row.password_hash IS NOT NULL) \
+             FROM public.password_reset_tokens token \
+             WHERE token.id=$1 AND token.user_id=$2 FOR UPDATE OF token",
+            )
+            .bind(token_id)
+            .bind(intent.target_user_id)
+            .fetch_optional(&mut *connection)
+            .await?
+        }
+        "email_verification" => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT token.used_at IS NULL AND token.expires_at > clock_timestamp() \
+             AND EXISTS(SELECT 1 FROM public.users user_row WHERE user_row.id=token.user_id \
+                       AND user_row.status='active' AND user_row.password_hash IS NOT NULL \
+                       AND user_row.email_verified_at IS NULL \
+                       AND user_row.email_verification_generation=token.generation) \
+             FROM public.email_verification_tokens token \
+             WHERE token.id=$1 AND token.user_id=$2 FOR UPDATE OF token",
+            )
+            .bind(token_id)
+            .bind(intent.target_user_id)
+            .fetch_optional(&mut *connection)
+            .await?
+        }
+        _ => None,
+    };
+    Ok(eligible.unwrap_or(false))
 }
 
 async fn token_has_minimum_lifetime(
