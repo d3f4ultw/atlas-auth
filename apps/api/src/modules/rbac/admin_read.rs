@@ -244,7 +244,11 @@ pub(crate) async fn context(
         account_eligible: true,
         session_assurance: "local_password_totp_current_epoch",
         capabilities: capabilities(scope.role),
-        available_operations: Vec::new(),
+        available_operations: if scope.role == EffectiveRole::Owner {
+            vec![dto::AdminOperation::ChangeRole]
+        } else {
+            Vec::new()
+        },
     };
     scope.finish(result).await
 }
@@ -289,13 +293,38 @@ pub(crate) async fn user_detail(
     let mut scope =
         ReadScope::begin(state, connection, token, Permission::ViewAccountDetails).await?;
     let target_scope = scope.target_scope();
-    let item = repository::find_account_in_scope(&mut *scope.transaction, target_scope, user_id)
-        .await
-        .map_err(database_error)?
-        .ok_or(AdminError::TargetNotFound)?;
+    let (item, authority) = repository::find_account_and_authority_in_scope(
+        &mut *scope.transaction,
+        target_scope,
+        user_id,
+    )
+    .await
+    .map_err(database_error)?
+    .ok_or(AdminError::TargetNotFound)?;
+    let target = policy::TargetAccount {
+        id: authority.user_id,
+        role: authority.role,
+        status: &authority.status,
+        email_verified: authority.email_verified,
+        has_local_password: authority.has_local_password,
+        has_current_local_totp_proof: authority.has_current_local_totp_proof,
+        local_origin_proven: authority.local_origin_proven,
+    };
+    let available_actions = if [
+        AssignedRole::User,
+        AssignedRole::Admin,
+        AssignedRole::Support,
+    ]
+    .into_iter()
+    .any(|new_role| policy::allows_role_change(scope.actor_id, scope.role, &target, new_role))
+    {
+        vec![dto::AdminOperation::ChangeRole]
+    } else {
+        Vec::new()
+    };
     let result = dto::AdminUserDetail {
         account: account(item)?,
-        available_actions: Vec::new(),
+        available_actions,
     };
     scope.finish(result).await
 }
@@ -541,6 +570,57 @@ pub(crate) async fn audit(
             has_more,
             limit: query.limit,
             offset: query.offset,
+        })
+        .await
+}
+
+pub(crate) async fn operation_status(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    operation_id: Uuid,
+) -> Result<dto::OperationResult, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
+    let binding: Option<(Vec<u8>, AssignedRole, AssignedRole)> = sqlx::query_as(
+        "SELECT p.parameters_digest, e.before_role, e.after_role \
+         FROM public.administrative_action_proofs p \
+         JOIN public.administrative_audit_events e ON e.event_id = p.id \
+         WHERE p.id = $1 AND p.actor_user_id = $2 AND p.actor_session_id = $3 \
+           AND p.action = 'change_role' AND p.consumed_at IS NOT NULL \
+           AND e.request_id = p.id AND e.correlation_id = p.id \
+           AND e.actor_kind = 'user' AND e.actor_user_id = p.actor_user_id \
+           AND e.actor_session_id = p.actor_session_id AND e.target_user_id = p.target_user_id \
+           AND e.action = 'role_changed' AND e.outcome = 'success' \
+           AND e.before_role IS NOT NULL AND e.after_role IS NOT NULL",
+    )
+    .bind(operation_id)
+    .bind(scope.actor_id)
+    .bind(scope.session_id)
+    .fetch_optional(&mut *scope.transaction)
+    .await
+    .map_err(database_error)?;
+    let committed = binding.is_some_and(|(digest, previous_role, new_role)| {
+        digest
+            == super::operation::SensitiveOperation::ChangeRole {
+                previous_role,
+                new_role,
+            }
+            .parameters_digest()
+    });
+    scope
+        .finish(dto::OperationResult {
+            operation_id,
+            outcome: if committed {
+                dto::OperationOutcome::Committed
+            } else {
+                dto::OperationOutcome::Unknown
+            },
         })
         .await
 }

@@ -6,6 +6,38 @@ use super::policy::{
     TargetAction,
 };
 
+pub(crate) struct ExpectedTarget {
+    pub(crate) assigned_role: AssignedRole,
+    pub(crate) status: String,
+    pub(crate) email_verified: bool,
+    pub(crate) email: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum MutationError {
+    App(crate::common::errors::AppError),
+    AuthRequired,
+    SessionExpired,
+    SessionRevoked,
+    Forbidden,
+    AssuranceRequired,
+    TargetNotFound,
+    TargetIneligible,
+    ConfirmationFailed,
+    StateConflict,
+    ProofInvalid,
+    ProofConsumed,
+    ProofExpired,
+    OperationConflict,
+    OutcomeUnknown,
+}
+
+impl From<crate::common::errors::AppError> for MutationError {
+    fn from(error: crate::common::errors::AppError) -> Self {
+        Self::App(error)
+    }
+}
+
 /// Closed administrative intent, without authority to execute the operation
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SensitiveOperation {
@@ -225,4 +257,20 @@ mod tests {
             target_state_digest(&target, "first@example.invalid", 3)
         );
     }
+}
+
+pub(super) fn authenticated_claims(
+    state: &crate::AppState,
+    token: &str,
+) -> Result<crate::common::jwt::AccessTokenClaims, MutationError> {
+    let claims = crate::common::jwt::decode_access_token(token, &state.jwt_access_secret).map_err(
+        |error| match error.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => MutationError::SessionExpired,
+            _ => MutationError::AuthRequired,
+        },
+    )?;
+    if claims.sub.is_nil() || claims.sid.is_nil() {
+        return Err(MutationError::AuthRequired);
+    }
+    Ok(claims)
 }
