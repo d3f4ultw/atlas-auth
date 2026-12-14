@@ -13,8 +13,12 @@ use axum::{
     Router,
 };
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    PgPool,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -3021,4 +3025,861 @@ async fn s01_zzzz_admission_zzz_failed_connects_release_permits_after_cleanup() 
     })
     .await
     .expect("bounded failed-connect recovery scenario exceeded its deadline");
+}
+
+struct AcquireHookBarrier {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    crossed: tokio::sync::Notify,
+    finish: tokio::sync::Notify,
+    returning: tokio::sync::Notify,
+}
+
+impl AcquireHookBarrier {
+    fn new() -> Self {
+        Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+            crossed: tokio::sync::Notify::new(),
+            finish: tokio::sync::Notify::new(),
+            returning: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn wait_until_returning(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.returning.notified())
+            .await
+            .expect("SQLx before-acquire barrier did not return");
+    }
+
+    async fn wait_until_crossed(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.crossed.notified())
+            .await
+            .expect("SQLx before-acquire barrier did not cross its first gate");
+    }
+}
+
+fn lifecycle_runtime_options(application_name: &str) -> PgConnectOptions {
+    let url = std::env::var("DATABASE_URL").expect("isolated runtime URL required");
+    let options = PgConnectOptions::from_str(&url).expect("isolated runtime URL must parse");
+    let host = options
+        .get_host()
+        .parse::<IpAddr>()
+        .expect("isolated runtime host must be an IP address");
+    assert!(
+        host.is_loopback(),
+        "lifecycle tests require loopback PostgreSQL"
+    );
+    options
+        .ssl_mode(PgSslMode::Disable)
+        .application_name(application_name)
+}
+
+fn lifecycle_app(runtime: PgPool) -> Router {
+    let config = AppConfig {
+        jwt_access_secret: JWT_SECRET.into(),
+        totp_encryption_key: KEY.into(),
+        email_provider: "disabled".into(),
+        google_oauth_enabled: false,
+        turnstile_enabled: false,
+        ..AppConfig::default()
+    };
+    build_app(AppState::new(
+        config,
+        runtime,
+        None,
+        reqwest::Client::new(),
+        DynEmailSender::Disabled,
+    ))
+}
+
+type LifecycleBackend = (
+    i32,
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<String>,
+);
+
+async fn lifecycle_backend(pool: &PgPool, application_name: &str) -> Option<LifecycleBackend> {
+    sqlx::query_as(
+        "SELECT pid,backend_start,xact_start,state::text FROM pg_catalog.pg_stat_activity \
+         WHERE datname=current_database() AND usename=current_user AND application_name=$1",
+    )
+    .bind(application_name)
+    .fetch_optional(pool)
+    .await
+    .expect("read isolated PostgreSQL backend identity")
+}
+
+async fn wait_for_lifecycle_backend(pool: &PgPool, application_name: &str) -> LifecycleBackend {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(backend) = lifecycle_backend(pool, application_name).await {
+                return backend;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("task-owned application backend did not appear in pg_stat_activity")
+}
+
+async fn assert_lifecycle_backend_gone(pool: &PgPool, application_name: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if lifecycle_backend(pool, application_name).await.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("task-owned application backend remained after local connection disposal");
+}
+
+async fn lifecycle_transaction_is_clean(pool: &PgPool, application_name: &str, pid: i32) -> bool {
+    sqlx::query_as::<_, (bool, bool)>(
+        "SELECT a.xact_start IS NULL, NOT EXISTS ( \
+         SELECT 1 FROM pg_catalog.pg_locks l WHERE l.pid=a.pid \
+           AND l.locktype IN ('transactionid','virtualxid')) \
+         FROM pg_catalog.pg_stat_activity a \
+         WHERE a.pid=$1 AND a.application_name=$2 AND a.usename=current_user",
+    )
+    .bind(pid)
+    .bind(application_name)
+    .fetch_optional(pool)
+    .await
+    .expect("observe transaction cleanup for the exact isolated backend")
+    .is_some_and(|clean| clean == (true, true))
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_lifecycle_cancels_real_pool_acquire_and_closes_ready_acquire_race() {
+    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        let pools = auth_closure::try_pools(8).await.expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let admin = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let application_name = format!("s01_lifecycle_acquire_{}", Uuid::new_v4().simple());
+        let hook = std::sync::Arc::new(AcquireHookBarrier::new());
+        let hook_for_pool = hook.clone();
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .before_acquire(move |_, _| {
+                let hook = hook_for_pool.clone();
+                Box::pin(async move {
+                    if hook.armed.swap(false, Ordering::SeqCst) {
+                        hook.entered.notify_one();
+                        hook.resume.notified().await;
+                        hook.crossed.notify_one();
+                        hook.finish.notified().await;
+                        hook.returning.notify_one();
+                    }
+                    Ok::<bool, sqlx::Error>(true)
+                })
+            })
+            .connect_with(lifecycle_runtime_options(&application_name))
+            .await
+            .expect("isolated lifecycle application pool unavailable");
+        sqlx::query("SELECT 1")
+            .fetch_one(&runtime)
+            .await
+            .expect("prewarm the task-owned application pool");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while runtime.num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prewarmed SQLx connection did not return to the idle pool");
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(runtime.num_idle(), 1);
+
+        let app = lifecycle_app(runtime.clone());
+        let mut response = Box::pin(request(&app, "/admin/context", Some(&admin.token)));
+        hook.arm();
+        tokio::select! {
+            result = &mut response => panic!("administrative read completed while before-acquire was held: {result:?}"),
+            _ = hook.entered.notified() => {}
+        }
+        let pending_backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        assert!(pending_backend.2.is_none(), "an acquire-pending backend has no application transaction");
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(runtime.num_idle(), 0, "SQLx removed the idle connection while acquisition is pending");
+
+        // Dropping the HTTP call closes the reply channel while the real SQLx acquire is still pending
+        drop(response);
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+        assert_eq!(runtime.size(), 0, "canceled SQLx acquisition must not retain a local pool lease");
+        let (status, _, body) = request(&app, "/admin/context", Some(&admin.token)).await;
+        assert_eq!(status, StatusCode::OK, "admission and pool capacity recover on the same AppState");
+        assert_eq!(body["data"]["actor_user_id"], admin.id.to_string());
+        assert_eq!(runtime.num_idle(), 1);
+
+        // Hold SQLx after it has removed the idle connection; release both ready branches without yielding
+        hook.arm();
+        let mut response = Box::pin(request(&app, "/admin/context", Some(&admin.token)));
+        tokio::select! {
+            result = &mut response => panic!("administrative read completed before the acquire race barrier: {result:?}"),
+            _ = hook.entered.notified() => {}
+        }
+        let raced_backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        hook.resume.notify_one();
+        hook.wait_until_crossed().await;
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(runtime.num_idle(), 0, "SQLx has removed the connection while the acquire hook is held");
+        drop(response);
+        hook.finish.notify_one();
+        hook.wait_until_returning().await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+        assert_eq!(runtime.size(), 0, "a concurrently completed acquire is closed after caller disconnect");
+
+        let (status, _, body) = request(&app, "/admin/context", Some(&admin.token)).await;
+        assert_eq!(status, StatusCode::OK, "the ready-acquire race must release capacity without restarting");
+        assert_eq!(body["data"]["actor_user_id"], admin.id.to_string());
+        let recovered_backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        assert_ne!(
+            (recovered_backend.0, recovered_backend.1),
+            (raced_backend.0, raced_backend.1),
+            "the successful request uses a new PostgreSQL backend after the race cleanup"
+        );
+        assert_eq!(runtime.num_idle(), 1);
+
+        runtime.close().await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+        pools.runtime.close().await;
+        pools.setup.close().await;
+    })
+    .await
+    .expect("bounded real-pool acquisition cancellation scenario exceeded its deadline");
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleFaultTarget {
+    Query(&'static [u8]),
+    ReturnToPoolPing,
+}
+
+struct LifecycleFaultGate {
+    target: LifecycleFaultTarget,
+    phase: std::sync::atomic::AtomicU8,
+    hold_next_response: std::sync::atomic::AtomicBool,
+    return_to_pool_ping_armed: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl LifecycleFaultGate {
+    fn new(target: LifecycleFaultTarget) -> Self {
+        Self {
+            target,
+            phase: std::sync::atomic::AtomicU8::new(0),
+            hold_next_response: std::sync::atomic::AtomicBool::new(false),
+            return_to_pool_ping_armed: std::sync::atomic::AtomicBool::new(false),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn mark_target(&self) {
+        if self
+            .phase
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.hold_next_response.store(true, Ordering::Release);
+        }
+    }
+
+    fn arm_return_to_pool_ping(&self) {
+        self.return_to_pool_ping_armed
+            .store(true, Ordering::Release);
+    }
+
+    async fn hold_response(&self) {
+        if !self.hold_next_response.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.reached.notify_one();
+        if self.phase.load(Ordering::Acquire) != 2 {
+            self.release.notified().await;
+        }
+    }
+
+    async fn wait_until_reached(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.reached.notified())
+            .await
+            .expect("PostgreSQL transport proxy did not reach the configured fault barrier");
+    }
+
+    fn release(&self) {
+        self.phase.store(2, Ordering::Release);
+        self.release.notify_waiters();
+        self.release.notify_one();
+    }
+}
+
+struct PgFrontendDetector {
+    startup_message: bool,
+    buffer: Vec<u8>,
+    query_since_sync: bool,
+    target_query_since_sync: bool,
+}
+
+struct PgBackendDetector {
+    buffer: Vec<u8>,
+}
+
+impl PgBackendDetector {
+    fn new() -> Self {
+        Self { buffer: Vec::new() }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        self.buffer.extend_from_slice(bytes);
+        let mut ready_for_query = false;
+        loop {
+            if self.buffer.len() < 5 {
+                return ready_for_query;
+            }
+            let tag = self.buffer[0];
+            let message_len = u32::from_be_bytes(self.buffer[1..5].try_into().unwrap()) as usize;
+            if message_len < 4 {
+                return ready_for_query;
+            }
+            let frame_len = message_len + 1;
+            if self.buffer.len() < frame_len {
+                return ready_for_query;
+            }
+            ready_for_query |= tag == b'Z';
+            self.buffer.drain(..frame_len);
+        }
+    }
+}
+
+impl PgFrontendDetector {
+    fn new() -> Self {
+        Self {
+            startup_message: true,
+            buffer: Vec::new(),
+            query_since_sync: false,
+            target_query_since_sync: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], gate: &LifecycleFaultGate) {
+        self.buffer.extend_from_slice(bytes);
+        loop {
+            if self.startup_message {
+                if self.buffer.len() < 4 {
+                    return;
+                }
+                let message_len = u32::from_be_bytes(self.buffer[..4].try_into().unwrap()) as usize;
+                if message_len < 8 || self.buffer.len() < message_len {
+                    return;
+                }
+                self.buffer.drain(..message_len);
+                self.startup_message = false;
+                continue;
+            }
+            if self.buffer.len() < 5 {
+                return;
+            }
+            let tag = self.buffer[0];
+            let message_len = u32::from_be_bytes(self.buffer[1..5].try_into().unwrap()) as usize;
+            if message_len < 4 {
+                return;
+            }
+            let frame_len = message_len + 1;
+            if self.buffer.len() < frame_len {
+                return;
+            }
+            let frame = &self.buffer[..frame_len];
+            let mut matched = false;
+            if tag == b'P' {
+                self.query_since_sync = true;
+                if let LifecycleFaultTarget::Query(query) = gate.target {
+                    self.target_query_since_sync =
+                        frame.windows(query.len()).any(|window| window == query);
+                }
+            } else if tag == b'Q' {
+                self.query_since_sync = true;
+                if let LifecycleFaultTarget::Query(query) = gate.target {
+                    matched = frame.windows(query.len()).any(|window| window == query);
+                }
+            } else if tag == b'S' {
+                matched = self.target_query_since_sync;
+                self.target_query_since_sync = false;
+                if !self.query_since_sync {
+                    if matches!(gate.target, LifecycleFaultTarget::ReturnToPoolPing) {
+                        matched |= gate.return_to_pool_ping_armed.swap(false, Ordering::AcqRel);
+                    }
+                }
+                self.query_since_sync = false;
+            }
+            if matched {
+                gate.mark_target();
+            }
+            self.buffer.drain(..frame_len);
+        }
+    }
+}
+
+struct LifecycleFaultProxy {
+    address: SocketAddr,
+    gate: std::sync::Arc<LifecycleFaultGate>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LifecycleFaultProxy {
+    async fn start(upstream_options: &PgConnectOptions, target: LifecycleFaultTarget) -> Self {
+        use tokio::net::TcpListener;
+
+        let upstream_host = upstream_options
+            .get_host()
+            .parse::<IpAddr>()
+            .expect("isolated upstream PostgreSQL host must be an IP address");
+        assert!(
+            upstream_host.is_loopback(),
+            "fault proxy may reach loopback only"
+        );
+        let upstream_address = SocketAddr::new(upstream_host, upstream_options.get_port());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind private PostgreSQL fault proxy");
+        let address = listener.local_addr().expect("read proxy listener address");
+        let gate = std::sync::Arc::new(LifecycleFaultGate::new(target));
+        let proxy_gate = gate.clone();
+        let (shutdown, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    joined = connections.join_next(), if !connections.is_empty() => {
+                        let _ = joined;
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((client, _)) = accepted else { break; };
+                        let gate = proxy_gate.clone();
+                        connections.spawn(async move {
+                            let Ok(Ok(server)) = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                tokio::net::TcpStream::connect(upstream_address),
+                            ).await else { return; };
+                            relay_lifecycle_connection(client, server, gate).await;
+                        });
+                    }
+                }
+            }
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        });
+        Self {
+            address,
+            gate,
+            shutdown: Some(shutdown),
+            task: Some(task),
+        }
+    }
+
+    fn connect_options(&self, options: PgConnectOptions) -> PgConnectOptions {
+        options.host("127.0.0.1").port(self.address.port())
+    }
+
+    async fn wait_until_reached(&self) {
+        self.gate.wait_until_reached().await;
+    }
+
+    fn release(&self) {
+        self.gate.release();
+    }
+
+    async fn stop(mut self) {
+        self.gate.release();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LifecycleFaultProxy {
+    fn drop(&mut self) {
+        self.gate.release();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn relay_lifecycle_connection(
+    client: tokio::net::TcpStream,
+    server: tokio::net::TcpStream,
+    gate: std::sync::Arc<LifecycleFaultGate>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let mut relays = tokio::task::JoinSet::new();
+    let client_to_server_gate = gate.clone();
+    relays.spawn(async move {
+        let mut detector = PgFrontendDetector::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let read = client_read.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            detector.feed(&buffer[..read], &client_to_server_gate);
+            server_write.write_all(&buffer[..read]).await?;
+        }
+        server_write.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    });
+    relays.spawn(async move {
+        let mut detector = PgBackendDetector::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let read = server_read.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            if detector.feed(&buffer[..read]) {
+                gate.hold_response().await;
+            }
+            client_write.write_all(&buffer[..read]).await?;
+        }
+        client_write.shutdown().await?;
+        Ok::<(), std::io::Error>(())
+    });
+    let _ = relays.join_next().await;
+    relays.abort_all();
+    while relays.join_next().await.is_some() {}
+}
+
+async fn assert_lifecycle_backend_has_no_transaction_locks(
+    pool: &PgPool,
+    application_name: &str,
+    backend_pid: i32,
+) {
+    let clean = lifecycle_transaction_is_clean(pool, application_name, backend_pid).await;
+    if clean {
+        return;
+    }
+    let Some(backend) = lifecycle_backend(pool, application_name).await else {
+        return;
+    };
+    let locks: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT locktype::text, mode::text, granted FROM pg_catalog.pg_locks \
+         WHERE pid=$1 AND locktype IN ('transactionid','virtualxid') ORDER BY locktype,mode",
+    )
+    .bind(backend_pid)
+    .fetch_all(pool)
+    .await
+    .expect("inspect exact isolated PostgreSQL transaction locks");
+    assert!(
+        clean,
+        "PostgreSQL backend retained a transaction or transaction lock: backend={backend:?}, locks={locks:?}"
+    );
+}
+
+async fn assert_lifecycle_backend_clean_or_gone(pool: &PgPool, application_name: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let Some(backend) = lifecycle_backend(pool, application_name).await else {
+                break;
+            };
+            if lifecycle_transaction_is_clean(pool, application_name, backend.0).await {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("PostgreSQL backend retained a transaction after uncertain-connection cleanup");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_lifecycle_handler_deadline_returns_503_and_closes_uncertain_postgres_backend() {
+    tokio::time::timeout(std::time::Duration::from_secs(35), async {
+        let pools = auth_closure::try_pools(8)
+            .await
+            .expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let admin = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let application_name = format!("s01_lifecycle_deadline_{}", Uuid::new_v4().simple());
+        let direct_options = lifecycle_runtime_options(&application_name);
+        let proxy = LifecycleFaultProxy::start(
+            &direct_options,
+            LifecycleFaultTarget::Query(b"SET TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        )
+        .await;
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(proxy.connect_options(direct_options))
+            .await
+            .expect("isolated proxied application pool unavailable");
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(
+            runtime.num_idle(),
+            1,
+            "SQLx connect_with preopens one idle connection"
+        );
+        let app = lifecycle_app(runtime.clone());
+        let mut response_tasks = AdmissionTasks(Vec::new());
+        response_tasks.0.push(tokio::spawn({
+            let app = app.clone();
+            let token = admin.token.clone();
+            async move { request(&app, "/admin/context", Some(&token)).await }
+        }));
+        proxy.wait_until_reached().await;
+        let fault_stalled_at = std::time::Instant::now();
+        let backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        assert!(
+            backend.2.is_some(),
+            "the held PostgreSQL response belongs to an open read transaction"
+        );
+        assert_eq!(backend.3.as_deref(), Some("idle in transaction"));
+        assert_eq!(
+            runtime.num_idle(),
+            0,
+            "the uncertain connection remains leased during the stall"
+        );
+
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(20), &mut response_tasks.0[0])
+                .await
+                .expect("12-second administrative handler deadline did not bound the request")
+                .expect("HTTP request task panicked");
+        response_tasks.0.clear();
+        let elapsed = fault_stalled_at.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(11),
+            "response arrived before the handler deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(18),
+            "connection close exceeded its five-second bound: {elapsed:?}"
+        );
+        assert_admission_unavailable(response);
+        assert_eq!(
+            runtime.size(),
+            0,
+            "the uncertain SQLx connection was removed from local pool accounting"
+        );
+        assert_eq!(runtime.num_idle(), 0);
+        assert_lifecycle_backend_clean_or_gone(&pools.runtime, &application_name).await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+
+        proxy.release();
+        let (status, _, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            request(&app, "/admin/context", Some(&admin.token)),
+        )
+        .await
+        .expect("same AppState did not recover after resolving the transport fault");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["actor_user_id"], admin.id.to_string());
+        runtime.close().await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+        proxy.stop().await;
+        pools.runtime.close().await;
+        pools.setup.close().await;
+    })
+    .await
+    .expect("bounded administrative handler-deadline scenario exceeded its deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s01_lifecycle_return_to_pool_deadline_retains_permit_until_sqlx_cleanup_resolves() {
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        let pools = auth_closure::try_pools(8)
+            .await
+            .expect("isolated roles required");
+        let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+        let secret = totp_rs::Secret::default().to_bytes().unwrap();
+        let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+        let password_hash = crypto::hash_password(PASSWORD).unwrap();
+        let admin = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+        let application_name = format!("s01_lifecycle_return_{}", Uuid::new_v4().simple());
+        let direct_options = lifecycle_runtime_options(&application_name);
+        // Arm the proxy from SQLx's after_release hook so it holds the return-to-pool ping
+        let proxy =
+            LifecycleFaultProxy::start(&direct_options, LifecycleFaultTarget::ReturnToPoolPing)
+                .await;
+        let return_to_pool_gate = proxy.gate.clone();
+        let (return_to_pool_started_tx, mut return_to_pool_started_rx) =
+            tokio::sync::mpsc::unbounded_channel();
+        let runtime = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_release(move |_, _| {
+                let gate = return_to_pool_gate.clone();
+                let return_to_pool_started = return_to_pool_started_tx.clone();
+                Box::pin(async move {
+                    let _ = return_to_pool_started.send(std::time::Instant::now());
+                    gate.arm_return_to_pool_ping();
+                    Ok::<bool, sqlx::Error>(true)
+                })
+            })
+            .connect_with(proxy.connect_options(direct_options))
+            .await
+            .expect("isolated proxied application pool unavailable");
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(
+            runtime.num_idle(),
+            1,
+            "SQLx connect_with preopens one idle connection"
+        );
+        let app = lifecycle_app(runtime.clone());
+        let mut response_tasks = AdmissionTasks(Vec::new());
+        response_tasks.0.push(tokio::spawn({
+            let app = app.clone();
+            let token = admin.token.clone();
+            async move { request(&app, "/admin/context", Some(&token)).await }
+        }));
+        let cleanup_started = return_to_pool_started_rx
+            .recv()
+            .await
+            .expect("SQLx after_release hook did not start return-to-pool validation");
+        proxy.wait_until_reached().await;
+        assert_admission_unavailable(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                request(&app, "/admin/context", Some(&admin.token)),
+            )
+            .await
+            .expect("unresolved return-to-pool cleanup must retain its admission permit"),
+        );
+        assert!(
+            cleanup_started.elapsed() < std::time::Duration::from_secs(2),
+            "admission check occurred after the SQLx cleanup deadline began: {:?}",
+            cleanup_started.elapsed()
+        );
+        assert_eq!(
+            runtime.size(),
+            1,
+            "pending cleanup rejects before a second checkout"
+        );
+        assert_eq!(runtime.num_idle(), 0);
+
+        let backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        assert_eq!(
+            backend.3.as_deref(),
+            Some("idle"),
+            "handler committed before return-to-pool validation"
+        );
+        assert!(
+            backend.2.is_none(),
+            "return-to-pool stall must not retain a PostgreSQL transaction"
+        );
+        assert_lifecycle_backend_has_no_transaction_locks(
+            &pools.runtime,
+            &application_name,
+            backend.0,
+        )
+        .await;
+
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut response_tasks.0[0])
+                .await
+                .expect("three-second return-to-pool deadline did not bound the HTTP request")
+                .expect("HTTP request task panicked");
+        response_tasks.0.clear();
+        assert!(cleanup_started.elapsed() >= std::time::Duration::from_millis(2_800));
+        assert_admission_unavailable(response);
+        assert!(
+            runtime.size() <= 1,
+            "cleanup may hold one application lease at most"
+        );
+        assert_eq!(
+            runtime.num_idle(),
+            0,
+            "a connection under timed-out return validation is not idle or reusable"
+        );
+        assert_lifecycle_backend_has_no_transaction_locks(
+            &pools.runtime,
+            &application_name,
+            backend.0,
+        )
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while runtime.size() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed-out SQLx return operation retained a local pool lease");
+        assert_eq!(
+            runtime.num_idle(),
+            0,
+            "the timed-out connection was discarded instead of reused"
+        );
+        assert_lifecycle_backend_clean_or_gone(&pools.runtime, &application_name).await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+
+        proxy.release();
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let result = request(&app, "/admin/context", Some(&admin.token)).await;
+                if result.0 == StatusCode::OK {
+                    break result;
+                }
+                if result.0 == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_admission_unavailable(result);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("capacity did not recover after timed-out SQLx cleanup discarded the connection");
+        assert_eq!(recovered.2["data"]["actor_user_id"], admin.id.to_string());
+        assert_eq!(runtime.size(), 1);
+        assert_eq!(runtime.num_idle(), 1);
+        let recovered_backend = wait_for_lifecycle_backend(&pools.runtime, &application_name).await;
+        assert_ne!(
+            (recovered_backend.0, recovered_backend.1),
+            (backend.0, backend.1),
+            "recovery created a new backend after discarding the uncertain connection"
+        );
+        assert_lifecycle_backend_has_no_transaction_locks(
+            &pools.runtime,
+            &application_name,
+            recovered_backend.0,
+        )
+        .await;
+
+        runtime.close().await;
+        assert_lifecycle_backend_gone(&pools.runtime, &application_name).await;
+        proxy.stop().await;
+        pools.runtime.close().await;
+        pools.setup.close().await;
+    })
+    .await
+    .expect("bounded return-to-pool cleanup scenario exceeded its deadline");
 }

@@ -402,8 +402,8 @@ struct AdministrativeReadRecovery {
     connection: AdministrativeConnection,
     local_connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     permit: Option<AdministrativeAdmissionPermit>,
-    handler: Option<tokio::task::AbortHandle>,
-    cleanup: Option<tokio::task::JoinHandle<()>>,
+    handler: Option<tokio::task::JoinHandle<Response>>,
+    cleanup: Option<tokio::task::JoinHandle<bool>>,
     recovery_attempts: u8,
 }
 
@@ -447,25 +447,48 @@ impl AdministrativeReadRecovery {
 
     fn spawn_cleanup(&mut self, action: AdministrativeConnectionCleanup) {
         let connection_owner = self.connection.clone();
-        let local_connection = self.local_connection.take();
+        let mut local_connection = self.local_connection.take();
+        if matches!(action, AdministrativeConnectionCleanup::Close) {
+            if let Some(connection) = local_connection.as_mut() {
+                connection.close_on_drop();
+            }
+        }
         self.cleanup = Some(tokio::spawn(async move {
             let connection = match local_connection {
                 Some(connection) => Some(connection),
                 None => connection_owner.0.lock().await.take(),
             };
-            let Some(connection) = connection else {
-                return;
+            let Some(mut connection) = connection else {
+                return false;
             };
             match action {
                 AdministrativeConnectionCleanup::Close => {
-                    let _ = connection.close().await;
+                    connection.close_on_drop();
+                    matches!(
+                        bounded_connection_operation(
+                            connection.close(),
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await,
+                        Some(Ok(()))
+                    )
                 }
-                AdministrativeConnectionCleanup::ReturnToPool => {
-                    let mut connection = connection;
-                    connection.return_to_pool().await;
-                }
+                AdministrativeConnectionCleanup::ReturnToPool => bounded_connection_operation(
+                    connection.return_to_pool(),
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+                .is_some(),
             }
         }));
+    }
+
+    async fn stop_handler(&mut self) {
+        if let Some(handler) = self.handler.as_mut() {
+            handler.abort();
+            let _ = handler.await;
+        }
+        self.handler.take();
     }
 
     async fn has_connection(&self) -> bool {
@@ -477,6 +500,7 @@ impl AdministrativeReadRecovery {
     }
 
     async fn close_owned(mut self) {
+        self.stop_handler().await;
         if self.cleanup.is_none() {
             self.spawn_cleanup(AdministrativeConnectionCleanup::Close);
         }
@@ -490,9 +514,10 @@ impl AdministrativeReadRecovery {
     }
 
     async fn return_owned(mut self) -> bool {
+        self.stop_handler().await;
         self.spawn_cleanup(AdministrativeConnectionCleanup::ReturnToPool);
         let completed = if let Some(cleanup) = self.cleanup.as_mut() {
-            cleanup.await.is_ok()
+            cleanup.await.unwrap_or(false)
         } else {
             false
         };
@@ -511,7 +536,7 @@ impl Drop for AdministrativeReadRecovery {
         let Some(permit) = self.permit.take() else {
             return;
         };
-        if let Some(handler) = self.handler.take() {
+        if let Some(handler) = self.handler.as_ref() {
             handler.abort();
         }
 
@@ -543,7 +568,7 @@ impl Drop for AdministrativeReadRecovery {
             connection: self.connection.clone(),
             local_connection: self.local_connection.take(),
             permit: Some(permit),
-            handler: None,
+            handler: self.handler.take(),
             cleanup: self.cleanup.take(),
             recovery_attempts: self.recovery_attempts + 1,
         };
@@ -555,6 +580,70 @@ impl Drop for AdministrativeReadRecovery {
 
 async fn close_uncertain_connection(recovery: AdministrativeReadRecovery) {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), recovery.close_owned()).await;
+}
+
+async fn bounded_connection_operation<F>(
+    operation: F,
+    deadline: std::time::Duration,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(deadline, operation).await.ok()
+}
+
+enum AdministrativeAcquire<T, E> {
+    Acquired(Result<T, E>),
+    ClientDisconnected,
+}
+
+async fn acquire_or_client_disconnect<T, E, F>(
+    acquire: F,
+    reply: &mut tokio::sync::oneshot::Sender<Response>,
+) -> AdministrativeAcquire<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        biased;
+        result = acquire => AdministrativeAcquire::Acquired(result),
+        _ = reply.closed() => AdministrativeAcquire::ClientDisconnected,
+    }
+}
+
+enum AdministrativeHandlerOutcome {
+    Completed(Response),
+    ClientDisconnected,
+    DeadlineExceeded,
+}
+
+async fn await_administrative_handler(
+    handler: &mut Option<tokio::task::JoinHandle<Response>>,
+    reply: &mut tokio::sync::oneshot::Sender<Response>,
+    deadline: std::time::Duration,
+) -> AdministrativeHandlerOutcome {
+    let outcome = {
+        let Some(task) = handler.as_mut() else {
+            return AdministrativeHandlerOutcome::Completed(AdminError::Internal.into_response());
+        };
+        tokio::select! {
+            biased;
+            result = task => AdministrativeHandlerOutcome::Completed(
+                result.unwrap_or_else(|_| AdminError::Internal.into_response()),
+            ),
+            _ = reply.closed() => AdministrativeHandlerOutcome::ClientDisconnected,
+            _ = tokio::time::sleep(deadline) => AdministrativeHandlerOutcome::DeadlineExceeded,
+        }
+    };
+
+    if !matches!(&outcome, AdministrativeHandlerOutcome::Completed(_)) {
+        if let Some(task) = handler.as_mut() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    handler.take();
+    outcome
 }
 
 async fn dispatch_read(
@@ -623,17 +712,25 @@ async fn admitted_read(state: AppState, read: AdministrativeRead) -> Result<Resp
             recovery.release();
             return;
         }
-        let acquired = match state.db.acquire().await {
-            Ok(connection) => connection,
-            Err(_) => {
+        let acquired = match acquire_or_client_disconnect(state.db.acquire(), &mut reply).await {
+            AdministrativeAcquire::Acquired(Ok(connection)) => connection,
+            AdministrativeAcquire::Acquired(Err(_)) => {
                 recovery.release();
                 let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+                return;
+            }
+            AdministrativeAcquire::ClientDisconnected => {
+                recovery.release();
                 return;
             }
         };
         if !recovery.store_acquired_connection(acquired) {
             close_uncertain_connection(recovery).await;
             let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        }
+        if reply.is_closed() {
+            close_uncertain_connection(recovery).await;
             return;
         }
         let synchronized = {
@@ -652,22 +749,33 @@ async fn admitted_read(state: AppState, read: AdministrativeRead) -> Result<Resp
             let _ = reply.send(AdminError::ServiceUnavailable.into_response());
             return;
         }
-        let handler_response = if reply.is_closed() {
+        let handler_outcome = if reply.is_closed() {
             None
         } else {
             let handler_connection = connection.clone();
-            let mut handler = tokio::spawn(dispatch_read(state, handler_connection, read));
-            recovery.handler = Some(handler.abort_handle());
-            tokio::select! {
-                result = &mut handler => Some(result.unwrap_or_else(|_| AdminError::Internal.into_response())),
-                _ = reply.closed() => {
-                    handler.abort();
-                    let _ = handler.await;
-                    None
-                }
-            }
+            recovery.handler = Some(tokio::spawn(dispatch_read(state, handler_connection, read)));
+            Some(
+                await_administrative_handler(
+                    &mut recovery.handler,
+                    &mut reply,
+                    std::time::Duration::from_secs(12),
+                )
+                .await,
+            )
         };
-        recovery.handler = None;
+        if matches!(
+            &handler_outcome,
+            Some(AdministrativeHandlerOutcome::DeadlineExceeded)
+        ) {
+            close_uncertain_connection(recovery).await;
+            let _ = reply.send(AdminError::ServiceUnavailable.into_response());
+            return;
+        }
+        let handler_response = match handler_outcome {
+            Some(AdministrativeHandlerOutcome::Completed(response)) => Some(response),
+            Some(AdministrativeHandlerOutcome::ClientDisconnected) | None => None,
+            Some(AdministrativeHandlerOutcome::DeadlineExceeded) => unreachable!(),
+        };
         let mut guard = connection.0.lock().await;
         let Some(database) = guard.as_mut() else {
             drop(guard);
@@ -1082,4 +1190,94 @@ pub(crate) async fn audit_handler(
     let (token, uri) = validate_request(request).await?;
     let query = audit_query(&uri)?;
     admitted_read(state, AdministrativeRead::Audit(token, query)).await
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_connection_operation_drops_expired_io_before_returning() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let operation_dropped = dropped.clone();
+        let operation = async move {
+            let _drop_flag = DropFlag(operation_dropped);
+            std::future::pending::<()>().await;
+        };
+
+        assert!(
+            bounded_connection_operation(operation, std::time::Duration::ZERO)
+                .await
+                .is_none()
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+        drop(permit);
+        assert!(semaphore.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn disconnected_client_cancels_pending_pool_acquisition() {
+        let (mut reply, receiver) = tokio::sync::oneshot::channel::<Response>();
+        drop(receiver);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let acquire_dropped = dropped.clone();
+        let acquire = async move {
+            let _drop_flag = DropFlag(acquire_dropped);
+            std::future::pending::<Result<(), ()>>().await
+        };
+
+        assert!(matches!(
+            acquire_or_client_disconnect(acquire, &mut reply).await,
+            AdministrativeAcquire::ClientDisconnected
+        ));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn ready_pool_acquisition_wins_a_simultaneous_disconnect() {
+        let (mut reply, receiver) = tokio::sync::oneshot::channel::<Response>();
+        drop(receiver);
+
+        assert!(matches!(
+            acquire_or_client_disconnect(std::future::ready(Ok::<_, ()>(7)), &mut reply).await,
+            AdministrativeAcquire::Acquired(Ok(7))
+        ));
+    }
+
+    #[tokio::test]
+    async fn handler_deadline_aborts_and_joins_without_returning_handler_data() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handler_dropped = dropped.clone();
+        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
+        let handler = tokio::spawn(async move {
+            let _drop_flag = DropFlag(handler_dropped);
+            let _ = started_sender.send(());
+            std::future::pending::<Response>().await
+        });
+        started_receiver.await.unwrap();
+
+        let mut handler = Some(handler);
+        let (mut reply, _receiver) = tokio::sync::oneshot::channel::<Response>();
+        assert!(matches!(
+            await_administrative_handler(&mut handler, &mut reply, std::time::Duration::ZERO,)
+                .await,
+            AdministrativeHandlerOutcome::DeadlineExceeded
+        ));
+        assert!(handler.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+    }
 }
