@@ -1,4 +1,5 @@
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 use crate::{
@@ -164,6 +165,25 @@ pub(super) async fn lock_scope_for_expected(
     .map_err(GuardedError::into_mutation)
 }
 
+pub(super) async fn lock_scope_for_issuance(
+    transaction: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    actor_session_id: Uuid,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+) -> Result<LockedScope, MutationError> {
+    lock_scope_checked(
+        transaction,
+        actor_id,
+        actor_session_id,
+        target_id,
+        operation,
+        None,
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
+}
+
 async fn lock_scope_checked(
     transaction: &mut Transaction<'_, Postgres>,
     actor_id: Uuid,
@@ -173,6 +193,48 @@ async fn lock_scope_checked(
     expected: Option<&ExpectedTarget>,
 ) -> GuardedResult<LockedScope> {
     if actor_id.is_nil() || actor_session_id.is_nil() || target_id.is_nil() || actor_id == target_id
+    {
+        return Err(GuardedError::TargetNotFound);
+    }
+
+    // Reject inadmissible callers before they can wait on another account's row
+    // Locked authorization below remains definitive for every protected effect
+    let preliminary_actor = repository::find_account_authority_raw(&mut **transaction, actor_id)
+        .await?
+        .ok_or(GuardedError::SessionRevoked)?;
+    if preliminary_actor.status != "active" {
+        return Err(GuardedError::SessionRevoked);
+    }
+    if !preliminary_actor.email_verified
+        || !preliminary_actor.has_local_password
+        || !preliminary_actor.has_current_local_totp_proof
+        || !preliminary_actor.local_origin_proven
+        || (matches!(operation, SensitiveOperation::ChangeRole { .. })
+            && preliminary_actor.role != EffectiveRole::Owner)
+    {
+        return Err(GuardedError::Forbidden);
+    }
+    let preliminary_epoch: i64 =
+        sqlx::query_scalar("SELECT administrative_security_epoch FROM public.users WHERE id=$1")
+            .bind(actor_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    recheck_liveness(
+        transaction,
+        actor_id,
+        actor_session_id,
+        target_id,
+        operation,
+        preliminary_epoch,
+    )
+    .await?;
+    if repository::find_account_in_scope(
+        &mut **transaction,
+        TargetScope::new(actor_id, preliminary_actor.role),
+        target_id,
+    )
+    .await?
+    .is_none()
     {
         return Err(GuardedError::TargetNotFound);
     }
@@ -398,6 +460,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let live = super::operation::authenticated_claims(state, access_token).map_err(
             |error| match error {
@@ -414,6 +477,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            identity_checked,
         )
         .await
     }
@@ -427,11 +491,73 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        identity_checked: Option<&AtomicBool>,
+    ) -> GuardedResult<Self> {
+        let transaction = pool.begin().await?;
+        Self::begin_in_transaction(
+            transaction,
+            actor_id,
+            actor_session_id,
+            target_id,
+            operation,
+            proof_id,
+            proof_secret,
+            expected,
+            identity_checked,
+        )
+        .await
+    }
+
+    async fn begin_on_connection(
+        state: &AppState,
+        connection: &'pool mut PgConnection,
+        access_token: &str,
+        target_id: Uuid,
+        operation: SensitiveOperation,
+        proof_id: Uuid,
+        proof_secret: &str,
+        expected: Option<&ExpectedTarget>,
+        identity_checked: Option<&AtomicBool>,
+    ) -> GuardedResult<Self> {
+        let claims = super::operation::authenticated_claims(state, access_token).map_err(
+            |error| match error {
+                MutationError::SessionExpired => GuardedError::SessionExpired,
+                _ => GuardedError::AuthRequired,
+            },
+        )?;
+        let transaction = connection.begin().await?;
+        Self::begin_in_transaction(
+            transaction,
+            claims.sub,
+            claims.sid,
+            target_id,
+            operation,
+            proof_id,
+            proof_secret,
+            expected,
+            identity_checked,
+        )
+        .await
+    }
+
+    async fn begin_in_transaction(
+        mut transaction: Transaction<'pool, Postgres>,
+        actor_id: Uuid,
+        actor_session_id: Uuid,
+        target_id: Uuid,
+        operation: SensitiveOperation,
+        proof_id: Uuid,
+        proof_secret: &str,
+        expected: Option<&ExpectedTarget>,
+        identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         if proof_id.is_nil() || proof_secret.len() != tokens::RAW_REFRESH_TOKEN_LEN {
+            transaction
+                .rollback()
+                .await
+                .map_err(GuardedError::Rollback)?;
             return Err(GuardedError::ProofInvalid);
         }
-        let mut transaction = pool.begin().await?;
         let checked: GuardedResult<LockedScope> = async {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *transaction)
@@ -486,6 +612,9 @@ impl<'pool> GuardedTransaction<'pool> {
                 scope.actor_epoch,
             )
             .await?;
+            if let Some(identity_checked) = identity_checked {
+                identity_checked.store(true, Ordering::Release);
+            }
             let consumed = sqlx::query_scalar::<_, Uuid>(
                 "UPDATE public.administrative_action_proofs SET consumed_at = clock_timestamp() \
              WHERE id = $1 AND consumed_at IS NULL \
@@ -549,6 +678,10 @@ trait GuardedEffect: sealed::Sealed {
     fn operation(&self) -> SensitiveOperation;
 
     fn expected_target(&self) -> Option<&ExpectedTarget> {
+        None
+    }
+
+    fn identity_marker(&self) -> Option<&AtomicBool> {
         None
     }
 
@@ -658,8 +791,12 @@ async fn recheck_before_commit(guard: &mut GuardedTransaction<'_>) -> GuardedRes
     Ok(())
 }
 
-#[derive(Clone, Copy)]
 enum GuardedPrincipal<'a> {
+    Borrowed {
+        state: &'a AppState,
+        connection: &'a mut PgConnection,
+        access_token: &'a str,
+    },
     Bearer {
         state: &'a AppState,
         access_token: &'a str,
@@ -674,14 +811,33 @@ enum GuardedPrincipal<'a> {
 
 impl<'a> GuardedPrincipal<'a> {
     async fn begin(
-        self,
+        &mut self,
         target_id: Uuid,
         operation: SensitiveOperation,
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
-    ) -> GuardedResult<GuardedTransaction<'a>> {
+        identity_checked: Option<&AtomicBool>,
+    ) -> GuardedResult<GuardedTransaction<'_>> {
         match self {
+            Self::Borrowed {
+                state,
+                connection,
+                access_token,
+            } => {
+                GuardedTransaction::begin_on_connection(
+                    state,
+                    connection,
+                    access_token,
+                    target_id,
+                    operation,
+                    proof_id,
+                    proof_secret,
+                    expected,
+                    identity_checked,
+                )
+                .await
+            }
             Self::Bearer {
                 state,
                 access_token,
@@ -694,6 +850,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    identity_checked,
                 )
                 .await
             }
@@ -705,13 +862,14 @@ impl<'a> GuardedPrincipal<'a> {
             } => {
                 GuardedTransaction::begin_with_identity(
                     pool,
-                    actor_id,
-                    actor_session_id,
+                    *actor_id,
+                    *actor_session_id,
                     target_id,
                     operation,
                     proof_id,
                     proof_secret,
                     expected,
+                    identity_checked,
                 )
                 .await
             }
@@ -743,7 +901,7 @@ async fn run_guarded<E: GuardedEffect>(
 }
 
 async fn run_guarded_for_principal<E: GuardedEffect>(
-    principal: GuardedPrincipal<'_>,
+    mut principal: GuardedPrincipal<'_>,
     target_id: Uuid,
     proof_id: Uuid,
     proof_secret: &str,
@@ -764,6 +922,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                 proof_id,
                 proof_secret,
                 effect.expected_target(),
+                effect.identity_marker(),
             )
             .await;
         let mut guard = match guard {
@@ -863,6 +1022,7 @@ struct ChangeRoleEffect<'a> {
     new_role: AssignedRole,
     expected: &'a ExpectedTarget,
     operation_id: Uuid,
+    identity_checked: &'a AtomicBool,
 }
 
 impl sealed::Sealed for ChangeRoleEffect<'_> {}
@@ -877,6 +1037,10 @@ impl GuardedEffect for ChangeRoleEffect<'_> {
 
     fn expected_target(&self) -> Option<&ExpectedTarget> {
         Some(self.expected)
+    }
+
+    fn identity_marker(&self) -> Option<&AtomicBool> {
+        Some(self.identity_checked)
     }
 
     async fn apply(
@@ -905,7 +1069,7 @@ impl GuardedEffect for ChangeRoleEffect<'_> {
                 before_role: self.previous_role,
                 after_role: self.new_role,
                 correlation_id: self.operation_id,
-                request_id: None,
+                request_id: Some(guard.proof_id),
             },
             self.operation_id,
         ))
@@ -914,6 +1078,7 @@ impl GuardedEffect for ChangeRoleEffect<'_> {
 
 pub(crate) async fn change_role(
     state: &AppState,
+    connection: &mut PgConnection,
     access_token: &str,
     target_id: Uuid,
     previous_role: AssignedRole,
@@ -922,8 +1087,10 @@ pub(crate) async fn change_role(
     proof_id: Uuid,
     proof_secret: &str,
     operation_id: Uuid,
+    identity_checked: &AtomicBool,
 ) -> Result<Uuid, MutationError> {
-    if operation_id.is_nil() || previous_role != expected.assigned_role {
+    if operation_id.is_nil() || operation_id != proof_id || previous_role != expected.assigned_role
+    {
         return Err(MutationError::App(AppError::Validation(
             "invalid role operation".into(),
         )));
@@ -933,10 +1100,12 @@ pub(crate) async fn change_role(
         new_role,
         expected,
         operation_id,
+        identity_checked,
     };
     run_guarded_for_principal(
-        GuardedPrincipal::Bearer {
+        GuardedPrincipal::Borrowed {
             state,
+            connection,
             access_token,
         },
         target_id,
@@ -975,6 +1144,7 @@ pub(crate) async fn consume_proof_only_for_test(
         operation,
         proof_id,
         proof_secret,
+        None,
         None,
     )
     .await

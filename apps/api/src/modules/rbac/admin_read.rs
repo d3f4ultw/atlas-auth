@@ -587,8 +587,32 @@ pub(crate) async fn operation_status(
         Permission::AccessAdministrativePanel,
     )
     .await?;
-    let committed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1 AND actor_user_id = $2 AND actor_session_id = $3 AND actor_kind = 'user' AND action = 'role_changed' AND outcome = 'success')")
-        .bind(operation_id).bind(scope.actor_id).bind(scope.session_id).fetch_one(&mut *scope.transaction).await.map_err(database_error)?;
+    let binding: Option<(Vec<u8>, AssignedRole, AssignedRole)> = sqlx::query_as(
+        "SELECT p.parameters_digest, e.before_role, e.after_role \
+         FROM public.administrative_action_proofs p \
+         JOIN public.administrative_audit_events e ON e.event_id = p.id \
+         WHERE p.id = $1 AND p.actor_user_id = $2 AND p.actor_session_id = $3 \
+           AND p.action = 'change_role' AND p.consumed_at IS NOT NULL \
+           AND e.request_id = p.id AND e.correlation_id = p.id \
+           AND e.actor_kind = 'user' AND e.actor_user_id = p.actor_user_id \
+           AND e.actor_session_id = p.actor_session_id AND e.target_user_id = p.target_user_id \
+           AND e.action = 'role_changed' AND e.outcome = 'success' \
+           AND e.before_role IS NOT NULL AND e.after_role IS NOT NULL",
+    )
+    .bind(operation_id)
+    .bind(scope.actor_id)
+    .bind(scope.session_id)
+    .fetch_optional(&mut *scope.transaction)
+    .await
+    .map_err(database_error)?;
+    let committed = binding.is_some_and(|(digest, previous_role, new_role)| {
+        digest
+            == super::operation::SensitiveOperation::ChangeRole {
+                previous_role,
+                new_role,
+            }
+            .parameters_digest()
+    });
     scope
         .finish(dto::OperationResult {
             operation_id,
