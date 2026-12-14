@@ -12,7 +12,10 @@ pub mod modules;
 
 use axum::{extract::DefaultBodyLimit, Router};
 use sqlx::PgPool;
-use tower_http::{cors::AllowOrigin, trace::TraceLayer};
+use tower_http::{
+    cors::AllowOrigin,
+    trace::{DefaultMakeSpan, MakeSpan, TraceLayer},
+};
 
 use std::sync::Arc;
 
@@ -62,6 +65,7 @@ pub struct AppState {
     /// Keyed on the JWT access secret for opaque account digests.
     /// Constructed once at boot; all state is process-local.
     pub rate_limiter: Arc<VolatileRateLimiter>,
+    pub(crate) administrative_read_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -92,6 +96,9 @@ impl AppState {
         let jwt_access_secret = config.jwt_access_secret.clone();
         let digest_provider = Box::new(HmacSha256Digest::new(&jwt_access_secret));
         let rate_limiter = Arc::new(VolatileRateLimiter::new(digest_provider));
+        let administrative_budget = (db.options().get_max_connections() / 2).min(4) as usize;
+        let administrative_read_admission =
+            Arc::new(tokio::sync::Semaphore::new(administrative_budget));
         Self {
             config,
             db,
@@ -101,6 +108,7 @@ impl AppState {
             google_oidc,
             email_sender,
             rate_limiter,
+            administrative_read_admission,
         }
     }
 }
@@ -115,9 +123,10 @@ impl AppState {
 ///    email-verification.
 /// 2. `attach_canonical_client_ip` — resolves trusted client identity; applied
 ///    only to the `protected` router (all non-health routes).
-/// 3. `TraceLayer` — observes every request and emits the default HTTP span.
+/// 3. `TraceLayer` — omits administrative query strings from HTTP spans.
 /// 4. `CorsLayer` — handles preflight `OPTIONS` and injects CORS headers.
-/// 5. `DefaultBodyLimit` — caps request bodies at 1 MiB (outermost).
+/// 5. `DefaultBodyLimit` — caps request bodies at 1 MiB.
+/// 6. Administrative cache and error protection — applies only to `/admin`.
 ///
 /// Rate-limited sub-routers each clone the `AppState` — cheap because
 /// `PgPool` and `reqwest::Client` are `Arc`-backed.
@@ -202,6 +211,7 @@ pub fn build_app(state: AppState) -> Router {
     // Protected application routes — canonical-IP enforced (outermost for these routes)
     let protected = Router::new()
         .merge(modules::auth::router())
+        .merge(modules::rbac::admin_http::router())
         .merge(modules::two_factor::router())
         .merge(modules::security_events::router())
         .merge(modules::openapi::router(
@@ -233,9 +243,26 @@ pub fn build_app(state: AppState) -> Router {
     Router::new()
         .merge(modules::health::router().with_state(state))
         .merge(protected)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(make_request_span))
         .layer(cors)
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn(
+            modules::rbac::admin_http::private_admin_cache,
+        ))
+}
+
+fn make_request_span(request: &http::Request<axum::body::Body>) -> tracing::Span {
+    let path = request.uri().path();
+    if path == "/admin" || path.starts_with("/admin/") {
+        tracing::debug_span!(
+            "request",
+            method = %request.method(),
+            uri = %path,
+            version = ?request.version(),
+        )
+    } else {
+        DefaultMakeSpan::new().make_span(request)
+    }
 }
 
 /// Translates the comma-separated `CORS_ALLOWED_ORIGINS` config into a
@@ -280,4 +307,57 @@ fn build_cors_layer(config: &AppConfig) -> tower_http::cors::CorsLayer {
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
         .allow_credentials(true)
+}
+
+#[cfg(test)]
+mod administrative_trace_tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use super::make_request_span;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn administrative_trace_hides_query_and_preserves_other_request_spans() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture(output.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for uri in [
+                "/admin/users?search=private_marker",
+                "/health?probe=public_marker",
+            ] {
+                let request = http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let span = make_request_span(&request);
+                let _entered = span.enter();
+                tracing::debug!("span evidence");
+            }
+        });
+        let contents = String::from_utf8(output.lock().expect("capture lock").clone()).unwrap();
+        assert!(contents.contains("/admin/users"));
+        assert!(!contents.contains("private_marker"));
+        assert!(contents.contains("/health?probe=public_marker"));
+    }
 }

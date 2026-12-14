@@ -283,6 +283,45 @@ rollback, so setup can verify that the intended trigger fired; runtime has no
 direct marker access in closure mode. Remove those task-owned markers with their test triggers
 and functions.
 
+## S01 administrative API integration tests
+
+The PostgreSQL-backed S01 HTTP and OpenAPI integration cases are ignored by
+default and require explicit opt-in. The three database-independent S01 OpenAPI
+cases remain enabled in ordinary test runs. Ignored cases do not count as passed
+integration tests.
+
+Use native PostgreSQL 19 with `pgcrypto` in an explicitly authorized disposable
+loopback cluster and database. Apply the current canonical API migrations and
+prepare the distinct setup, owner and restricted runtime identities described in
+[isolated authentication closure mode](#isolated-authentication-closure-mode).
+Supply its isolation flags, role names, database name and private connection URLs
+through a protected environment; the fixture fails closed if they are absent or
+inconsistent. Never use a persistent or shared database, a real account, or an
+unrestricted runtime role. The setup and runtime connections must identify the
+same isolated database and loopback server, and the runtime role must satisfy
+the fixture's privilege checks.
+
+The HTTP suite also requires `S01_TEST_SERVER_LOG` to point to the private test
+server log. Configure the task-owned server log to include backend PID, SQLSTATE
+and statement text, and restrict the log to synthetic fixtures and task-owned
+access. Its controlled deadlock case expects `deadlock_timeout` of `10s` on
+setup connections and `1s` on runtime connections. Configure these only on the
+isolated server or its task-owned roles, without changing production privileges.
+
+After preparing the isolated resources, explicitly run the ignored cases with
+serial top-level execution:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_http s01_ -- --ignored --test-threads=1
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_openapi s01_ -- --ignored --test-threads=1
+```
+
+The HTTP suite runs bounded concurrent and fault-injection scenarios against
+that isolated database. Inspect actual executed counts and failures, then remove
+only task-owned databases, identities, credentials, server processes and logs.
+
 ## Isolated authentication fault fixtures
 
 The password-reset and email-verification challenge suites use a restricted
