@@ -57,10 +57,15 @@ pub(crate) enum SensitiveOperation {
 
 impl SensitiveOperation {
     pub(crate) const fn production_available(self) -> bool {
-        !matches!(
-            self,
-            Self::SendPasswordRecoveryEmail | Self::ResendEmailVerification
-        )
+        true
+    }
+
+    pub(crate) fn configured_available(self, state: &crate::AppState) -> bool {
+        self.production_available()
+            && (!matches!(
+                self,
+                Self::SendPasswordRecoveryEmail | Self::ResendEmailVerification
+            ) || state.email_sender.administrative_delivery_available())
     }
 
     pub(crate) const fn action_tag(self) -> &'static str {

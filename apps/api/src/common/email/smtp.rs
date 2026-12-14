@@ -29,14 +29,15 @@ use std::time::Duration;
 
 use crate::config::{AppConfig, SmtpTlsMode};
 
-use super::{EmailError, EmailSender, OutgoingEmail};
+use super::{AdministrativeSubmission, EmailError, EmailSender, OutgoingEmail};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Sends pre-rendered emails over SMTP.
+/// Sends pre-rendered emails over SMTP
 ///
-/// `Clone` is cheap (the transport holds an internal connection pool
-/// behind an `Arc`), so `AppState` can share one sender across requests.
+/// The locked Cargo features disable lettre's pool, so every send owns a
+/// fresh connection and cancellation drops that connection without reuse
+/// Clones retain the validated transport configuration for application state
 #[derive(Debug, Clone)]
 pub struct SmtpSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -44,6 +45,38 @@ pub struct SmtpSender {
 }
 
 impl SmtpSender {
+    /// Only SMTP negative completion replies demonstrate remote nonacceptance
+    pub async fn submit_administrative(
+        &self,
+        email: OutgoingEmail,
+        message_id: &str,
+    ) -> AdministrativeSubmission {
+        let to: Mailbox = match email.to.parse() {
+            Ok(to) => to,
+            Err(_) => return AdministrativeSubmission::PermanentNonacceptance,
+        };
+        let message = match Message::builder()
+            .from(self.from.clone())
+            .to(to)
+            .subject(&email.subject)
+            .message_id(Some(message_id.to_string()))
+            .multipart(MultiPart::alternative_plain_html(
+                email.plain_body,
+                email.html_body,
+            )) {
+            Ok(message) => message,
+            Err(_) => return AdministrativeSubmission::PermanentNonacceptance,
+        };
+        match self.transport.send(message).await {
+            Ok(response) if response.has_code(250) => AdministrativeSubmission::Submitted,
+            Ok(_) => AdministrativeSubmission::Unknown,
+            Err(error) if error.is_transient() => AdministrativeSubmission::TransientNonacceptance,
+            Err(error) if error.is_permanent() => AdministrativeSubmission::PermanentNonacceptance,
+            // A transport or response parsing failure may follow DATA acceptance
+            Err(_) => AdministrativeSubmission::Unknown,
+        }
+    }
+
     /// Builds a sender from the validated application configuration.
     ///
     /// Validates that the mandatory fields are non-empty and that
@@ -236,6 +269,109 @@ mod tests {
         let email = outgoing_email("not-an-address");
         let result = sender.send(email).await;
         assert!(matches!(result, Err(EmailError::PermanentDelivery)));
+    }
+
+    #[tokio::test]
+    async fn s04_administrative_submission_distinguishes_rejection_and_lost_acknowledgement() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for (reply, expected) in [
+            (
+                Some("250 accepted\r\n"),
+                AdministrativeSubmission::Submitted,
+            ),
+            (
+                Some("451 unavailable\r\n"),
+                AdministrativeSubmission::TransientNonacceptance,
+            ),
+            (
+                Some("550 rejected\r\n"),
+                AdministrativeSubmission::PermanentNonacceptance,
+            ),
+            (
+                Some("354 unexpected intermediate\r\n"),
+                AdministrativeSubmission::Unknown,
+            ),
+            (None, AdministrativeSubmission::Unknown),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let receiver = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                reader
+                    .get_mut()
+                    .write_all(b"220 private SMTP\r\n")
+                    .await
+                    .unwrap();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    let command = line.to_ascii_uppercase();
+                    if command.starts_with("EHLO ") {
+                        reader
+                            .get_mut()
+                            .write_all(b"250 private SMTP\r\n")
+                            .await
+                            .unwrap();
+                    } else if command.starts_with("MAIL FROM:") || command.starts_with("RCPT TO:") {
+                        reader
+                            .get_mut()
+                            .write_all(b"250 accepted\r\n")
+                            .await
+                            .unwrap();
+                    } else if command == "DATA\r\n" {
+                        reader
+                            .get_mut()
+                            .write_all(b"354 continue\r\n")
+                            .await
+                            .unwrap();
+                        let mut has_message_id = false;
+                        loop {
+                            let mut line = String::new();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            has_message_id |= line == "Message-ID: <s04-probe@atlas.test>\r\n";
+                            if line == ".\r\n" {
+                                break;
+                            }
+                        }
+                        if let Some(reply) = reply {
+                            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                        }
+                        return has_message_id;
+                    } else {
+                        panic!("unexpected SMTP command");
+                    }
+                }
+            });
+            let sender = SmtpSender::from_config(&AppConfig {
+                app_env: "development".into(),
+                email_provider: "smtp".into(),
+                email_from: "sender@atlas.test".into(),
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: port,
+                smtp_user: String::new(),
+                smtp_pass: crate::common::email::config::Sensitive::new(String::new()),
+                smtp_tls_mode: SmtpTlsMode::None,
+                ..AppConfig::default()
+            })
+            .unwrap();
+            let observed = tokio::time::timeout(
+                Duration::from_secs(5),
+                sender.submit_administrative(
+                    outgoing_email("s04@atlas.test"),
+                    "<s04-probe@atlas.test>",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(observed, expected);
+            assert!(
+                receiver.await.unwrap(),
+                "receiver must observe the stable message identity"
+            );
+        }
     }
 
     #[tokio::test]

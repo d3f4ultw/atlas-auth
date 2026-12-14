@@ -33,8 +33,8 @@ pub async fn create_reset_token_pg(
 ) -> AppResult<PasswordResetTokenRow> {
     let expires_at = Utc::now() + Duration::minutes(ttl_minutes);
     sqlx::query_as::<_, PasswordResetTokenRow>(
-        "INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, $3, $4, clock_timestamp()) \
          RETURNING id, user_id, token_hash, expires_at, used_at, created_at",
     )
     .bind(Uuid::new_v4())
@@ -100,7 +100,7 @@ pub async fn delete_expired_reservations(
 ) -> AppResult<()> {
     sqlx::query(
         "DELETE FROM password_reset_delivery_reservations \
-         WHERE user_id = $1 AND created_at < NOW() - INTERVAL '5 minutes'",
+         WHERE user_id = $1 AND created_at < NOW() - INTERVAL '5 minutes' AND NOT EXISTS (SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.recovery_token_id=token_id AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown','submitted') AND i.token_finalized_at IS NULL AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .execute(executor)
@@ -222,12 +222,21 @@ pub async fn latest_reset_token_within_cooldown(
         "SELECT EXISTS( \
          SELECT 1 FROM password_reset_tokens \
          WHERE user_id = $1 AND created_at > NOW() - INTERVAL '180 seconds' \
-         )",
+         ) OR EXISTS(SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.target_user_id=$1 AND i.kind='password_recovery' AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown') AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .fetch_one(executor)
     .await
     .map_err(AppError::from)
+}
+
+/// Administrative recovery remains PostgreSQL-authoritative even with legacy Redis enabled
+pub(crate) async fn has_usable_administrative_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_hash: &str,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM password_reset_tokens t JOIN administrative_email_intents i ON i.recovery_token_id=t.id WHERE t.user_id=$1 AND t.token_hash=$2 AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND i.kind='password_recovery' AND i.state IN ('submitted','dispatch_unknown'))").bind(user_id).bind(token_hash).fetch_one(pool).await?)
 }
 
 pub async fn find_valid_token_pg(
@@ -240,6 +249,7 @@ pub async fn find_valid_token_pg(
          FROM password_reset_tokens \
          WHERE user_id = $1 \
            AND token_hash = $2 \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.recovery_token_id=password_reset_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
            AND used_at IS NULL \
            AND expires_at > NOW() \
          ORDER BY created_at DESC \
@@ -265,6 +275,7 @@ pub async fn find_valid_token_pg_for_update(
          FROM password_reset_tokens \
          WHERE user_id = $1 \
            AND token_hash = $2 \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.recovery_token_id=password_reset_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
            AND used_at IS NULL \
            AND expires_at > clock_timestamp() \
          ORDER BY created_at DESC \

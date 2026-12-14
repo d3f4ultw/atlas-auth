@@ -1,0 +1,1880 @@
+#[path = "../../../tests/support/auth_closure.rs"]
+mod auth_closure;
+
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU8, Ordering},
+    time::Duration,
+};
+
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::{header, Method, Request, StatusCode},
+    Router,
+};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use totp_rs::Secret;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    build_app,
+    common::{
+        crypto,
+        email::{DynEmailSender, Sensitive},
+        jwt::encode_access_token,
+    },
+    config::{AppConfig, SmtpTlsMode},
+    modules::two_factor::service::build_totp,
+    AppState,
+};
+
+const JWT_SECRET: &str = "isolated-s04-http-authorization-secret";
+const PASSWORD: &str = "Isolated-S04-Confirmation-Password-42";
+const TOTP_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OUTBOX_KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+#[derive(Clone)]
+struct Actor {
+    id: Uuid,
+    session_id: Uuid,
+    token: String,
+    email: String,
+    role: String,
+    status: String,
+    email_verified: bool,
+}
+
+struct Fixture {
+    setup: PgPool,
+    runtime: PgPool,
+    state: AppState,
+    router: Router,
+    totp_secret: Vec<u8>,
+    encrypted_totp_secret: String,
+    password_hash: String,
+    smtp_listener: Option<tokio::net::TcpListener>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        assert_eq!(std::env::var("AUTH_CLOSURE_ISOLATED").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("RBAC_TEST_ISOLATED").as_deref(), Ok("1"));
+        let pools = auth_closure::try_pools(8)
+            .await
+            .expect("isolated setup and runtime identities are required");
+        let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM public.owner_assignment")
+            .fetch_one(&pools.setup)
+            .await
+            .expect("check isolated owner boundary");
+        assert_eq!(owners, 0, "a fresh isolated database is required");
+
+        let smtp_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind private loopback SMTP observation socket");
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        let config = AppConfig {
+            jwt_access_secret: JWT_SECRET.into(),
+            totp_encryption_key: TOTP_KEY.into(),
+            email_outbox_encryption_key: Sensitive::new(OUTBOX_KEY.into()),
+            email_provider: "smtp".into(),
+            email_from: "no-reply@atlas.test".into(),
+            smtp_host: "127.0.0.1".into(),
+            smtp_port,
+            smtp_user: String::new(),
+            smtp_pass: Sensitive::new(String::new()),
+            smtp_tls_mode: SmtpTlsMode::None,
+            google_oauth_enabled: false,
+            turnstile_enabled: false,
+            ..AppConfig::default()
+        };
+        let sender = DynEmailSender::from_config(&config).expect("build loopback SMTP sender");
+        let state = AppState::new(
+            config,
+            pools.runtime.clone(),
+            None,
+            reqwest::Client::new(),
+            sender,
+        );
+        let router = build_app(state.clone());
+        let totp_secret = Secret::default()
+            .to_bytes()
+            .expect("create synthetic TOTP secret");
+        let key = crypto::totp::parse_totp_key_hex(TOTP_KEY).expect("parse test encryption key");
+        let encrypted_totp_secret = crypto::totp::encrypt_totp_secret(&key, &totp_secret)
+            .expect("encrypt synthetic TOTP secret");
+        let password_hash = crypto::hash_password(PASSWORD).expect("hash synthetic password");
+        Self {
+            setup: pools.setup,
+            runtime: pools.runtime,
+            state,
+            router,
+            totp_secret,
+            encrypted_totp_secret,
+            password_hash,
+            smtp_listener: Some(smtp_listener),
+        }
+    }
+
+    async fn actor(&self, role: &str) -> Actor {
+        insert_actor(
+            &self.setup,
+            role,
+            &self.password_hash,
+            &self.encrypted_totp_secret,
+        )
+        .await
+    }
+
+    async fn owner(&self) -> Actor {
+        let owner = self.actor("user").await;
+        let audit_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO public.administrative_audit_events \
+             (actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id) \
+             VALUES ('private_provisioner',$1,'owner_provisioned','success', \
+                     'owner_provisioning','user','owner',$2) RETURNING event_id",
+        )
+        .bind(owner.id)
+        .bind(Uuid::new_v4())
+        .fetch_one(&self.setup)
+        .await
+        .expect("insert isolated owner fixture audit");
+        sqlx::query("INSERT INTO public.owner_assignment (user_id,audit_event_id) VALUES ($1,$2)")
+            .bind(owner.id)
+            .bind(audit_id)
+            .execute(&self.setup)
+            .await
+            .expect("insert isolated owner fixture");
+        owner
+    }
+
+    async fn target(&self, role: &str, status: &str, verified: bool) -> Actor {
+        insert_actor_state(
+            &self.setup,
+            role,
+            status,
+            verified,
+            &self.password_hash,
+            &self.encrypted_totp_secret,
+        )
+        .await
+    }
+
+    fn totp_code(&self, actor: &Actor) -> String {
+        build_totp(
+            &self.totp_secret,
+            &self.state.config.totp_issuer,
+            &actor.email,
+        )
+        .expect("build synthetic TOTP verifier")
+        .generate_current()
+        .expect("generate current synthetic TOTP code")
+    }
+
+    async fn confirmation(&self, actor: &Actor, target: &Actor, action: &str) -> Value {
+        let body = json!({
+            "action": action,
+            "target_user_id": target.id,
+            "expected_target": expected_target(target),
+            "password": PASSWORD,
+            "totp_code": self.totp_code(actor),
+            "parameters": {}
+        });
+        let response = self
+            .request(
+                self.router.clone(),
+                Method::POST,
+                "/admin/confirmations",
+                Some(&actor.token),
+                body,
+            )
+            .await;
+        let status = response.status();
+        let result = body_json(response).await;
+        assert_eq!(status, StatusCode::OK, "confirmation response: {result}");
+        let expires_at: DateTime<Utc> = result["data"]["expires_at"]
+            .as_str()
+            .expect("confirmation expiry")
+            .parse()
+            .expect("RFC3339 proof expiry");
+        let database_now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.setup)
+            .await
+            .expect("read database time for proof expiry");
+        assert!(expires_at > database_now);
+        assert!(expires_at <= database_now + chrono::Duration::seconds(300));
+        result
+    }
+
+    async fn request(
+        &self,
+        router: Router,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Value,
+    ) -> axum::response::Response {
+        static NEXT_CLIENT_IP: AtomicU8 = AtomicU8::new(2);
+        let client_host = NEXT_CLIENT_IP.fetch_add(1, Ordering::Relaxed);
+        let get = method == Method::GET;
+        let mut builder = Request::builder().method(method).uri(path);
+        let request_body = if get {
+            Body::empty()
+        } else {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        let mut request = builder
+            .body(request_body)
+            .expect("build isolated HTTP request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((
+                [127, 0, 0, client_host],
+                41_004,
+            ))));
+        if let Some(token) = token {
+            request.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}")
+                    .parse()
+                    .expect("valid bearer header"),
+            );
+        }
+        router
+            .oneshot(request)
+            .await
+            .expect("run isolated API router")
+    }
+
+    async fn request_raw(
+        &self,
+        router: Router,
+        path: &str,
+        token: &str,
+        body: String,
+    ) -> axum::response::Response {
+        static NEXT_CLIENT_IP: AtomicU8 = AtomicU8::new(80);
+        let client_host = NEXT_CLIENT_IP.fetch_add(1, Ordering::Relaxed);
+        let mut request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("build raw isolated HTTP request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((
+                [127, 0, 0, client_host],
+                41_005,
+            ))));
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid bearer header"),
+        );
+        router
+            .oneshot(request)
+            .await
+            .expect("run isolated raw API router")
+    }
+
+    async fn assert_no_smtp_connection(&mut self) {
+        let accepted = tokio::time::timeout(
+            Duration::from_millis(75),
+            self.smtp_listener
+                .as_ref()
+                .expect("private SMTP listener retained")
+                .accept(),
+        )
+        .await;
+        assert!(
+            accepted.is_err(),
+            "administrative acceptance must not contact SMTP"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and fresh database"]
+async fn s04_http_acceptance_is_atomic_authorized_single_use_and_shared_with_public_reset_budget() {
+    let mut fixture = Fixture::new().await;
+    let admin = fixture.actor("admin").await;
+    let foreign_admin = fixture.actor("admin").await;
+    let recovery_target = fixture.target("user", "active", true).await;
+    let verification_target = fixture.target("user", "active", false).await;
+    let owner = fixture.owner().await;
+
+    for (actor_role, target_role) in [
+        ("owner", "admin"),
+        ("owner", "support"),
+        ("owner", "user"),
+        ("admin", "support"),
+        ("admin", "user"),
+        ("support", "user"),
+    ] {
+        for action in ["send_password_recovery_email", "resend_email_verification"] {
+            let matrix_actor = if actor_role == "owner" {
+                owner.clone()
+            } else {
+                fixture.actor(actor_role).await
+            };
+            let (target_status, verified) = if action == "send_password_recovery_email" {
+                ("active", true)
+            } else {
+                ("active", false)
+            };
+            let matrix_target = fixture.target(target_role, target_status, verified).await;
+            let proof = fixture
+                .confirmation(&matrix_actor, &matrix_target, action)
+                .await;
+            let proof = proof_input(&proof);
+            let path = if action == "send_password_recovery_email" {
+                format!("/admin/users/{}/password-recovery", matrix_target.id)
+            } else {
+                format!("/admin/users/{}/email-verification", matrix_target.id)
+            };
+            let operation_id = proof["proof_id"].as_str().unwrap();
+            let response = fixture
+                .request(
+                    fixture.router.clone(),
+                    Method::POST,
+                    &path,
+                    Some(&matrix_actor.token),
+                    json!({
+                        "operation_id": operation_id,
+                        "expected_target": expected_target(&matrix_target),
+                        "proof": proof
+                    }),
+                )
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::ACCEPTED,
+                "{actor_role} to {target_role} for {action}"
+            );
+            let accepted = body_json(response).await;
+            assert_eq!(accepted["data"]["operation_id"], operation_id);
+            assert_eq!(accepted["data"]["dispatch_state"], "pending");
+            if actor_role == "owner" && target_role == "admin" {
+                let operation_uuid = Uuid::parse_str(operation_id).unwrap();
+                fixture.assert_no_smtp_connection().await;
+                let listener = fixture
+                    .smtp_listener
+                    .take()
+                    .expect("take private SMTP receiver for authorized worker test");
+                let (processed, listener) = tokio::join!(
+                    crate::modules::rbac::email_worker::process_one(&fixture.state),
+                    receive_one_smtp(listener),
+                );
+                assert!(processed.expect("process one accepted admin email"));
+                fixture.smtp_listener = Some(listener);
+                let lookup = fixture
+                    .request(
+                        fixture.router.clone(),
+                        Method::GET,
+                        &format!("/admin/operations/{operation_uuid}"),
+                        Some(&matrix_actor.token),
+                        json!({}),
+                    )
+                    .await;
+                assert_eq!(lookup.status(), StatusCode::OK);
+                let lookup = body_json(lookup).await;
+                assert_eq!(lookup["data"]["outcome"], "committed");
+                assert_eq!(lookup["data"]["dispatch_state"], "submitted");
+                let finalized: (String, bool, bool, Option<Uuid>, Option<Uuid>, bool, i64) = sqlx::query_as(
+                    "SELECT state,submitted_at IS NOT NULL,token_finalized_at IS NOT NULL, \
+                     recovery_token_id,verification_token_id, \
+                     (SELECT consumed_at IS NOT NULL FROM public.administrative_action_proofs WHERE id=$1), \
+                     (SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1 \
+                      AND outcome='success' AND action=$2) \
+                     FROM public.administrative_email_intents WHERE operation_id=$1",
+                )
+                .bind(operation_uuid)
+                .bind(if action == "send_password_recovery_email" {
+                    "password_recovery_requested"
+                } else {
+                    "email_verification_requested"
+                })
+                .fetch_one(&fixture.setup)
+                .await
+                .expect("read end-to-end intent submission and token finalization");
+                assert_eq!(finalized.0, "submitted");
+                assert!(finalized.1 && finalized.2);
+                assert!(finalized.5);
+                assert_eq!(finalized.6, 1);
+                if action == "send_password_recovery_email" {
+                    let token = finalized.3.expect("recovery token reference");
+                    assert!(finalized.4.is_none());
+                    let usable: bool = sqlx::query_scalar(
+                        "SELECT used_at IS NULL AND expires_at>clock_timestamp() \
+                         FROM public.password_reset_tokens WHERE id=$1",
+                    )
+                    .bind(token)
+                    .fetch_one(&fixture.setup)
+                    .await
+                    .expect("read finalized recovery token");
+                    assert!(usable);
+                } else {
+                    assert!(finalized.3.is_none());
+                    assert!(finalized.4.is_some());
+                }
+            }
+            if actor_role == "support" {
+                let owned_lookup = fixture
+                    .request(
+                        fixture.router.clone(),
+                        Method::GET,
+                        &format!("/admin/operations/{operation_id}"),
+                        Some(&matrix_actor.token),
+                        json!({}),
+                    )
+                    .await;
+                assert_eq!(owned_lookup.status(), StatusCode::OK);
+                let owned = body_json(owned_lookup).await;
+                assert_eq!(owned["data"]["outcome"], "committed");
+                assert_eq!(owned["data"]["dispatch_state"], "pending");
+                let global_audit = fixture
+                    .request(
+                        fixture.router.clone(),
+                        Method::GET,
+                        "/admin/audit",
+                        Some(&matrix_actor.token),
+                        json!({}),
+                    )
+                    .await;
+                assert_eq!(global_audit.status(), StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
+    let denied_cases = [
+        ("user", "user"),
+        ("user", "self"),
+        ("owner", "owner"),
+        ("owner", "self"),
+        ("admin", "admin"),
+        ("admin", "self"),
+        ("admin", "owner"),
+        ("support", "support"),
+        ("support", "self"),
+        ("support", "admin"),
+        ("support", "owner"),
+    ];
+    for (actor_role, target_role) in denied_cases {
+        for action in ["send_password_recovery_email", "resend_email_verification"] {
+            let denied_actor = if actor_role == "owner" {
+                owner.clone()
+            } else {
+                fixture.actor(actor_role).await
+            };
+            let (target_status, verified) = if action == "send_password_recovery_email" {
+                ("active", true)
+            } else {
+                ("active", false)
+            };
+            let denied_target = if target_role == "self" {
+                denied_actor.clone()
+            } else if target_role == "owner" {
+                owner.clone()
+            } else {
+                fixture.target(target_role, target_status, verified).await
+            };
+            let before = email_effect_counts(&fixture.setup).await;
+            let body = json!({
+                "action": action,
+                "target_user_id": denied_target.id,
+                "expected_target": expected_target(&denied_target),
+                "password": PASSWORD,
+                "totp_code": fixture.totp_code(&denied_actor),
+                "parameters": {}
+            });
+            let response = fixture
+                .request(
+                    fixture.router.clone(),
+                    Method::POST,
+                    "/admin/confirmations",
+                    Some(&denied_actor.token),
+                    body,
+                )
+                .await;
+            assert_ne!(
+                response.status(),
+                StatusCode::OK,
+                "{actor_role} to {target_role} for {action}"
+            );
+            assert_eq!(email_effect_counts(&fixture.setup).await, before);
+        }
+    }
+
+    for (status, verified, passwordless) in [
+        ("disabled", false, false),
+        ("active", true, false),
+        ("active", false, true),
+        ("pending_verification", false, false),
+    ] {
+        let invalid_target = fixture.target("user", status, verified).await;
+        if passwordless {
+            sqlx::query("UPDATE public.users SET password_hash=NULL WHERE id=$1")
+                .bind(invalid_target.id)
+                .execute(&fixture.setup)
+                .await
+                .expect("make synthetic target passwordless");
+        }
+        let invalid_actor = fixture.actor("admin").await;
+        let before = email_effect_counts(&fixture.setup).await;
+        let response = fixture
+            .request(
+                fixture.router.clone(),
+                Method::POST,
+                "/admin/confirmations",
+                Some(&invalid_actor.token),
+                json!({
+                    "action": "resend_email_verification",
+                    "target_user_id": invalid_target.id,
+                    "expected_target": expected_target(&invalid_target),
+                    "password": PASSWORD,
+                    "totp_code": fixture.totp_code(&invalid_actor),
+                    "parameters": {}
+                }),
+            )
+            .await;
+        assert_ne!(response.status(), StatusCode::OK);
+        assert_eq!(email_effect_counts(&fixture.setup).await, before);
+    }
+
+    for (status, passwordless) in [("disabled", false), ("active", true)] {
+        let invalid_target = fixture.target("user", status, true).await;
+        if passwordless {
+            sqlx::query("UPDATE public.users SET password_hash=NULL WHERE id=$1")
+                .bind(invalid_target.id)
+                .execute(&fixture.setup)
+                .await
+                .expect("make synthetic recovery target passwordless");
+        }
+        let invalid_actor = fixture.actor("admin").await;
+        let before = email_effect_counts(&fixture.setup).await;
+        let response = fixture
+            .request(
+                fixture.router.clone(),
+                Method::POST,
+                "/admin/confirmations",
+                Some(&invalid_actor.token),
+                json!({
+                    "action": "send_password_recovery_email",
+                    "target_user_id": invalid_target.id,
+                    "expected_target": expected_target(&invalid_target),
+                    "password": PASSWORD,
+                    "totp_code": fixture.totp_code(&invalid_actor),
+                    "parameters": {}
+                }),
+            )
+            .await;
+        assert_ne!(response.status(), StatusCode::OK);
+        assert_eq!(email_effect_counts(&fixture.setup).await, before);
+    }
+
+    let recovery_confirmation = fixture
+        .confirmation(&admin, &recovery_target, "send_password_recovery_email")
+        .await;
+    let recovery_proof = proof_input(&recovery_confirmation);
+    let recovery_id = recovery_proof["proof_id"].as_str().unwrap().to_owned();
+    let recovery_path = format!("/admin/users/{}/password-recovery", recovery_target.id);
+    let secret_json = json!(recovery_proof["proof_secret"]);
+    let unknown_key = fixture
+        .request_raw(
+            fixture.router.clone(),
+            &recovery_path,
+            &admin.token,
+            format!(
+                "{{\"operation_id\":\"{recovery_id}\",\"expected_target\":{},\"proof\":{{\"proof_id\":\"{recovery_id}\",\"proof_secret\":{secret_json}}},\"unexpected\":true}}",
+                expected_target(&recovery_target)
+            ),
+        )
+        .await;
+    assert_eq!(unknown_key.status(), StatusCode::BAD_REQUEST);
+    let duplicate_key = fixture
+        .request_raw(
+            fixture.router.clone(),
+            &recovery_path,
+            &admin.token,
+            format!(
+                "{{\"operation_id\":\"{recovery_id}\",\"operation_id\":\"{recovery_id}\",\"expected_target\":{},\"proof\":{{\"proof_id\":\"{recovery_id}\",\"proof_secret\":{secret_json}}}}}",
+                expected_target(&recovery_target)
+            ),
+        )
+        .await;
+    assert_eq!(duplicate_key.status(), StatusCode::BAD_REQUEST);
+    let mismatch = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", recovery_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": Uuid::new_v4(),
+                "expected_target": expected_target(&recovery_target),
+                "proof": recovery_proof
+            }),
+        )
+        .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+
+    let effects_before_binding_failures = email_effect_counts(&fixture.setup).await;
+    let wrong_target = fixture.target("user", "active", true).await;
+    let wrong_target_response = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", wrong_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": recovery_id,
+                "expected_target": expected_target(&wrong_target),
+                "proof": recovery_proof
+            }),
+        )
+        .await;
+    assert_ne!(wrong_target_response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        email_effect_counts(&fixture.setup).await,
+        effects_before_binding_failures
+    );
+
+    let recovery_body = json!({
+        "operation_id": recovery_id,
+        "expected_target": expected_target(&recovery_target),
+        "proof": recovery_proof
+    });
+    let (accepted, replay) = tokio::join!(
+        fixture.request(
+            fixture.router.clone(),
+            Method::POST,
+            &recovery_path,
+            Some(&admin.token),
+            recovery_body.clone(),
+        ),
+        fixture.request(
+            fixture.router.clone(),
+            Method::POST,
+            &recovery_path,
+            Some(&admin.token),
+            recovery_body,
+        ),
+    );
+    let (accepted, replay) = if accepted.status() == StatusCode::ACCEPTED {
+        (accepted, replay)
+    } else {
+        (replay, accepted)
+    };
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    assert_ne!(replay.status(), StatusCode::ACCEPTED);
+    let acceptance = body_json(accepted).await;
+    assert_eq!(acceptance["data"]["operation_id"], recovery_id);
+    assert_eq!(acceptance["data"]["acceptance"], "durable");
+    assert_eq!(acceptance["data"]["dispatch_state"], "pending");
+    fixture.assert_no_smtp_connection().await;
+
+    let (intent_count, recovery_token_count, success_audit_count): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$1), \
+                (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$2), \
+                (SELECT count(*) FROM public.administrative_audit_events WHERE correlation_id=$1 \
+                 AND action='password_recovery_requested' AND outcome='success')",
+    )
+    .bind(Uuid::parse_str(&recovery_id).unwrap())
+    .bind(recovery_target.id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read recovery acceptance effects");
+    assert_eq!(
+        (intent_count, recovery_token_count, success_audit_count),
+        (1, 1, 1)
+    );
+
+    let foreign_lookup = fixture
+        .request(
+            fixture.router.clone(),
+            Method::GET,
+            &format!("/admin/operations/{recovery_id}"),
+            Some(&foreign_admin.token),
+            json!({}),
+        )
+        .await;
+    assert_eq!(foreign_lookup.status(), StatusCode::OK);
+    let foreign_json = body_json(foreign_lookup).await;
+    assert_eq!(foreign_json["data"]["outcome"], "unknown");
+    assert!(foreign_json["data"].get("dispatch_state").is_none());
+
+    let alternate_session = create_second_session(&fixture.setup, &admin).await;
+    assert_ne!(alternate_session.session_id, admin.session_id);
+    let session_lookup = fixture
+        .request(
+            fixture.router.clone(),
+            Method::GET,
+            &format!("/admin/operations/{recovery_id}"),
+            Some(&alternate_session.token),
+            json!({}),
+        )
+        .await;
+    assert_eq!(session_lookup.status(), StatusCode::OK);
+    let session_json = body_json(session_lookup).await;
+    assert_eq!(session_json["data"]["outcome"], "unknown");
+    assert!(session_json["data"].get("dispatch_state").is_none());
+
+    for (internal_state, expected_state) in [
+        ("pending", "pending"),
+        ("dispatching", "pending"),
+        ("retry_pending", "pending"),
+        ("submitted", "submitted"),
+        ("failed", "failed"),
+        ("dispatch_unknown", "dispatch_unknown"),
+        ("cancelled", "cancelled"),
+    ] {
+        let state_target = fixture.target("user", "active", true).await;
+        let state_confirmation = fixture
+            .confirmation(&admin, &state_target, "send_password_recovery_email")
+            .await;
+        let state_proof = proof_input(&state_confirmation);
+        let state_operation = Uuid::parse_str(state_proof["proof_id"].as_str().unwrap()).unwrap();
+        let state_response = fixture
+            .request(
+                fixture.router.clone(),
+                Method::POST,
+                &format!("/admin/users/{}/password-recovery", state_target.id),
+                Some(&admin.token),
+                json!({
+                    "operation_id": state_operation,
+                    "expected_target": expected_target(&state_target),
+                    "proof": state_proof
+                }),
+            )
+            .await;
+        assert_eq!(state_response.status(), StatusCode::ACCEPTED);
+        let claim_id = Uuid::new_v4();
+        if internal_state == "cancelled" {
+            sqlx::query(
+                "UPDATE public.administrative_email_intents SET state='cancelled' \
+                 WHERE operation_id=$1 AND state='pending'",
+            )
+            .bind(state_operation)
+            .execute(&fixture.setup)
+            .await
+            .expect("transition acceptance to cancelled for C08 projection fixture");
+        } else if internal_state != "pending" {
+            sqlx::query(
+                "UPDATE public.administrative_email_intents SET state='dispatching',claim_id=$2 \
+                 WHERE operation_id=$1 AND state='pending'",
+            )
+            .bind(state_operation)
+            .bind(claim_id)
+            .execute(&fixture.setup)
+            .await
+            .expect("claim C08 projection fixture through lifecycle trigger");
+            if internal_state == "retry_pending" {
+                sqlx::query(
+                    "UPDATE public.administrative_email_intents SET state='retry_pending', \
+                     last_error_category='temporary_failure' WHERE operation_id=$1 AND claim_id=$2",
+                )
+                .bind(state_operation)
+                .bind(claim_id)
+                .execute(&fixture.setup)
+                .await
+                .expect("transition claimed fixture to retry_pending");
+            } else if internal_state != "dispatching" {
+                let error = if matches!(internal_state, "failed" | "dispatch_unknown") {
+                    Some("transport_unknown")
+                } else {
+                    None
+                };
+                sqlx::query(
+                    "UPDATE public.administrative_email_intents SET state=$3,last_error_category=$4 \
+                     WHERE operation_id=$1 AND claim_id=$2 AND state='dispatching'",
+                )
+                .bind(state_operation)
+                .bind(claim_id)
+                .bind(internal_state)
+                .bind(error)
+                .execute(&fixture.setup)
+                .await
+                .expect("complete C08 projection fixture through lifecycle trigger");
+            }
+        }
+        let lookup = fixture
+            .request(
+                fixture.router.clone(),
+                Method::GET,
+                &format!("/admin/operations/{state_operation}"),
+                Some(&admin.token),
+                json!({}),
+            )
+            .await;
+        assert_eq!(lookup.status(), StatusCode::OK, "internal {internal_state}");
+        let lookup = body_json(lookup).await;
+        assert_eq!(lookup["data"]["outcome"], "committed");
+        assert_eq!(lookup["data"]["dispatch_state"], expected_state);
+    }
+
+    let public_reset = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            "/auth/password-reset/request",
+            None,
+            json!({ "email": recovery_target.email }),
+        )
+        .await;
+    assert!(public_reset.status().is_success());
+    let token_count_after_public: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1")
+            .bind(recovery_target.id)
+            .fetch_one(&fixture.setup)
+            .await
+            .expect("check shared password-reset cycle");
+    assert_eq!(token_count_after_public, 1);
+    fixture.assert_no_smtp_connection().await;
+
+    let raced_target = fixture.target("user", "active", true).await;
+    let raced_confirmation = fixture
+        .confirmation(&admin, &raced_target, "send_password_recovery_email")
+        .await;
+    let raced_proof = proof_input(&raced_confirmation);
+    let raced_operation = Uuid::parse_str(raced_proof["proof_id"].as_str().unwrap()).unwrap();
+    let mut lock_tx = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin shared budget barrier");
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(raced_target.id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("hold target row lock for concurrent origins");
+    let lock_owner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("identify test-owned row-lock transaction");
+    let admin_router = fixture.router.clone();
+    let public_router = fixture.router.clone();
+    let admin_token = admin.token.clone();
+    let admin_path = format!("/admin/users/{}/password-recovery", raced_target.id);
+    let admin_body = json!({
+        "operation_id": raced_operation,
+        "expected_target": expected_target(&raced_target),
+        "proof": raced_proof
+    });
+    let public_email = raced_target.email.clone();
+    let admin_task = tokio::spawn(request_with_ip(
+        admin_router,
+        Method::POST,
+        admin_path,
+        Some(admin_token),
+        admin_body,
+        210,
+    ));
+    let admin_waiter_pid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let blocked: Vec<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() \
+                 AND $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(lock_owner_pid)
+            .fetch_all(&fixture.setup)
+            .await
+            .expect("observe administrative request at held user lock");
+            if let Some(pid) = blocked.first() {
+                break *pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("administrative request reached the shared row lock first");
+    let public_task = tokio::spawn(request_with_ip(
+        public_router,
+        Method::POST,
+        "/auth/password-reset/request".to_owned(),
+        None,
+        json!({"email": public_email}),
+        211,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname=current_database() AND pid<>pg_backend_pid() \
+                 AND ($1=ANY(pg_blocking_pids(pid)) OR $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(lock_owner_pid)
+            .bind(admin_waiter_pid)
+            .fetch_one(&fixture.setup)
+            .await
+            .expect("observe both HTTP requests at the held user lock");
+            if waiting >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both administrative and public paths reached the shared row lock");
+    lock_tx
+        .commit()
+        .await
+        .expect("release shared budget barrier");
+    let admin_response = admin_task.await.expect("join administrative request");
+    let public_response = public_task.await.expect("join public request");
+    assert_eq!(public_response.status(), StatusCode::OK);
+    assert_eq!(admin_response.status(), StatusCode::ACCEPTED);
+    let raced_counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.password_reset_delivery_reservations r \
+                 JOIN public.password_reset_tokens t ON t.id=r.token_id WHERE t.user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2)",
+    )
+    .bind(raced_target.id)
+    .bind(raced_operation)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read shared-origin budget result");
+    assert_eq!(raced_counts, (1, 1, 1));
+    fixture.assert_no_smtp_connection().await;
+
+    let verification_confirmation = fixture
+        .confirmation(&admin, &verification_target, "resend_email_verification")
+        .await;
+    let verification_proof = proof_input(&verification_confirmation);
+    let verification_id = verification_proof["proof_id"].as_str().unwrap().to_owned();
+    let unconsumed_lookup = fixture
+        .request(
+            fixture.router.clone(),
+            Method::GET,
+            &format!("/admin/operations/{verification_id}"),
+            Some(&admin.token),
+            json!({}),
+        )
+        .await;
+    assert_eq!(unconsumed_lookup.status(), StatusCode::OK);
+    let unconsumed_lookup = body_json(unconsumed_lookup).await;
+    assert_eq!(unconsumed_lookup["data"]["outcome"], "unknown");
+    assert!(unconsumed_lookup["data"].get("dispatch_state").is_none());
+    let wrong_action = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", verification_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": verification_id,
+                "expected_target": expected_target(&verification_target),
+                "proof": verification_proof.clone()
+            }),
+        )
+        .await;
+    assert_eq!(wrong_action.status(), StatusCode::FORBIDDEN);
+    let verification_unconsumed: bool = sqlx::query_scalar(
+        "SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(&verification_id).unwrap())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read proof after wrong-action binding denial");
+    assert!(verification_unconsumed);
+    let verification_response = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/email-verification", verification_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": verification_id,
+                "expected_target": expected_target(&verification_target),
+                "proof": verification_proof
+            }),
+        )
+        .await;
+    assert_eq!(verification_response.status(), StatusCode::ACCEPTED);
+    let verification_acceptance = body_json(verification_response).await;
+    assert_eq!(
+        verification_acceptance["data"]["operation_id"],
+        verification_id
+    );
+    assert_eq!(verification_acceptance["data"]["dispatch_state"], "pending");
+
+    // Target detail reports mail operations that match the target's current
+    // local-account and verification state
+    for (target, expected_actions) in [
+        (
+            &verification_target,
+            vec!["send_password_recovery_email", "resend_email_verification"],
+        ),
+        (&recovery_target, vec!["send_password_recovery_email"]),
+    ] {
+        let detail = fixture
+            .request(
+                fixture.router.clone(),
+                Method::GET,
+                &format!("/admin/users/{}", target.id),
+                Some(&admin.token),
+                json!({}),
+            )
+            .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail = body_json(detail).await;
+        let actions = detail["data"]["available_actions"]
+            .as_array()
+            .expect("target available actions");
+        let actions = actions
+            .iter()
+            .map(|action| action.as_str().expect("action name"))
+            .collect::<Vec<_>>();
+        for expected in expected_actions {
+            assert!(
+                actions.contains(&expected),
+                "missing action {expected}: {actions:?}"
+            );
+        }
+        if target.email_verified {
+            assert!(!actions.contains(&"resend_email_verification"));
+        }
+    }
+    let passwordless = fixture.target("user", "active", false).await;
+    sqlx::query("UPDATE public.users SET password_hash=NULL WHERE id=$1")
+        .bind(passwordless.id)
+        .execute(&fixture.setup)
+        .await
+        .expect("make isolated local account passwordless");
+    let inactive = fixture.target("user", "disabled", false).await;
+    for target in [&passwordless, &inactive] {
+        let detail = fixture
+            .request(
+                fixture.router.clone(),
+                Method::GET,
+                &format!("/admin/users/{}", target.id),
+                Some(&admin.token),
+                json!({}),
+            )
+            .await;
+        assert_eq!(detail.status(), StatusCode::OK);
+        let detail = body_json(detail).await;
+        let actions = detail["data"]["available_actions"]
+            .as_array()
+            .expect("ineligible target available actions");
+        assert!(!actions.iter().any(|action| {
+            matches!(
+                action.as_str(),
+                Some("send_password_recovery_email" | "resend_email_verification")
+            )
+        }));
+    }
+
+    // The public endpoint and administrative acceptance share token count
+    // cooldown, and generation even before the worker dispatches an email
+    let admin_pending_target = fixture.target("user", "active", false).await;
+    let admin_pending_proof = fixture
+        .confirmation(&admin, &admin_pending_target, "resend_email_verification")
+        .await;
+    let admin_pending_input = proof_input(&admin_pending_proof);
+    let admin_pending_id =
+        Uuid::parse_str(admin_pending_input["proof_id"].as_str().unwrap()).unwrap();
+    let admin_pending_acceptance = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!(
+                "/admin/users/{}/email-verification",
+                admin_pending_target.id
+            ),
+            Some(&admin.token),
+            json!({
+                "operation_id": admin_pending_id,
+                "expected_target": expected_target(&admin_pending_target),
+                "proof": admin_pending_input
+            }),
+        )
+        .await;
+    assert_eq!(admin_pending_acceptance.status(), StatusCode::ACCEPTED);
+    sqlx::query(
+        "UPDATE public.email_verification_tokens SET created_at=clock_timestamp()-INTERVAL '181 seconds' \
+         WHERE user_id=$1",
+    )
+    .bind(admin_pending_target.id)
+    .execute(&fixture.setup)
+    .await
+    .expect("age pending admin token outside generic cooldown");
+    let admin_pending_before: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+         (SELECT email_verification_generation FROM public.users WHERE id=$1), \
+         (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2)",
+    )
+    .bind(admin_pending_target.id)
+    .bind(admin_pending_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read pending administrative verification state");
+    let public_after_admin = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            "/auth/email-verification/send",
+            Some(&admin_pending_target.token),
+            json!({}),
+        )
+        .await;
+    assert_eq!(public_after_admin.status(), StatusCode::TOO_MANY_REQUESTS);
+    let public_after_admin_body = body_json(public_after_admin).await;
+    assert_eq!(public_after_admin_body["error"]["code"], "resend_cooldown");
+    let admin_pending_after: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+         (SELECT email_verification_generation FROM public.users WHERE id=$1), \
+         (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2)",
+    )
+    .bind(admin_pending_target.id)
+    .bind(admin_pending_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read verification state after public cooldown rejection");
+    assert_eq!(admin_pending_before, (1, 1, 1));
+    assert_eq!(admin_pending_after, admin_pending_before);
+    fixture.assert_no_smtp_connection().await;
+
+    // A real public send spends the shared budget and prevents a later
+    // administrative acceptance from consuming its proof
+    let public_first_target = fixture.target("user", "active", false).await;
+    let public_listener = fixture
+        .smtp_listener
+        .take()
+        .expect("take private receiver for public email send");
+    let public_task = tokio::spawn(request_with_ip(
+        fixture.router.clone(),
+        Method::POST,
+        "/auth/email-verification/send".to_owned(),
+        Some(public_first_target.token.clone()),
+        json!({}),
+        214,
+    ));
+    let (public_first_response, public_listener) =
+        tokio::join!(public_task, receive_one_public_smtp(public_listener));
+    let public_first_response = public_first_response.expect("join public email send");
+    assert_eq!(public_first_response.status(), StatusCode::OK);
+    fixture.smtp_listener = Some(public_listener);
+    let public_first_before: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+         (SELECT email_verification_generation FROM public.users WHERE id=$1)",
+    )
+    .bind(public_first_target.id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read public verification lifecycle");
+    let public_first_proof = fixture
+        .confirmation(&admin, &public_first_target, "resend_email_verification")
+        .await;
+    let public_first_proof = proof_input(&public_first_proof);
+    let public_first_id =
+        Uuid::parse_str(public_first_proof["proof_id"].as_str().unwrap()).unwrap();
+    let admin_after_public = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/email-verification", public_first_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": public_first_id,
+                "expected_target": expected_target(&public_first_target),
+                "proof": public_first_proof
+            }),
+        )
+        .await;
+    assert_eq!(admin_after_public.status(), StatusCode::TOO_MANY_REQUESTS);
+    let admin_after_public_body = body_json(admin_after_public).await;
+    assert_eq!(
+        admin_after_public_body["error"]["code"],
+        "ADMIN_RATE_LIMITED"
+    );
+    let public_first_after: (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+         (SELECT email_verification_generation FROM public.users WHERE id=$1), \
+         (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+         (SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$2)",
+    )
+    .bind(public_first_target.id)
+    .bind(public_first_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read administrative rejection after public send");
+    assert_eq!(public_first_before, (1, 1));
+    assert_eq!(public_first_after, (1, 1, 0, true));
+    fixture.assert_no_smtp_connection().await;
+
+    // Force admin-first shared-lock ordering, so the public request sees the
+    // accepted administrative token and cannot advance the lifecycle again
+    let raced_verification_target = fixture.target("user", "active", false).await;
+    let raced_verification_confirmation = fixture
+        .confirmation(
+            &admin,
+            &raced_verification_target,
+            "resend_email_verification",
+        )
+        .await;
+    let raced_verification_proof = proof_input(&raced_verification_confirmation);
+    let raced_verification_operation =
+        Uuid::parse_str(raced_verification_proof["proof_id"].as_str().unwrap()).unwrap();
+    let mut verification_lock_tx = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin public/admin verification lock barrier");
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(raced_verification_target.id)
+        .fetch_one(&mut *verification_lock_tx)
+        .await
+        .expect("hold user lock for public/admin verification requests");
+    let verification_lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *verification_lock_tx)
+        .await
+        .expect("identify verification lock holder");
+    let admin_request = tokio::spawn(request_with_ip(
+        fixture.router.clone(),
+        Method::POST,
+        format!(
+            "/admin/users/{}/email-verification",
+            raced_verification_target.id
+        ),
+        Some(admin.token.clone()),
+        json!({
+            "operation_id": raced_verification_operation,
+            "expected_target": expected_target(&raced_verification_target),
+            "proof": raced_verification_proof
+        }),
+        215,
+    ));
+    let admin_waiter_pid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let blocked: Vec<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() \
+                 AND $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(verification_lock_pid)
+            .fetch_all(&fixture.setup)
+            .await
+            .expect("observe admin verification at shared target lock");
+            if let Some(pid) = blocked.first() {
+                break *pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("admin verification request reached the shared lock first");
+    let public_request = tokio::spawn(request_with_ip(
+        fixture.router.clone(),
+        Method::POST,
+        "/auth/email-verification/send".to_owned(),
+        Some(raced_verification_target.token.clone()),
+        json!({}),
+        216,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() \
+                 AND pid<>pg_backend_pid() AND ($1=ANY(pg_blocking_pids(pid)) \
+                 OR $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(verification_lock_pid)
+            .bind(admin_waiter_pid)
+            .fetch_one(&fixture.setup)
+            .await
+            .expect("observe both verification HTTP requests at lock barrier");
+            if waiting >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both verification paths reached the shared lock");
+    verification_lock_tx
+        .commit()
+        .await
+        .expect("release public/admin verification lock barrier");
+    let admin_race_response = admin_request
+        .await
+        .expect("join admin verification request");
+    let public_race_response = public_request
+        .await
+        .expect("join public verification request");
+    assert_eq!(admin_race_response.status(), StatusCode::ACCEPTED);
+    assert_eq!(public_race_response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let public_race_body = body_json(public_race_response).await;
+    assert_eq!(public_race_body["error"]["code"], "resend_cooldown");
+    let raced_verification_state: (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+         (SELECT email_verification_generation FROM public.users WHERE id=$1), \
+         (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+         (SELECT consumed_at IS NOT NULL FROM public.administrative_action_proofs WHERE id=$2)",
+    )
+    .bind(raced_verification_target.id)
+    .bind(raced_verification_operation)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read final shared verification lifecycle");
+    assert_eq!(raced_verification_state, (1, 1, 1, true));
+    fixture.assert_no_smtp_connection().await;
+
+    let mut disabled_config = fixture.state.config.clone();
+    disabled_config.email_provider = "disabled".into();
+    let disabled_state = AppState::new(
+        disabled_config,
+        fixture.runtime.clone(),
+        None,
+        reqwest::Client::new(),
+        DynEmailSender::Disabled,
+    );
+    let disabled_router = build_app(disabled_state);
+    let disabled_support = fixture.actor("support").await;
+    for available_actor in [&owner, &admin, &disabled_support] {
+        let context = fixture
+            .request(
+                disabled_router.clone(),
+                Method::GET,
+                "/admin/context",
+                Some(&available_actor.token),
+                json!({}),
+            )
+            .await;
+        assert_eq!(context.status(), StatusCode::OK);
+        let context = body_json(context).await;
+        let operations = context["data"]["available_operations"]
+            .as_array()
+            .expect("context operations array");
+        assert!(!operations.iter().any(|item| {
+            matches!(
+                item.as_str(),
+                Some("send_password_recovery_email" | "resend_email_verification")
+            )
+        }));
+    }
+    for (disabled_actor, target_role) in [
+        (&owner, "admin"),
+        (&admin, "user"),
+        (&disabled_support, "user"),
+    ] {
+        for action in ["send_password_recovery_email", "resend_email_verification"] {
+            let (status, verified) = if action == "send_password_recovery_email" {
+                ("active", true)
+            } else {
+                ("active", false)
+            };
+            let target = fixture.target(target_role, status, verified).await;
+            let before = email_effect_counts(&fixture.setup).await;
+            let unavailable = fixture
+                .request(
+                    disabled_router.clone(),
+                    Method::POST,
+                    "/admin/confirmations",
+                    Some(&disabled_actor.token),
+                    json!({
+                        "action": action,
+                        "target_user_id": target.id,
+                        "expected_target": expected_target(&target),
+                        "password": PASSWORD,
+                        "totp_code": fixture.totp_code(disabled_actor),
+                        "parameters": {}
+                    }),
+                )
+                .await;
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(email_effect_counts(&fixture.setup).await, before);
+        }
+    }
+    let disabled_user = fixture.actor("user").await;
+    let before = email_effect_counts(&fixture.setup).await;
+    let forbidden_user = fixture
+        .request(
+            disabled_router,
+            Method::POST,
+            "/admin/confirmations",
+            Some(&disabled_user.token),
+            json!({
+                "action": "send_password_recovery_email",
+                "target_user_id": disabled_user.id,
+                "expected_target": expected_target(&disabled_user),
+                "password": PASSWORD,
+                "totp_code": fixture.totp_code(&disabled_user),
+                "parameters": {}
+            }),
+        )
+        .await;
+    assert_eq!(forbidden_user.status(), StatusCode::FORBIDDEN);
+    assert_eq!(email_effect_counts(&fixture.setup).await, before);
+
+    install_audit_failure(&fixture.setup).await;
+    let rollback_target = fixture.target("user", "active", true).await;
+    let rollback_confirmation = fixture
+        .confirmation(&admin, &rollback_target, "send_password_recovery_email")
+        .await;
+    let rollback_proof = proof_input(&rollback_confirmation);
+    let rollback_id = rollback_proof["proof_id"].as_str().unwrap().to_owned();
+    let before_rollback: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2)",
+    )
+    .bind(rollback_target.id)
+    .bind(Uuid::parse_str(&rollback_id).unwrap())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read pre-fault transaction state");
+    let failed = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", rollback_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": rollback_id,
+                "expected_target": expected_target(&rollback_target),
+                "proof": rollback_proof
+            }),
+        )
+        .await;
+    assert_ne!(failed.status(), StatusCode::ACCEPTED);
+    remove_audit_failure(&fixture.setup).await;
+    let after_rollback: (i64, i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.password_reset_delivery_reservations WHERE user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+                (SELECT count(*) FROM public.administrative_audit_events WHERE correlation_id=$2 \
+                 AND action='password_recovery_requested'), \
+                (SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$2)",
+    )
+    .bind(rollback_target.id)
+    .bind(Uuid::parse_str(&rollback_id).unwrap())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read post-fault transaction state");
+    assert_eq!(before_rollback, (0, 0));
+    assert_eq!(after_rollback, (0, 0, 0, 0, true));
+    fixture.assert_no_smtp_connection().await;
+
+    for failure_point in ["token", "intent"] {
+        let failed_target = fixture.target("user", "active", true).await;
+        let confirmation = fixture
+            .confirmation(&admin, &failed_target, "send_password_recovery_email")
+            .await;
+        let proof = proof_input(&confirmation);
+        let operation_id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+        install_insert_failure(&fixture.setup, failure_point).await;
+        let response = fixture
+            .request(
+                fixture.router.clone(),
+                Method::POST,
+                &format!("/admin/users/{}/password-recovery", failed_target.id),
+                Some(&admin.token),
+                json!({
+                    "operation_id": operation_id,
+                    "expected_target": expected_target(&failed_target),
+                    "proof": proof
+                }),
+            )
+            .await;
+        assert_ne!(response.status(), StatusCode::ACCEPTED);
+        remove_insert_failure(&fixture.setup, failure_point).await;
+        let effects: (i64, i64, i64, i64, i64, bool) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                    (SELECT count(*) FROM public.password_reset_delivery_reservations WHERE user_id=$1), \
+                    (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+                    (SELECT count(*) FROM public.administrative_audit_events WHERE correlation_id=$2 \
+                     AND action='password_recovery_requested'), \
+                    (SELECT count(*) FROM public.email_verification_tokens WHERE user_id=$1), \
+                    (SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$2)",
+        )
+        .bind(failed_target.id)
+        .bind(operation_id)
+        .fetch_one(&fixture.setup)
+        .await
+        .expect("read token/intent insert fault rollback");
+        assert_eq!(effects, (0, 0, 0, 0, 0, true), "fault at {failure_point}");
+        fixture.assert_no_smtp_connection().await;
+    }
+
+    let expired_target = fixture.target("user", "active", true).await;
+    let expired_confirmation = fixture
+        .confirmation(&admin, &expired_target, "send_password_recovery_email")
+        .await;
+    let expired_proof = proof_input(&expired_confirmation);
+    let expired_id = Uuid::parse_str(expired_proof["proof_id"].as_str().unwrap()).unwrap();
+    sqlx::query(
+        "WITH t AS (SELECT clock_timestamp()-INTERVAL '1 second' AS expiry) \
+         UPDATE public.administrative_action_proofs \
+         SET expires_at=t.expiry, confirmed_at=t.expiry-INTERVAL '5 minutes', \
+             primary_verified_at=t.expiry-INTERVAL '5 minutes', \
+             totp_verified_at=t.expiry-INTERVAL '5 minutes' FROM t WHERE id=$1",
+    )
+    .bind(expired_id)
+    .execute(&fixture.setup)
+    .await
+    .expect("expire isolated one-time proof");
+    let expired_result = fixture
+        .request(
+            fixture.router.clone(),
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", expired_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": expired_id,
+                "expected_target": expected_target(&expired_target),
+                "proof": expired_proof
+            }),
+        )
+        .await;
+    assert_eq!(expired_result.status(), StatusCode::GONE);
+    let expired_effects: (i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+                (SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$2)",
+    )
+    .bind(expired_target.id)
+    .bind(expired_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read expired proof effects");
+    assert_eq!(expired_effects, (0, 0, true));
+}
+
+fn expected_target(actor: &Actor) -> Value {
+    json!({
+        "assigned_role": actor.role,
+        "status": actor.status,
+        "email_verified": actor.email_verified,
+        "email": actor.email
+    })
+}
+
+fn proof_input(confirmation: &Value) -> Value {
+    json!({
+        "proof_id": confirmation["data"]["proof_id"],
+        "proof_secret": confirmation["data"]["proof_secret"]
+    })
+}
+
+async fn insert_actor(pool: &PgPool, role: &str, password_hash: &str, encrypted: &str) -> Actor {
+    insert_actor_state(pool, role, "active", true, password_hash, encrypted).await
+}
+
+async fn insert_actor_state(
+    pool: &PgPool,
+    role: &str,
+    status: &str,
+    verified: bool,
+    password_hash: &str,
+    encrypted: &str,
+) -> Actor {
+    let id = Uuid::new_v4();
+    let email = format!("{id}@example.test");
+    sqlx::query(
+        "INSERT INTO public.users \
+         (id,email,role,status,email_verified_at,password_hash,totp_enabled_at,totp_secret_encrypted) \
+         VALUES ($1,$2,$3,$4,CASE WHEN $5 THEN clock_timestamp() ELSE NULL END,$6, \
+                 clock_timestamp() - INTERVAL '10 seconds',$7)",
+    )
+    .bind(id)
+    .bind(&email)
+    .bind(role)
+    .bind(status)
+    .bind(verified)
+    .bind(password_hash)
+    .bind(encrypted)
+    .execute(pool)
+    .await
+    .expect("insert synthetic RBAC account");
+    let session_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.sessions \
+         (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at, \
+          second_factor_type,second_factor_verified_at,administrative_security_epoch) \
+         SELECT $1,id,clock_timestamp() + INTERVAL '1 hour','password', \
+                clock_timestamp() - INTERVAL '2 seconds','totp', \
+                clock_timestamp() - INTERVAL '1 second',administrative_security_epoch \
+         FROM public.users WHERE id=$2",
+    )
+    .bind(session_id)
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("insert synthetic assured session");
+    let token = encode_access_token(JWT_SECRET, id, session_id, 3_600)
+        .expect("sign synthetic bearer token");
+    Actor {
+        id,
+        session_id,
+        token,
+        email,
+        role: role.to_owned(),
+        status: status.to_owned(),
+        email_verified: verified,
+    }
+}
+
+async fn create_second_session(setup: &PgPool, actor: &Actor) -> Actor {
+    let session_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.sessions \
+         (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at, \
+          second_factor_type,second_factor_verified_at,administrative_security_epoch) \
+         SELECT $1,id,clock_timestamp()+INTERVAL '1 hour','password', \
+                clock_timestamp()-INTERVAL '2 seconds','totp', \
+                clock_timestamp()-INTERVAL '1 second',administrative_security_epoch \
+         FROM public.users WHERE id=$2",
+    )
+    .bind(session_id)
+    .bind(actor.id)
+    .execute(setup)
+    .await
+    .expect("insert second synthetic assured session");
+    Actor {
+        session_id,
+        token: encode_access_token(JWT_SECRET, actor.id, session_id, 3_600)
+            .expect("sign second synthetic bearer token"),
+        ..actor.clone()
+    }
+}
+
+async fn email_effect_counts(setup: &PgPool) -> (i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.administrative_email_intents), \
+                (SELECT count(*) FROM public.password_reset_tokens), \
+                (SELECT count(*) FROM public.email_verification_tokens), \
+                (SELECT count(*) FROM public.administrative_audit_events \
+                 WHERE action IN ('password_recovery_requested','email_verification_requested') \
+                   AND outcome='success')",
+    )
+    .fetch_one(setup)
+    .await
+    .expect("read isolated mail effects")
+}
+
+async fn body_json(response: axum::response::Response) -> Value {
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read isolated HTTP response");
+    serde_json::from_slice(&bytes).expect("decode isolated JSON response")
+}
+
+async fn request_with_ip(
+    router: Router,
+    method: Method,
+    path: String,
+    token: Option<String>,
+    body: Value,
+    client_host: u8,
+) -> axum::response::Response {
+    let mut builder = Request::builder().method(method.clone()).uri(path);
+    let request_body = if method == Method::GET {
+        Body::empty()
+    } else {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(body.to_string())
+    };
+    let mut request = builder
+        .body(request_body)
+        .expect("build concurrent HTTP request");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((
+            [127, 0, 0, client_host],
+            41_006,
+        ))));
+    if let Some(token) = token {
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}")
+                .parse()
+                .expect("valid bearer header"),
+        );
+    }
+    router
+        .oneshot(request)
+        .await
+        .expect("run concurrent API router")
+}
+
+async fn receive_one_smtp(listener: tokio::net::TcpListener) -> tokio::net::TcpListener {
+    receive_smtp(listener, true).await
+}
+
+async fn receive_one_public_smtp(listener: tokio::net::TcpListener) -> tokio::net::TcpListener {
+    receive_smtp(listener, false).await
+}
+
+async fn receive_smtp(
+    listener: tokio::net::TcpListener,
+    require_message_id: bool,
+) -> tokio::net::TcpListener {
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("worker connects to private SMTP receiver")
+        .expect("accept private SMTP connection");
+    let mut reader = BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(b"220 private S04 receiver\r\n")
+        .await
+        .expect("greet private SMTP worker");
+    let mut saw_message_id = false;
+    let mut accepted_data_count = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                .await
+                .expect("read SMTP command within bound")
+                .expect("read SMTP command"),
+            0,
+            "SMTP worker closed before QUIT"
+        );
+        let command = line.to_ascii_uppercase();
+        if command.starts_with("EHLO ") {
+            reader
+                .get_mut()
+                .write_all(b"250 private S04 receiver\r\n")
+                .await
+                .expect("answer SMTP EHLO");
+        } else if command.starts_with("MAIL FROM:") || command.starts_with("RCPT TO:") {
+            reader
+                .get_mut()
+                .write_all(b"250 accepted\r\n")
+                .await
+                .expect("accept synthetic SMTP envelope");
+        } else if command == "DATA\r\n" {
+            reader
+                .get_mut()
+                .write_all(b"354 continue\r\n")
+                .await
+                .expect("accept SMTP DATA command");
+            loop {
+                let mut data_line = String::new();
+                assert_ne!(
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        reader.read_line(&mut data_line),
+                    )
+                    .await
+                    .expect("read SMTP data within bound")
+                    .expect("read SMTP data line"),
+                    0,
+                    "SMTP worker closed before DATA terminator"
+                );
+                if data_line == ".\r\n" {
+                    break;
+                }
+                if data_line.to_ascii_lowercase().starts_with("message-id:") {
+                    saw_message_id = true;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"250 queued\r\n")
+                .await
+                .expect("acknowledge complete private SMTP DATA");
+            accepted_data_count += 1;
+        } else if command == "QUIT\r\n" {
+            reader
+                .get_mut()
+                .write_all(b"221 closing\r\n")
+                .await
+                .expect("close private SMTP session");
+            break;
+        } else {
+            panic!("unexpected private SMTP protocol command");
+        }
+    }
+    assert_eq!(
+        accepted_data_count, 1,
+        "one complete message per SMTP connection"
+    );
+    assert!(
+        !require_message_id || saw_message_id,
+        "message carries stable administrative Message-ID"
+    );
+    drop(reader);
+    listener
+}
+
+async fn install_audit_failure(setup: &PgPool) {
+    sqlx::query(
+        "CREATE FUNCTION public.s04_reject_required_email_audit() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ BEGIN \
+           IF NEW.action = 'password_recovery_requested' THEN \
+             RAISE EXCEPTION 'isolated S04 required audit fault'; \
+           END IF; \
+           RETURN NEW; \
+         END $$",
+    )
+    .execute(setup)
+    .await
+    .expect("install isolated required-audit failure");
+    sqlx::query(
+        "CREATE TRIGGER s04_reject_required_email_audit \
+         BEFORE INSERT ON public.administrative_audit_events \
+         FOR EACH ROW EXECUTE FUNCTION public.s04_reject_required_email_audit()",
+    )
+    .execute(setup)
+    .await
+    .expect("attach isolated required-audit failure");
+}
+
+async fn remove_audit_failure(setup: &PgPool) {
+    sqlx::query(
+        "DROP TRIGGER s04_reject_required_email_audit ON public.administrative_audit_events",
+    )
+    .execute(setup)
+    .await
+    .expect("remove isolated required-audit failure");
+    sqlx::query("DROP FUNCTION public.s04_reject_required_email_audit()")
+        .execute(setup)
+        .await
+        .expect("remove isolated required-audit function");
+}
+
+async fn install_insert_failure(setup: &PgPool, point: &str) {
+    let (table, trigger) = match point {
+        "token" => ("password_reset_tokens", "s04_reject_reset_token"),
+        "intent" => ("administrative_email_intents", "s04_reject_email_intent"),
+        _ => panic!("unsupported isolated failure point"),
+    };
+    let function = format!("{trigger}_fn");
+    sqlx::query(&format!(
+        "CREATE FUNCTION public.{function}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'isolated S04 {point} insert fault'; END $$"
+    ))
+    .execute(setup)
+    .await
+    .expect("install isolated insert failure function");
+    sqlx::query(&format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON public.{table} \
+         FOR EACH ROW EXECUTE FUNCTION public.{function}()"
+    ))
+    .execute(setup)
+    .await
+    .expect("install isolated insert failure trigger");
+}
+
+async fn remove_insert_failure(setup: &PgPool, point: &str) {
+    let (table, trigger) = match point {
+        "token" => ("password_reset_tokens", "s04_reject_reset_token"),
+        "intent" => ("administrative_email_intents", "s04_reject_email_intent"),
+        _ => panic!("unsupported isolated failure point"),
+    };
+    let function = format!("{trigger}_fn");
+    sqlx::query(&format!("DROP TRIGGER {trigger} ON public.{table}"))
+        .execute(setup)
+        .await
+        .expect("remove isolated insert failure trigger");
+    sqlx::query(&format!("DROP FUNCTION public.{function}()"))
+        .execute(setup)
+        .await
+        .expect("remove isolated insert failure function");
+}

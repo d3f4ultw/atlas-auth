@@ -1,3 +1,7 @@
+#[path = "email_effect.rs"]
+mod email_effect;
+pub(crate) use email_effect::execute_email;
+
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -742,6 +746,9 @@ trait GuardedEffect: sealed::Sealed {
 }
 
 enum RequiredAudit {
+    Email {
+        recovery: bool,
+    },
     S03 {
         action: &'static str,
         before_status: Option<String>,
@@ -768,6 +775,9 @@ async fn append_required_audit(
     audit: RequiredAudit,
 ) -> GuardedResult<Uuid> {
     match audit {
+        RequiredAudit::Email { recovery } => crate::modules::administrative_audit::repository::insert_guarded_email_raw(&mut guard.transaction, guard.actor_id, guard.actor_session_id, guard.target_id, guard.scope.actor_role, guard.proof_id, recovery).await.map_err(|error| {
+            if error.as_database_error().is_some_and(|db| db.code().as_deref()==Some("23505") && db.constraint()==Some("administrative_audit_events_pkey")) { GuardedError::OperationConflict } else { GuardedError::Database(error) }
+        }),
         RequiredAudit::S03 { action, before_status, after_status, target_session_id } => {
             use crate::modules::administrative_audit::repository::{AdministrativeAction, GuardedAccountSessionAudit, insert_guarded_account_session_raw};
             let action = match action {

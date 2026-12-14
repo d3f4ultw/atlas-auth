@@ -173,8 +173,8 @@ dotenv automatically; the subshells below export its configuration explicitly.
 )
 ```
 
-The fresh API database must record 29 successful `_sqlx_migrations` entries,
-ending at `20261211000001`. Web records six versions, `000` through `005`, in
+The fresh API database must record 30 successful `_sqlx_migrations` entries,
+ending at `20261214000001`. Web records six versions, `000` through `005`, in
 `web_schema_migrations`. Verify those counts through the corresponding
 migration connections before starting the services. Application tables start
 empty, including `owner_assignment`.
@@ -183,7 +183,11 @@ empty, including `owner_assignment`.
 
 Reconnect as the new cluster administrator with the earlier `psql` command and
 run these grants after the migrations. They preserve the migration-defined
-restricted administrative proof/function privileges.
+restricted administrative proof/function privileges. The S04 migration grants
+`administrative_email_intents` SELECT/INSERT and only the required UPDATE
+columns; keep it outside the ordinary table grant list below. Administrative
+mail operations require the configured SMTP sender; the log provider does not
+submit administrative mail.
 
 ```sql
 \connect atlas_auth_local
@@ -210,7 +214,7 @@ unconfigured; ordinary installation does not provision a privileged account.
 ## Preflight the private provisioner
 
 Keep the provisioner offline during ordinary development setup. Before any
-authorized provisioning use, after the 29 canonical API migrations and runtime
+authorized provisioning use, after the 30 canonical API migrations and runtime
 grants are complete, run the read-only checks below as the authorized API
 migrator selecting `atlas_auth_owner`. Repeat them after role or ACL
 maintenance. Keep trusted role and privilege administration quiescent while

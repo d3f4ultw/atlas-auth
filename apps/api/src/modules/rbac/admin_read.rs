@@ -219,7 +219,7 @@ fn capabilities(role: EffectiveRole) -> Vec<dto::AdminCapability> {
         .collect()
 }
 
-fn available_operations(role: EffectiveRole) -> Vec<dto::AdminOperation> {
+fn available_operations(state: &AppState, role: EffectiveRole) -> Vec<dto::AdminOperation> {
     use super::operation::SensitiveOperation as Op;
     let mut operations = Vec::new();
     if role == EffectiveRole::Owner
@@ -227,7 +227,7 @@ fn available_operations(role: EffectiveRole) -> Vec<dto::AdminOperation> {
             previous_role: AssignedRole::User,
             new_role: AssignedRole::Admin,
         })
-        .production_available()
+        .configured_available(state)
     {
         operations.push(dto::AdminOperation::ChangeRole);
     }
@@ -255,7 +255,23 @@ fn available_operations(role: EffectiveRole) -> Vec<dto::AdminOperation> {
             dto::AdminOperation::RevokeSession,
         ),
     ] {
-        if operation.production_available() && policy::allows_permission(role, permission) {
+        if operation.configured_available(state) && policy::allows_permission(role, permission) {
+            operations.push(action);
+        }
+    }
+    for (operation, permission, action) in [
+        (
+            Op::SendPasswordRecoveryEmail,
+            Permission::SendPasswordRecoveryEmail,
+            dto::AdminOperation::SendPasswordRecoveryEmail,
+        ),
+        (
+            Op::ResendEmailVerification,
+            Permission::ResendEmailVerification,
+            dto::AdminOperation::ResendEmailVerification,
+        ),
+    ] {
+        if operation.configured_available(state) && policy::allows_permission(role, permission) {
             operations.push(action);
         }
     }
@@ -287,7 +303,7 @@ pub(crate) async fn context(
         account_eligible: true,
         session_assurance: "local_password_totp_current_epoch",
         capabilities: capabilities(scope.role),
-        available_operations: available_operations(scope.role),
+        available_operations: available_operations(state, scope.role),
     };
     scope.finish(result).await
 }
@@ -362,7 +378,8 @@ pub(crate) async fn user_detail(
             previous_role: item.assigned_role,
             new_role,
         };
-        operation.production_available() && operation.allows(scope.actor_id, scope.role, &target)
+        operation.configured_available(state)
+            && operation.allows(scope.actor_id, scope.role, &target)
     }) {
         available_actions.push(dto::AdminOperation::ChangeRole);
     }
@@ -380,7 +397,24 @@ pub(crate) async fn user_detail(
             dto::AdminOperation::RevokeSession,
         ),
     ] {
-        if operation.production_available() && operation.allows(scope.actor_id, scope.role, &target)
+        if operation.configured_available(state)
+            && operation.allows(scope.actor_id, scope.role, &target)
+        {
+            available_actions.push(action);
+        }
+    }
+    for (operation, action) in [
+        (
+            Op::SendPasswordRecoveryEmail,
+            dto::AdminOperation::SendPasswordRecoveryEmail,
+        ),
+        (
+            Op::ResendEmailVerification,
+            dto::AdminOperation::ResendEmailVerification,
+        ),
+    ] {
+        if operation.configured_available(state)
+            && operation.allows(scope.actor_id, scope.role, &target)
         {
             available_actions.push(action);
         }
@@ -607,6 +641,8 @@ fn audit_item(row: AuditRow) -> Result<dto::AuditView, AdminError> {
         "sessions_revoked" => dto::AuditAction::SessionsRevoked,
         "administrative_recovery_dispatched" => dto::AuditAction::AdministrativeRecoveryDispatched,
         "email_verification_dispatched" => dto::AuditAction::EmailVerificationDispatched,
+        "password_recovery_requested" => dto::AuditAction::PasswordRecoveryRequested,
+        "email_verification_requested" => dto::AuditAction::EmailVerificationRequested,
         _ => return Err(AdminError::Internal),
     };
     let reason = match row.reason.as_str() {
@@ -723,6 +759,8 @@ pub(crate) async fn operation_status(
     #[derive(sqlx::FromRow)]
     struct Binding {
         parameters_digest: Vec<u8>,
+        intent_kind: Option<String>,
+        intent_state: Option<String>,
         action: String,
         audit_action: String,
         before_role: Option<AssignedRole>,
@@ -734,9 +772,10 @@ pub(crate) async fn operation_status(
         after_session_state: Option<String>,
     }
     let binding = sqlx::query_as::<_, Binding>(
-        "SELECT p.parameters_digest, p.action, e.action AS audit_action, e.before_role, e.after_role, \
+        "SELECT i.kind AS intent_kind, i.state AS intent_state, p.parameters_digest, p.action, e.action AS audit_action, e.before_role, e.after_role, \
          e.before_status, e.after_status, e.target_session_id, e.before_session_state, e.after_session_state \
          FROM public.administrative_action_proofs p JOIN public.administrative_audit_events e ON e.event_id = p.id \
+         LEFT JOIN public.administrative_email_intents i ON i.operation_id=p.id AND i.target_user_id=p.target_user_id \
          WHERE p.id = $1 AND p.actor_user_id = $2 AND p.actor_session_id = $3 AND p.consumed_at IS NOT NULL \
          AND e.request_id = p.id AND e.correlation_id = p.id AND e.actor_kind = 'user' \
          AND e.actor_user_id = p.actor_user_id AND e.actor_session_id = p.actor_session_id \
@@ -744,8 +783,19 @@ pub(crate) async fn operation_status(
     ).bind(operation_id).bind(scope.actor_id).bind(scope.session_id)
         .fetch_optional(&mut *scope.transaction).await.map_err(database_error)?;
     use super::operation::SensitiveOperation as Op;
+    let mut dispatch_state = None;
     let committed = binding.is_some_and(|b| {
         let operation = match (b.action.as_str(), b.audit_action.as_str()) {
+            ("send_password_recovery_email", "password_recovery_requested")
+                if b.intent_kind.as_deref() == Some("password_recovery") =>
+            {
+                Some(Op::SendPasswordRecoveryEmail)
+            }
+            ("resend_email_verification", "email_verification_requested")
+                if b.intent_kind.as_deref() == Some("email_verification") =>
+            {
+                Some(Op::ResendEmailVerification)
+            }
             ("change_role", "role_changed") => match (b.before_role, b.after_role) {
                 (Some(previous_role), Some(new_role)) => Some(Op::ChangeRole {
                     previous_role,
@@ -780,11 +830,31 @@ pub(crate) async fn operation_status(
             }
             _ => None,
         };
-        operation.is_some_and(|op| b.parameters_digest == op.parameters_digest())
+        let valid = operation.is_some_and(|op| b.parameters_digest == op.parameters_digest());
+        if valid
+            && matches!(
+                operation,
+                Some(Op::SendPasswordRecoveryEmail | Op::ResendEmailVerification)
+            )
+        {
+            dispatch_state = match b.intent_state.as_deref() {
+                Some("pending" | "dispatching" | "retry_pending") => {
+                    Some(dto::DispatchState::Pending)
+                }
+                Some("submitted") => Some(dto::DispatchState::Submitted),
+                Some("failed") => Some(dto::DispatchState::Failed),
+                Some("dispatch_unknown") => Some(dto::DispatchState::DispatchUnknown),
+                Some("cancelled") => Some(dto::DispatchState::Cancelled),
+                _ => None,
+            };
+            return dispatch_state.is_some();
+        }
+        valid
     });
     scope
         .finish(dto::OperationResult {
             operation_id,
+            dispatch_state,
             outcome: if committed {
                 dto::OperationOutcome::Committed
             } else {

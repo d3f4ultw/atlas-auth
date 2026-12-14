@@ -1,9 +1,9 @@
 //! Integration coverage for password-reset cooldown and rolling-window policy.
 //!
-//! These tests use the real Axum router and PostgreSQL.  They return early when
-//! `DATABASE_URL` is unset or cannot be reached, matching the API integration
-//! test convention.  Time-sensitive fixtures are backdated with SQL intervals;
-//! no test waits for a cooldown to elapse.
+//! These tests use the real Axum router and PostgreSQL
+//! Explicit isolated execution requires validated PostgreSQL 19 identities
+//! Optional execution returns early when DATABASE_URL is unavailable
+//! Time-sensitive fixtures use SQL intervals rather than waiting for cooldowns
 // allow: SIZE_OK — this user-mandated single integration target owns the complete
 // real-router/PostgreSQL cooldown QA matrix; splitting it would violate the
 // explicit two-file deliverable constraint.
@@ -49,6 +49,11 @@ fn database_url() -> Option<String> {
 }
 
 async fn try_pool() -> Option<PgPool> {
+    if std::env::var("AUTH_CLOSURE_ISOLATED").as_deref() == Ok("1") {
+        let pools = validated_isolated_pools().await;
+        pools.setup.close().await;
+        return Some(pools.runtime);
+    }
     let url = database_url()?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
