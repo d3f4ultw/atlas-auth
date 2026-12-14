@@ -1127,7 +1127,7 @@ async fn expect_rejected(transaction: &mut Transaction<'_, Postgres>, statement:
 }
 
 #[tokio::test]
-async fn administrative_routes_remain_absent() {
+async fn future_administrative_routes_remain_absent() {
     let config = AppConfig {
         jwt_access_secret: JWT_SECRET.into(),
         email_provider: "disabled".into(),
@@ -1147,11 +1147,15 @@ async fn administrative_routes_remain_absent() {
     );
     for path in [
         "/admin",
-        "/admin/users",
         "/admin/roles",
         "/admin/sessions",
-        "/admin/audit",
         "/admin/confirm-access",
+        "/admin/users/11111111-1111-4111-8111-111111111111/suspend",
+        "/admin/users/11111111-1111-4111-8111-111111111111/disable",
+        "/admin/users/11111111-1111-4111-8111-111111111111/reactivate",
+        "/admin/users/11111111-1111-4111-8111-111111111111/manageable-sessions",
+        "/admin/users/11111111-1111-4111-8111-111111111111/password-recovery",
+        "/admin/users/11111111-1111-4111-8111-111111111111/email-verification",
     ] {
         for method in [Method::GET, Method::POST] {
             let mut request = Request::builder()
@@ -4366,10 +4370,15 @@ async fn race_actor_authority_change(fixture: &Fixture, change: ActorAuthorityCh
     gate.commit()
         .await
         .expect("commit isolated actor-authority change");
-    assert!(matches!(
-        request.await.expect("join actor-authority race"),
-        Err(AppError::Forbidden(_))
-    ));
+    let result = request.await.expect("join actor-authority race");
+    match change {
+        ActorAuthorityChange::Demotion => assert!(matches!(result, Err(AppError::Forbidden(_)))),
+        ActorAuthorityChange::SessionRevocation
+        | ActorAuthorityChange::Suspension
+        | ActorAuthorityChange::Disablement => {
+            assert!(matches!(result, Err(AppError::Authentication(_))))
+        }
+    }
 
     let (expected_role, expected_status, expected_revoked) = match change {
         ActorAuthorityChange::Demotion => ("user", "active", false),
@@ -5060,8 +5069,11 @@ async fn run_temporal_expiry_case(
         TemporalExpiry::None => {
             result.expect("live evidence must authorize after the lock wait");
         }
-        TemporalExpiry::Proof | TemporalExpiry::ActorSession => {
+        TemporalExpiry::Proof => {
             assert!(matches!(result, Err(AppError::Forbidden(_))));
+        }
+        TemporalExpiry::ActorSession => {
+            assert!(matches!(result, Err(AppError::Authentication(_))));
         }
     }
     assert_eq!(
@@ -5548,7 +5560,7 @@ async fn guarded_races_recheck_committed_authority_and_database_expiry() {
         .expect("commit isolated session revocation");
     assert!(matches!(
         revoked.await.expect("join session race"),
-        Err(AppError::Forbidden(_))
+        Err(AppError::Authentication(_))
     ));
     assert_eq!(
         state_of(&fixture.setup, revoke_target, revoke_proof.id()).await,

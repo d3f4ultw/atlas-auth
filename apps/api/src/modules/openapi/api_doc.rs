@@ -21,9 +21,12 @@ use utoipa::{Modify, OpenApi};
         (name = "email-verification", description = "Email verification flow"),
         (name = "security-events", description = "Security audit log"),
         (name = "health", description = "Health check endpoints"),
-        (name = "admin", description = "Administrative read endpoints"),
+        (name = "admin", description = "Administrative endpoints"),
     ),
     paths(
+        crate::modules::rbac::admin_http::confirmation_handler,
+        crate::modules::rbac::admin_http::change_role_handler,
+        crate::modules::rbac::admin_http::operation_handler,
         crate::modules::rbac::admin_http::context_handler,
         crate::modules::rbac::admin_http::users_handler,
         crate::modules::rbac::admin_http::user_handler,
@@ -87,6 +90,24 @@ use utoipa::{Modify, OpenApi};
     ),
     components(
         schemas(
+            crate::modules::rbac::admin_http::ExpectedTargetInput,
+            crate::modules::rbac::admin_http::RoleParameters,
+            crate::modules::rbac::admin_http::EmptyParameters,
+            crate::modules::rbac::admin_http::SessionParameters,
+            crate::modules::rbac::admin_http::ChangeRoleAction,
+            crate::modules::rbac::admin_http::RevokeSessionAction,
+            crate::modules::rbac::admin_http::UnsupportedEmptyAction,
+            crate::modules::rbac::admin_http::RoleConfirmationInput,
+            crate::modules::rbac::admin_http::SessionConfirmationInput,
+            crate::modules::rbac::admin_http::EmptyConfirmationInput,
+            crate::modules::rbac::admin_http::ConfirmationInput,
+            crate::modules::rbac::admin_http::ProofInput,
+            crate::modules::rbac::admin_http::RoleChangeInput,
+            crate::modules::rbac::admin_http::ConfirmationResult,
+            crate::modules::rbac::admin_http::OperationOutcome,
+            crate::modules::rbac::admin_http::OperationResult,
+            crate::modules::rbac::admin_http::ConfirmationResponse,
+            crate::modules::rbac::admin_http::OperationResponse,
             crate::modules::rbac::admin_http::AdminSessionAssurance,
             crate::modules::rbac::admin_http::AdminSuccessStatus,
             crate::modules::rbac::admin_http::AdminFailureStatus,
@@ -293,6 +314,9 @@ mod tests {
 
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
+            "POST /admin/confirmations",
+            "PATCH /admin/users/{user_id}/role",
+            "GET /admin/operations/{operation_id}",
             "GET /admin/context",
             "GET /admin/users",
             "GET /admin/users/{user_id}",

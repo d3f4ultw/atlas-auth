@@ -383,10 +383,12 @@ async fn s01_http_role_scope_contracts_and_minimization() {
         }
     }
     for path in [
-        "/admin/confirmations",
-        "/admin/operations/{operation_id}",
-        "/admin/users/{user_id}/role",
         "/admin/users/{user_id}/manageable-sessions",
+        "/admin/users/{user_id}/suspend",
+        "/admin/users/{user_id}/disable",
+        "/admin/users/{user_id}/reactivate",
+        "/admin/users/{user_id}/password-recovery",
+        "/admin/users/{user_id}/email-verification",
     ] {
         assert!(
             schema["paths"].get(path).is_none(),
@@ -395,8 +397,8 @@ async fn s01_http_role_scope_contracts_and_minimization() {
     }
     assert_eq!(
         schema["components"]["schemas"]["AdminContext"]["properties"]["available_operations"]
-            ["maxItems"],
-        0
+            ["type"],
+        "array"
     );
     assert_eq!(
         schema["components"]["securitySchemes"]["bearer_auth"]["scheme"],
@@ -407,8 +409,8 @@ async fn s01_http_role_scope_contracts_and_minimization() {
             &schema["components"]["schemas"]["AdminUserDetail"],
             "available_actions"
         )
-        .unwrap()["maxItems"],
-        0
+        .unwrap()["type"],
+        "array"
     );
     exact_keys(
         &schema["components"]["schemas"]["SessionView"]["properties"],
@@ -453,12 +455,7 @@ async fn s01_http_role_scope_contracts_and_minimization() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(body["error"]["code"], "ADMIN_INVALID_REQUEST");
-    for path in [
-        "/admin/confirmations",
-        "/admin/operations/00000000-0000-0000-0000-000000000001",
-        "/admin/users/00000000-0000-0000-0000-000000000001/role",
-        "/admin/users/00000000-0000-0000-0000-000000000001/manageable-sessions",
-    ] {
+    for path in ["/admin/users/00000000-0000-0000-0000-000000000001/manageable-sessions"] {
         let mut request = Request::builder()
             .method("GET")
             .uri(path)
@@ -474,8 +471,6 @@ async fn s01_http_role_scope_contracts_and_minimization() {
         assert_eq!(response.headers()["cache-control"], "private, no-store");
     }
     for (method, path) in [
-        ("POST", "/admin/confirmations"),
-        ("PATCH", "/admin/users/00000000-0000-0000-0000-000000000001/role"),
         ("POST", "/admin/users/00000000-0000-0000-0000-000000000001/suspend"),
         ("POST", "/admin/users/00000000-0000-0000-0000-000000000001/disable"),
         ("POST", "/admin/users/00000000-0000-0000-0000-000000000001/reactivate"),
@@ -553,7 +548,12 @@ async fn s01_http_role_scope_contracts_and_minimization() {
             data["session_assurance"],
             "local_password_totp_current_epoch"
         );
-        assert_eq!(data["available_operations"], serde_json::json!([]));
+        let expected_operations = if effective == "owner" {
+            serde_json::json!(["change_role"])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(data["available_operations"], expected_operations);
         let mut expected = vec![
             "access_administrative_panel",
             "list_users",
@@ -3882,4 +3882,1434 @@ async fn s01_lifecycle_return_to_pool_deadline_retains_permit_until_sqlx_cleanup
     })
     .await
     .expect("bounded return-to-pool cleanup scenario exceeded its deadline");
+}
+
+fn s02_app(runtime: &PgPool) -> Router {
+    let config = AppConfig {
+        jwt_access_secret: JWT_SECRET.into(),
+        totp_encryption_key: KEY.into(),
+        email_provider: "disabled".into(),
+        google_oauth_enabled: false,
+        turnstile_enabled: false,
+        openapi_enabled: true,
+        ..AppConfig::default()
+    };
+    build_app(AppState::new(
+        config,
+        runtime.clone(),
+        None,
+        reqwest::Client::new(),
+        DynEmailSender::Disabled,
+    ))
+}
+
+async fn s02_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"));
+    let payload = match body {
+        Some(value) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&value).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let mut req = builder.body(payload).unwrap();
+    req.extensions_mut().insert(ConnectInfo(test_addr()));
+    let response = app.clone().oneshot(req).await.expect("router request");
+    let status = response.status();
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("JSON response"),
+    )
+}
+
+async fn s02_raw_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: String,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(test_addr()));
+    let response = app.clone().oneshot(request).await.expect("router request");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("JSON response"),
+    )
+}
+
+fn s02_expected(target: Uuid, role: &str) -> Value {
+    serde_json::json!({"assigned_role": role, "status": "active", "email_verified": true, "email": format!("{target}@example.test")})
+}
+
+fn s02_confirmation(target: Uuid, role: &str, next: &str, code: &str) -> Value {
+    serde_json::json!({"action":"change_role", "target_user_id":target, "expected_target":s02_expected(target, role), "password":PASSWORD, "totp_code":code, "parameters":{"previous_role":role, "new_role":next}})
+}
+
+fn s02_mutation(target: Uuid, role: &str, next: &str, proof: &Value, operation: Uuid) -> Value {
+    serde_json::json!({"operation_id":operation, "expected_target":s02_expected(target,role), "proof":{"proof_id":proof["proof_id"], "proof_secret":proof["proof_secret"]}, "previous_role":role, "new_role":next})
+}
+
+async fn s02_confirm(
+    app: &Router,
+    owner: &Actor,
+    target: Uuid,
+    role: &str,
+    next: &str,
+    code: &str,
+) -> Value {
+    let (status, result) = s02_request(
+        app,
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(s02_confirmation(target, role, next, code)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "confirmation status");
+    let proof = result.get("data").expect("confirmation data");
+    assert!(proof["proof_id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .is_some());
+    assert!(proof["proof_secret"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(proof["expires_at"].is_string());
+    proof.clone()
+}
+
+async fn s02_proof_state(pool: &PgPool, proof: &Value) -> (bool, bool) {
+    let id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+    sqlx::query_as("SELECT consumed_at IS NOT NULL, expires_at <= confirmed_at + interval '5 minutes' FROM public.administrative_action_proofs WHERE id=$1")
+        .bind(id).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn s02_http_confirmation_roles_proof_and_status() {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("isolated setup and runtime required");
+    let major: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::integer / 10000")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(major, 19);
+    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM public.owner_assignment")
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(existing, 0, "test requires a fresh disposable database");
+    let secret = totp_rs::Secret::default().to_bytes().unwrap();
+    let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+    let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+    let password_hash = crypto::hash_password(PASSWORD).unwrap();
+    let owner = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let event: Uuid = sqlx::query_scalar("INSERT INTO public.administrative_audit_events (actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id) VALUES ('private_provisioner',$1,'owner_provisioned','success','owner_provisioning','user','owner',$2) RETURNING event_id")
+        .bind(owner.id).bind(Uuid::new_v4()).fetch_one(&pools.setup).await.unwrap();
+    sqlx::query("INSERT INTO public.owner_assignment (user_id,audit_event_id) VALUES ($1,$2)")
+        .bind(owner.id)
+        .bind(event)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let admin = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+    let support = actor(&pools.setup, "support", &encrypted, &password_hash).await;
+    let user = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let other_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let app = s02_app(&pools.runtime);
+    // Reject positional, duplicate and unknown fields without creating a proof or effect
+    let count_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    let confirmation = s02_confirmation(target.id, "user", "admin", &code);
+    let mut expected_array = confirmation.clone();
+    expected_array["expected_target"] = serde_json::json!([
+        "user",
+        "active",
+        true,
+        format!("{}@example.test", target.id)
+    ]);
+    let mut parameters_array = confirmation.clone();
+    parameters_array["parameters"] = serde_json::json!(["user", "admin"]);
+    let mut unknown_nested = confirmation.clone();
+    unknown_nested["expected_target"]["unexpected"] = Value::Bool(true);
+    let encoded = serde_json::to_string(&confirmation).unwrap();
+    let duplicate = format!("{{\"action\":\"change_role\",{}", &encoded[1..]);
+    let duplicate_nested = encoded.replacen(
+        "\"previous_role\":\"user\"",
+        "\"previous_role\":\"user\",\"previous_role\":\"user\"",
+        1,
+    );
+    assert_ne!(duplicate_nested, encoded);
+    for body in [
+        serde_json::json!([
+            confirmation["action"],
+            confirmation["target_user_id"],
+            confirmation["expected_target"],
+            confirmation["password"],
+            confirmation["totp_code"],
+            confirmation["parameters"]
+        ])
+        .to_string(),
+        expected_array.to_string(),
+        parameters_array.to_string(),
+        unknown_nested.to_string(),
+        duplicate,
+        duplicate_nested,
+    ] {
+        let (status, failure) =
+            s02_raw_request(&app, "POST", "/admin/confirmations", &owner.token, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let dummy_id = Uuid::new_v4();
+    let dummy_proof = serde_json::json!({"proof_id":dummy_id,"proof_secret":"invalid-synthetic"});
+    let mutation = s02_mutation(target.id, "user", "admin", &dummy_proof, dummy_id);
+    let mut proof_array = mutation.clone();
+    proof_array["proof"] = serde_json::json!([dummy_id, "invalid-synthetic"]);
+    let mut expected_array = mutation.clone();
+    expected_array["expected_target"] = serde_json::json!([
+        "user",
+        "active",
+        true,
+        format!("{}@example.test", target.id)
+    ]);
+    let mut unknown_proof = mutation.clone();
+    unknown_proof["proof"]["unexpected"] = Value::Bool(true);
+    let encoded = serde_json::to_string(&mutation).unwrap();
+    let duplicate = format!("{{\"new_role\":\"admin\",{}", &encoded[1..]);
+    for body in [
+        serde_json::json!([
+            mutation["operation_id"],
+            mutation["expected_target"],
+            mutation["proof"],
+            mutation["previous_role"],
+            mutation["new_role"]
+        ])
+        .to_string(),
+        proof_array.to_string(),
+        expected_array.to_string(),
+        unknown_proof.to_string(),
+        duplicate,
+    ] {
+        let (status, failure) = s02_raw_request(
+            &app,
+            "PATCH",
+            &format!("/admin/users/{}/role", target.id),
+            &owner.token,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(count_before, count_after);
+    let unchanged: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, "user");
+
+    // An unauthorized actor is rejected while a separate connection holds the target row
+    let mut target_gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(target.id)
+        .execute(&mut *target_gate)
+        .await
+        .unwrap();
+    let (status, unauthorized) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &user.token,
+            Some(s02_confirmation(target.id, "user", "admin", &code)),
+        ),
+    )
+    .await
+    .expect("unauthorized request must not wait for target lock");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(unauthorized["error"]["code"], "ADMIN_FORBIDDEN");
+    target_gate.rollback().await.unwrap();
+
+    // Rejections before password verification do not spend the Owner password-attempt budget
+    let stale_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let mut stale_request = s02_confirmation(stale_target.id, "user", "admin", &code);
+    stale_request["expected_target"]["email"] = Value::String("stale-s02@example.test".into());
+    for _ in 0..6 {
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(stale_request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(failure["error"]["code"], "ADMIN_STATE_CONFLICT");
+    }
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let _valid_after_stale =
+        s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
+    let revoked_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,revoked_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour',clock_timestamp(),'password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2").bind(revoked_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let revoked_token = encode_access_token(JWT_SECRET, owner.id, revoked_session, 3600).unwrap();
+    for _ in 0..6 {
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &revoked_token,
+            Some(s02_confirmation(stale_target.id, "user", "admin", &code)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(failure["error"]["code"], "SESSION_REVOKED");
+    }
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let _valid_after_revoked =
+        s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
+
+    for actor in [&admin, &support, &user] {
+        let (status, _) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &actor.token,
+            Some(s02_confirmation(target.id, "user", "admin", &code)),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::OK,
+            "non-owner must not receive role proof"
+        );
+    }
+    let mut bad = s02_confirmation(target.id, "user", "admin", &code);
+    bad["password"] = Value::String("incorrect synthetic password".into());
+    let (status, _) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(bad),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut bad = s02_confirmation(target.id, "user", "admin", &code);
+    bad["action"] = Value::String("suspend_account".into());
+    bad["parameters"] = serde_json::json!({});
+    let proofs_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    for field in ["target_user_id", "password", "totp_code"] {
+        let mut malformed = bad.clone();
+        malformed[field] = match field {
+            "target_user_id" => serde_json::json!(Uuid::nil()),
+            "password" => Value::String("x".repeat(1025)),
+            _ => Value::String("not-totp".into()),
+        };
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(malformed),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let (status, _) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(bad.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        "invalid.jwt",
+        Some(bad.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let expired = encode_access_token(JWT_SECRET, owner.id, owner.session, -600).unwrap();
+    let (status, _) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &expired,
+        Some(bad.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) =
+        s02_request(&app, "POST", "/admin/confirmations", &user.token, Some(bad)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let proofs_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(proofs_after, proofs_before);
+    let (status, context) = s02_request(&app, "GET", "/admin/context", &owner.token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(context["data"]["available_operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "change_role"));
+    let (status, detail) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/users/{}", target.id),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail["data"]["available_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "change_role"));
+
+    let unassured_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '1 hour')").bind(unassured_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let unassured_token =
+        encode_access_token(JWT_SECRET, owner.id, unassured_session, 3600).unwrap();
+    let (status, failure) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &unassured_token,
+        Some(s02_confirmation(target.id, "user", "admin", &code)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(failure["error"]["code"], "ADMIN_ASSURANCE_REQUIRED");
+    let invalid_code = if code == "000000" { "111111" } else { "000000" };
+    let (status, failure) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(s02_confirmation(target.id, "user", "admin", invalid_code)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(failure["error"]["code"], "ADMIN_CONFIRMATION_FAILED");
+    let (status, _, _) = request(&app, "/auth/me", Some(&owner.token)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "failed factor preserves ordinary session"
+    );
+    for (id, role, next) in [
+        (owner.id, "user", "admin"),
+        (target.id, "user", "user"),
+        (Uuid::new_v4(), "user", "admin"),
+    ] {
+        let isolated_app = s02_app(&pools.runtime);
+        let (status, _) = s02_request(
+            &isolated_app,
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(s02_confirmation(id, role, next, &code)),
+        )
+        .await;
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "forbidden target or no-op has no proof"
+        );
+    }
+    let ineligible = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    sqlx::query("UPDATE public.users SET email_verified_at=NULL WHERE id=$1")
+        .bind(ineligible.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let mut ineligible_request = s02_confirmation(ineligible.id, "user", "admin", &code);
+    ineligible_request["expected_target"]["email_verified"] = Value::Bool(false);
+    let (status, _) = s02_request(
+        &s02_app(&pools.runtime),
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(ineligible_request),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unverified user cannot be promoted"
+    );
+    let unchanged: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(ineligible.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, "user");
+
+    // Inactive and passwordless Google targets cannot receive privileged roles
+    for google_only in [false, true] {
+        let denied_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+        let mut input = s02_confirmation(denied_target.id, "user", "admin", &code);
+        if google_only {
+            sqlx::query("DELETE FROM public.sessions WHERE user_id=$1")
+                .bind(denied_target.id)
+                .execute(&pools.setup)
+                .await
+                .unwrap();
+            let local_history: i64 = sqlx::query_scalar("SELECT count(*) FROM public.sessions WHERE user_id=$1 AND primary_authentication_method='password'").bind(denied_target.id).fetch_one(&pools.setup).await.unwrap();
+            assert_eq!(
+                local_history, 0,
+                "Google-only fixture has no historical local session"
+            );
+            sqlx::query("UPDATE public.users SET password_hash=NULL WHERE id=$1")
+                .bind(denied_target.id)
+                .execute(&pools.setup)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO public.oauth_accounts(user_id,provider,provider_account_id,provider_email,provider_email_verified) VALUES($1,'google',$2,$3,true)").bind(denied_target.id).bind(Uuid::new_v4().to_string()).bind(format!("{}@example.test",denied_target.id)).execute(&pools.setup).await.unwrap();
+        } else {
+            sqlx::query("UPDATE public.users SET status='disabled' WHERE id=$1")
+                .bind(denied_target.id)
+                .execute(&pools.setup)
+                .await
+                .unwrap();
+            input["expected_target"]["status"] = Value::String("disabled".into());
+        }
+        let (status, failure) = s02_request(
+            &s02_app(&pools.runtime),
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(input),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(failure["error"]["code"], "ADMIN_TARGET_INELIGIBLE");
+        let state: (String, i64, i64) = sqlx::query_as("SELECT role,(SELECT count(*) FROM public.administrative_action_proofs WHERE target_user_id=$1),(SELECT count(*) FROM public.administrative_audit_events WHERE target_user_id=$1) FROM public.users WHERE id=$1").bind(denied_target.id).fetch_one(&pools.setup).await.unwrap();
+        assert_eq!(state, ("user".into(), 0, 0));
+    }
+    // An inactive privileged target remains eligible for the accepted ordinary-role demotion
+    let inactive_admin = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+    sqlx::query("UPDATE public.users SET status='disabled' WHERE id=$1")
+        .bind(inactive_admin.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let demotion_app = s02_app(&pools.runtime);
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let mut input = s02_confirmation(inactive_admin.id, "admin", "user", &code);
+    input["expected_target"]["status"] = Value::String("disabled".into());
+    let (status, confirmed) = s02_request(
+        &demotion_app,
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let demotion_id = Uuid::parse_str(confirmed["data"]["proof_id"].as_str().unwrap()).unwrap();
+    let mut input = s02_mutation(
+        inactive_admin.id,
+        "admin",
+        "user",
+        &confirmed["data"],
+        demotion_id,
+    );
+    input["expected_target"]["status"] = Value::String("disabled".into());
+    let (status, result) = s02_request(
+        &demotion_app,
+        "PATCH",
+        &format!("/admin/users/{}/role", inactive_admin.id),
+        &owner.token,
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["outcome"], "committed");
+    let state: (String, String, bool, i64) = sqlx::query_as("SELECT u.role,u.status,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3 AND before_role='admin' AND after_role='user') FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2").bind(inactive_admin.id).bind(Uuid::parse_str(confirmed["data"]["proof_id"].as_str().unwrap()).unwrap()).bind(demotion_id).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(state, ("user".into(), "disabled".into(), true, 1));
+
+    let mixed = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    sqlx::query("INSERT INTO public.oauth_accounts (user_id,provider,provider_account_id,provider_email,provider_email_verified,created_at) VALUES ($1,'google',$2,$3,true,clock_timestamp()-interval '1 day')").bind(mixed.id).bind(Uuid::new_v4().to_string()).bind("mixed-s02@example.test").execute(&pools.setup).await.unwrap();
+    let (status, _) = s02_request(
+        &s02_app(&pools.runtime),
+        "POST",
+        "/admin/confirmations",
+        &owner.token,
+        Some(s02_confirmation(mixed.id, "user", "admin", &code)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "ambiguous mixed-origin user cannot be promoted"
+    );
+    let unchanged: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(mixed.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, "user");
+    sqlx::query("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE id=$1")
+        .bind(target.session)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let online: i64=sqlx::query_scalar("SELECT count(*) FROM public.sessions WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>clock_timestamp()").bind(target.id).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(online, 0, "historical target has no live session");
+    let app = s02_app(&pools.runtime);
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let proof = s02_confirm(&app, &owner, target.id, "user", "admin", &code).await;
+    let proof_id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+    // A historical unbound event cannot serve as a receipt for this new proof contract
+    let legacy_operation = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.administrative_audit_events(event_id,actor_kind,actor_user_id,actor_session_id,target_user_id,actor_effective_role,action,outcome,reason,before_role,after_role,correlation_id) VALUES($1,'user',$2,$3,$4,'owner','role_changed','success','role_assignment','user','admin',$5)").bind(legacy_operation).bind(owner.id).bind(owner.session).bind(target.id).bind(Uuid::new_v4()).execute(&pools.setup).await.unwrap();
+    let (status, legacy_receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{legacy_operation}"),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy_receipt["data"]["outcome"], "unknown");
+    let (effective_expiry, primary_earlier): (chrono::DateTime<chrono::Utc>,bool)=sqlx::query_as("SELECT LEAST(primary_verified_at+interval '5 minutes',totp_verified_at+interval '5 minutes',expires_at), primary_verified_at < totp_verified_at FROM public.administrative_action_proofs WHERE id=$1").bind(proof_id).fetch_one(&pools.setup).await.unwrap();
+    assert!(
+        primary_earlier,
+        "password verification timestamp precedes TOTP evidence"
+    );
+    let advertised = chrono::DateTime::parse_from_rfc3339(proof["expires_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        advertised, effective_expiry,
+        "advertised proof deadline matches effective database evidence"
+    );
+    assert_eq!(s02_proof_state(&pools.setup, &proof).await, (false, true));
+    let op = proof_id;
+    let changed = s02_mutation(target.id, "user", "admin", &proof, op);
+    // A different operation identifier is invalid and cannot consume the proof or create an event
+    let mismatched_id = Uuid::new_v4();
+    let mismatched = s02_mutation(target.id, "user", "admin", &proof, mismatched_id);
+    let (status, failure) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(mismatched),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    let unchanged: (String,bool,i64)=sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2").bind(target.id).bind(proof_id).bind(mismatched_id).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(unchanged, ("user".into(), false, 0));
+    // C07 independently rejects every ordinary non-Owner role with no protected effect
+    for denied_actor in [&admin, &support, &user] {
+        let denied_operation = op;
+        let mut denied_body = changed.clone();
+        denied_body["operation_id"] = serde_json::json!(denied_operation);
+        let (status, denied) = s02_request(
+            &app,
+            "PATCH",
+            &format!("/admin/users/{}/role", target.id),
+            &denied_actor.token,
+            Some(denied_body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["error"]["code"], "ADMIN_FORBIDDEN");
+        let protected: (String, bool, i64) = sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2")
+            .bind(target.id).bind(Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap()).bind(denied_operation).fetch_one(&pools.setup).await.unwrap();
+        assert_eq!(protected, ("user".into(), false, 0));
+    }
+    let stale_operation = op;
+    let mut stale_visible = changed.clone();
+    stale_visible["operation_id"] = serde_json::json!(stale_operation);
+    stale_visible["expected_target"]["email"] = Value::String("stale@example.test".into());
+    let (status, stale) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(stale_visible),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["error"]["code"], "ADMIN_STATE_CONFLICT");
+    let protected: (String, bool, i64) = sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2")
+        .bind(target.id).bind(Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap()).bind(stale_operation).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(protected, ("user".into(), false, 0));
+    let mut bad_secret = changed.clone();
+    bad_secret["proof"]["proof_secret"] = Value::String("not-the-proof-secret".into());
+    let (status, bad_response) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(bad_secret),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(bad_response["error"]["code"], "ADMIN_PROOF_INVALID");
+    assert!(!s02_proof_state(&pools.setup, &proof).await.0);
+    let mut wrong = changed.clone();
+    wrong["new_role"] = Value::String("support".into());
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(wrong),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &proof).await.0);
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", other_target.id),
+        &owner.token,
+        Some(changed.clone()),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!s02_proof_state(&pools.setup, &proof).await.0);
+    let (status, result) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(changed.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "role change status");
+    assert_eq!(result["data"]["operation_id"], op.to_string());
+    assert_eq!(result["data"]["outcome"], "committed");
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "admin");
+    assert!(s02_proof_state(&pools.setup, &proof).await.0);
+    let audit: (i64,bool) = sqlx::query_as("SELECT count(*), coalesce(bool_and(actor_user_id=$2 AND actor_session_id=$3 AND target_user_id=$4 AND actor_effective_role='owner' AND action='role_changed' AND outcome='success' AND before_role='user' AND after_role='admin'),false) FROM public.administrative_audit_events WHERE event_id=$1").bind(op).bind(owner.id).bind(owner.session).bind(target.id).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(audit, (1, true));
+    let (status, own) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{op}"),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own["data"]["outcome"], "committed");
+    let (status, missing) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{}", Uuid::new_v4()),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["data"]["outcome"], "unknown");
+    let (status, foreign) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{op}"),
+        &admin.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(foreign["data"]["outcome"], "unknown");
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(changed),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "consumed proof replay");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(op)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    // A new proof with an existing event ID cannot consume the proof or change the role
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let demotion = s02_confirm(&app, &owner, target.id, "admin", "user", &code).await;
+    let (status, conflict) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(s02_mutation(target.id, "admin", "user", &demotion, op)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(conflict["error"]["code"], "ADMIN_INVALID_REQUEST");
+    assert!(!s02_proof_state(&pools.setup, &demotion).await.0);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "admin");
+    let new_op = Uuid::parse_str(demotion["proof_id"].as_str().unwrap()).unwrap();
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(s02_mutation(target.id, "admin", "user", &demotion, new_op)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(s02_proof_state(&pools.setup, &demotion).await.0);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+
+    // A second live session of the same actor cannot use or reconcile the first session's proof or operation
+    let second_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour','password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2").bind(second_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let second_token = encode_access_token(JWT_SECRET, owner.id, second_session, 3600).unwrap();
+    let (status, foreign_session) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{op}"),
+        &second_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(foreign_session["data"]["outcome"], "unknown");
+
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let race_proof = s02_confirm(&app, &owner, other_target.id, "user", "support", &code).await;
+    let race_id_one = Uuid::parse_str(race_proof["proof_id"].as_str().unwrap()).unwrap();
+    let race_id_two = race_id_one;
+    let path = format!("/admin/users/{}/role", other_target.id);
+    let (status, foreign_proof) = s02_request(
+        &app,
+        "PATCH",
+        &path,
+        &second_token,
+        Some(s02_mutation(
+            other_target.id,
+            "user",
+            "support",
+            &race_proof,
+            race_id_one,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(foreign_proof["error"]["code"], "ADMIN_PROOF_INVALID");
+    assert!(!s02_proof_state(&pools.setup, &race_proof).await.0);
+    let mut gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(other_target.id)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let app_one = app.clone();
+    let app_two = app.clone();
+    let path_one = path.clone();
+    let path_two = path.clone();
+    let token_one = owner.token.clone();
+    let token_two = owner.token.clone();
+    let first_body = s02_mutation(other_target.id, "user", "support", &race_proof, race_id_one);
+    let second_body = s02_mutation(other_target.id, "user", "support", &race_proof, race_id_two);
+    let first = tokio::spawn(async move {
+        s02_request(&app_one, "PATCH", &path_one, &token_one, Some(first_body)).await
+    });
+    let second = tokio::spawn(async move {
+        s02_request(&app_two, "PATCH", &path_two, &token_two, Some(second_body)).await
+    });
+    let runtime_name = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2),async {
+        loop {
+            let (waiting,direct): (i64,i64)=sqlx::query_as("SELECT count(*) FILTER (WHERE cardinality(pg_catalog.pg_blocking_pids(pid)) > 0), count(*) FILTER (WHERE $2=ANY(pg_catalog.pg_blocking_pids(pid))) FROM pg_catalog.pg_stat_activity WHERE usename=$1").bind(&runtime_name).bind(gate_pid).fetch_one(&pools.setup).await.unwrap();
+            if waiting>=2 && direct>=1 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("both contenders must reach their controlled lock waits");
+    gate.rollback().await.unwrap();
+    let (first, second) = tokio::join!(first, second);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(
+        usize::from(first.0 == StatusCode::OK) + usize::from(second.0 == StatusCode::OK),
+        1,
+        "one proof consumer commits"
+    );
+    assert!(s02_proof_state(&pools.setup, &race_proof).await.0);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(other_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "support");
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id = ANY($1)",
+    )
+    .bind(&[race_id_one, race_id_two][..])
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    // Exercise remaining ordinary-role edges against the real guarded endpoint
+    for (before, after) in [
+        ("support", "admin"),
+        ("admin", "support"),
+        ("support", "user"),
+    ] {
+        let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap();
+        let role_proof = s02_confirm(&app, &owner, other_target.id, before, after, &code).await;
+        let operation = Uuid::parse_str(role_proof["proof_id"].as_str().unwrap()).unwrap();
+        let (status, _) = s02_request(
+            &app,
+            "PATCH",
+            &format!("/admin/users/{}/role", other_target.id),
+            &owner.token,
+            Some(s02_mutation(
+                other_target.id,
+                before,
+                after,
+                &role_proof,
+                operation,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "ordinary role edge");
+        let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+            .bind(other_target.id)
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+        assert_eq!(role, after);
+        assert!(s02_proof_state(&pools.setup, &role_proof).await.0);
+        let count: i64=sqlx::query_scalar("SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1 AND outcome='success' AND before_role=$2 AND after_role=$3").bind(operation).bind(before).bind(after).fetch_one(&pools.setup).await.unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // Expiry while waiting on the target row cannot commit a role, proof, or audit
+    let expiry_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let expiry_proof = s02_confirm(&app, &owner, expiry_target.id, "user", "support", &code).await;
+    let expiry_id = Uuid::parse_str(expiry_proof["proof_id"].as_str().unwrap()).unwrap();
+    let mut expiry_gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(expiry_target.id)
+        .execute(&mut *expiry_gate)
+        .await
+        .unwrap();
+    let expiry_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *expiry_gate)
+        .await
+        .unwrap();
+    let expiry_operation = expiry_id;
+    let expiry_body = s02_mutation(
+        expiry_target.id,
+        "user",
+        "support",
+        &expiry_proof,
+        expiry_operation,
+    );
+    let expiry_path = format!("/admin/users/{}/role", expiry_target.id);
+    let expiry_app = app.clone();
+    let expiry_token = owner.token.clone();
+    let pending = tokio::spawn(async move {
+        s02_request(
+            &expiry_app,
+            "PATCH",
+            &expiry_path,
+            &expiry_token,
+            Some(expiry_body),
+        )
+        .await
+    });
+    wait_for_blocker(&pools.setup, expiry_pid).await;
+    sqlx::query("WITH t AS (SELECT clock_timestamp() + interval '700 milliseconds' AS expiry) UPDATE public.administrative_action_proofs SET expires_at=t.expiry, confirmed_at=t.expiry-interval '5 minutes', primary_verified_at=t.expiry-interval '5 minutes', totp_verified_at=t.expiry-interval '5 minutes' FROM t WHERE id=$1").bind(expiry_id).execute(&pools.setup).await.unwrap();
+    let live_while_blocked: bool = sqlx::query_scalar("SELECT expires_at > clock_timestamp() FROM public.administrative_action_proofs WHERE id=$1").bind(expiry_id).fetch_one(&pools.setup).await.unwrap();
+    assert!(
+        live_while_blocked,
+        "proof is live after entering the controlled lock wait"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let expired: bool = sqlx::query_scalar("SELECT expires_at <= clock_timestamp() FROM public.administrative_action_proofs WHERE id=$1").bind(expiry_id).fetch_one(&pools.setup).await.unwrap();
+            if expired { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("database time reaches proof expiry while target lock remains held");
+    expiry_gate.rollback().await.unwrap();
+    let (status, expired) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(expired["error"]["code"], "ADMIN_PROOF_EXPIRED");
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(expiry_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &expiry_proof).await.0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(expiry_operation)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+
+    // Required audit and effect failures leave the role, proof, and success audit untouched
+    let fault_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let fault_proof = s02_confirm(&app, &owner, fault_target.id, "user", "admin", &code).await;
+    let failed_op = Uuid::parse_str(fault_proof["proof_id"].as_str().unwrap()).unwrap();
+    let audit_fault=format!("CREATE FUNCTION public.s02_fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_id = '{failed_op}'::uuid THEN RAISE EXCEPTION 'isolated audit fault'; END IF; RETURN NEW; END $$; CREATE TRIGGER s02_fail_audit BEFORE INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.s02_fail_audit();");
+    sqlx::raw_sql(&audit_fault)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let fault_path = format!("/admin/users/{}/role", fault_target.id);
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &fault_path,
+        &owner.token,
+        Some(s02_mutation(
+            fault_target.id,
+            "user",
+            "admin",
+            &fault_proof,
+            failed_op,
+        )),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(fault_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &fault_proof).await.0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(failed_op)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    sqlx::raw_sql("DROP TRIGGER s02_fail_audit ON public.administrative_audit_events; DROP FUNCTION public.s02_fail_audit();").execute(&pools.setup).await.unwrap();
+    let effect_fault=format!("CREATE FUNCTION public.s02_fail_effect() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id = '{}'::uuid AND NEW.role <> OLD.role THEN RAISE EXCEPTION 'isolated effect fault'; END IF; RETURN NEW; END $$; CREATE TRIGGER s02_fail_effect BEFORE UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.s02_fail_effect();",fault_target.id);
+    sqlx::raw_sql(&effect_fault)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let effect_op = failed_op;
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &fault_path,
+        &owner.token,
+        Some(s02_mutation(
+            fault_target.id,
+            "user",
+            "admin",
+            &fault_proof,
+            effect_op,
+        )),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(fault_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &fault_proof).await.0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(effect_op)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    sqlx::raw_sql(
+        "DROP TRIGGER s02_fail_effect ON public.users; DROP FUNCTION public.s02_fail_effect();",
+    )
+    .execute(&pools.setup)
+    .await
+    .unwrap();
+
+    // A target's hidden security epoch is bound even when visible expected fields are unchanged
+    let stale_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let stale_proof = s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
+    sqlx::query("UPDATE public.users SET administrative_security_epoch=administrative_security_epoch+1 WHERE id=$1").bind(stale_target.id).execute(&pools.setup).await.unwrap();
+    let stale_op = Uuid::parse_str(stale_proof["proof_id"].as_str().unwrap()).unwrap();
+    let (status, _) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", stale_target.id),
+        &owner.token,
+        Some(s02_mutation(
+            stale_target.id,
+            "user",
+            "admin",
+            &stale_proof,
+            stale_op,
+        )),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(stale_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &stale_proof).await.0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(stale_op)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+
+    // A delayed audit exhausts proof lifetime inside the transaction before final checks
+    let proof_id = Uuid::parse_str(fault_proof["proof_id"].as_str().unwrap()).unwrap();
+    let expired_op = proof_id;
+    let delay=format!("CREATE FUNCTION public.s02_delay_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_id = '{expired_op}'::uuid THEN PERFORM nextval('public.s02_final_expiry_marker'); PERFORM pg_sleep(2); END IF; RETURN NEW; END $$; CREATE TRIGGER s02_delay_audit AFTER INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.s02_delay_audit();");
+    sqlx::query("CREATE SEQUENCE public.s02_final_expiry_marker")
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let runtime_role = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").unwrap();
+    assert!(runtime_role
+        .bytes()
+        .all(|v| v.is_ascii_alphanumeric() || v == b'_'));
+    sqlx::query(&format!(
+        "GRANT USAGE ON SEQUENCE public.s02_final_expiry_marker TO {runtime_role}"
+    ))
+    .execute(&pools.setup)
+    .await
+    .unwrap();
+    sqlx::raw_sql(&delay).execute(&pools.setup).await.unwrap();
+    sqlx::query("WITH t AS (SELECT clock_timestamp() + interval '1 second' AS expiry) UPDATE public.administrative_action_proofs SET expires_at=t.expiry, confirmed_at=t.expiry-interval '5 minutes', primary_verified_at=t.expiry-interval '5 minutes', totp_verified_at=t.expiry-interval '5 minutes' FROM t WHERE id=$1").bind(proof_id).execute(&pools.setup).await.unwrap();
+    let (status, final_expired) = s02_request(
+        &app,
+        "PATCH",
+        &fault_path,
+        &owner.token,
+        Some(s02_mutation(
+            fault_target.id,
+            "user",
+            "admin",
+            &fault_proof,
+            expired_op,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(final_expired["error"]["code"], "ADMIN_PROOF_EXPIRED");
+    let reached: bool = sqlx::query_scalar("SELECT is_called FROM public.s02_final_expiry_marker")
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert!(
+        reached,
+        "required audit executes before final proof-expiry rejection"
+    );
+    let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(fault_target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(role, "user");
+    assert!(!s02_proof_state(&pools.setup, &fault_proof).await.0);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$1",
+    )
+    .bind(expired_op)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    sqlx::raw_sql("DROP TRIGGER s02_delay_audit ON public.administrative_audit_events; DROP FUNCTION public.s02_delay_audit(); DROP SEQUENCE public.s02_final_expiry_marker;").execute(&pools.setup).await.unwrap();
+
+    // Proof insertion cannot commit when its exact actor session expires during a controlled wait
+    let expiry_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour','password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2").bind(expiry_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let expiry_token = encode_access_token(JWT_SECRET, owner.id, expiry_session, 3600).unwrap();
+    let expiry_confirm_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let role = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").unwrap();
+    assert!(role
+        .bytes()
+        .all(|value| value.is_ascii_alphanumeric() || value == b'_'));
+    let trigger = format!("CREATE SEQUENCE public.s02_confirmation_wait_marker; GRANT USAGE ON SEQUENCE public.s02_confirmation_wait_marker TO {role}; CREATE FUNCTION public.s02_confirmation_wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.actor_session_id = '{expiry_session}'::uuid THEN PERFORM nextval('public.s02_confirmation_wait_marker'); PERFORM pg_advisory_xact_lock(46214095501); END IF; RETURN NEW; END $$; CREATE TRIGGER s02_confirmation_wait AFTER INSERT ON public.administrative_action_proofs FOR EACH ROW EXECUTE FUNCTION public.s02_confirmation_wait();");
+    sqlx::raw_sql(&trigger).execute(&pools.setup).await.unwrap();
+    let mut gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(46214095501)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("UPDATE public.sessions SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1 RETURNING expires_at").bind(expiry_session).fetch_one(&pools.setup).await.unwrap();
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let app_for_expiry = app.clone();
+    let body = s02_confirmation(expiry_confirm_target.id, "user", "admin", &code);
+    let pending = tokio::spawn(async move {
+        s02_request(
+            &app_for_expiry,
+            "POST",
+            "/admin/confirmations",
+            &expiry_token,
+            Some(body),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+        loop {
+            let reached: bool =
+                sqlx::query_scalar("SELECT is_called FROM public.s02_confirmation_wait_marker")
+                    .fetch_one(&pools.setup)
+                    .await
+                    .unwrap();
+            if reached {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("proof insertion did not reach controlled gate");
+    wait_for_blocker(&pools.setup, gate_pid).await;
+    let live: bool = sqlx::query_scalar("SELECT clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert!(live, "session is live when proof insertion reaches gate");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let expired: bool = sqlx::query_scalar("SELECT clock_timestamp() >= $1")
+                .bind(deadline)
+                .fetch_one(&pools.setup)
+                .await
+                .unwrap();
+            if expired {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("database clock did not reach session expiry");
+    gate.rollback().await.unwrap();
+    let (status, response) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response["error"]["code"], "SESSION_EXPIRED");
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_action_proofs WHERE actor_session_id=$1",
+    )
+    .bind(expiry_session)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 0, "expired session cannot leave an issued proof");
+    sqlx::raw_sql("DROP TRIGGER s02_confirmation_wait ON public.administrative_action_proofs; DROP FUNCTION public.s02_confirmation_wait(); DROP SEQUENCE public.s02_confirmation_wait_marker;").execute(&pools.setup).await.unwrap();
+
+    // Later-stage mutation routes remain absent in the real production router
+    for suffix in [
+        "suspend",
+        "disable",
+        "reactivate",
+        "password-recovery",
+        "email-verification",
+        "sessions/not-a-management-id/revoke",
+    ] {
+        let mut absent = Request::builder()
+            .method("POST")
+            .uri(format!("/admin/users/{}/{suffix}", target.id))
+            .header("authorization", format!("Bearer {}", owner.token))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        absent.extensions_mut().insert(ConnectInfo(test_addr()));
+        let response = app.clone().oneshot(absent).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "later-stage mutation route remains absent"
+        );
+        assert_eq!(
+            response.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+    }
+    let epoch_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let epoch_proof = s02_confirm(
+        &s02_app(&pools.runtime),
+        &owner,
+        epoch_target.id,
+        "user",
+        "admin",
+        &code,
+    )
+    .await;
+    let epoch_op = Uuid::parse_str(epoch_proof["proof_id"].as_str().unwrap()).unwrap();
+    sqlx::query("UPDATE public.users SET administrative_security_epoch=administrative_security_epoch+1 WHERE id=$1").bind(owner.id).execute(&pools.setup).await.unwrap();
+    let path = format!("/admin/users/{}/role", epoch_target.id);
+    let body = s02_mutation(epoch_target.id, "user", "admin", &epoch_proof, epoch_op);
+    let (status, failed_epoch) =
+        s02_request(&app, "PATCH", &path, &owner.token, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(failed_epoch["error"]["code"], "ADMIN_FORBIDDEN");
+    // Restore current authoritative fixture assurance without renewing the old action proof
+    sqlx::query("UPDATE public.sessions SET administrative_security_epoch=(SELECT administrative_security_epoch FROM public.users WHERE id=$1) WHERE id=$2").bind(owner.id).bind(owner.session).execute(&pools.setup).await.unwrap();
+    let (status, stale_proof) =
+        s02_request(&app, "PATCH", &path, &owner.token, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(stale_proof["error"]["code"], "ADMIN_PROOF_INVALID");
+    sqlx::query("UPDATE public.sessions SET revoked_at=clock_timestamp() WHERE id=$1")
+        .bind(owner.session)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let (status, revoked) = s02_request(&app, "PATCH", &path, &owner.token, Some(body)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked["error"]["code"], "SESSION_REVOKED");
+    let protected: (String, bool, i64) = sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2")
+        .bind(epoch_target.id).bind(Uuid::parse_str(epoch_proof["proof_id"].as_str().unwrap()).unwrap()).bind(epoch_op).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(protected, ("user".into(), false, 0));
 }
