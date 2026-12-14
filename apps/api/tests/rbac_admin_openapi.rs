@@ -108,6 +108,11 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
                 "/admin/confirmations",
                 "/admin/users/{user_id}/role",
                 "/admin/operations/{operation_id}",
+                "/admin/users/{user_id}/suspend",
+                "/admin/users/{user_id}/disable",
+                "/admin/users/{user_id}/reactivate",
+                "/admin/users/{user_id}/manageable-sessions",
+                "/admin/users/{user_id}/sessions/{management_id}/revoke",
             ])
             .collect()
     );
@@ -1129,10 +1134,6 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
         serde_json::json!(["committed", "unknown"])
     );
     for path in [
-        "/admin/users/{user_id}/manageable-sessions",
-        "/admin/users/{user_id}/suspend",
-        "/admin/users/{user_id}/disable",
-        "/admin/users/{user_id}/reactivate",
         "/admin/users/{user_id}/password-recovery",
         "/admin/users/{user_id}/email-verification",
     ] {
@@ -1141,4 +1142,53 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
             "later-stage route must remain absent"
         );
     }
+}
+
+#[test]
+fn s03_openapi_paths_and_minimized_management_projection() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for path in [
+        "/admin/users/{user_id}/suspend",
+        "/admin/users/{user_id}/disable",
+        "/admin/users/{user_id}/reactivate",
+        "/admin/users/{user_id}/sessions/{management_id}/revoke",
+    ] {
+        let operation = &doc["paths"][path]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MutationInput"
+        );
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/OperationResponse"
+        );
+        assert!(operation["security"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.get("bearer_auth").is_some()));
+    }
+    let operation = &doc["paths"]["/admin/users/{user_id}/manageable-sessions"]["get"];
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ManageableSessionsResponse"
+    );
+    let properties = schema(&doc, "ManageableSessionView")["properties"]
+        .as_object()
+        .unwrap();
+    let actual: BTreeSet<_> = properties.keys().map(String::as_str).collect();
+    assert_eq!(
+        actual,
+        [
+            "management_id",
+            "device_category",
+            "created_at",
+            "last_seen_at",
+            "expires_at",
+            "state"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(schema(&doc, "MutationInput")["additionalProperties"], false);
 }
