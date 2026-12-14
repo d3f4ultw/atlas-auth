@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    operation::SensitiveOperation,
-    transaction::{lock_scope, LockedScope},
+    operation::{ExpectedTarget, MutationError, SensitiveOperation},
+    transaction::{lock_scope, lock_scope_for_expected, LockedScope},
 };
 
 const CONFIRMATION_SECONDS: i64 = 300;
@@ -32,6 +32,7 @@ const CONFIRMATION_SECONDS: i64 = 300;
 pub(crate) struct IssuedActionProof {
     id: Uuid,
     secret: String,
+    expires_at: DateTime<Utc>,
 }
 
 impl IssuedActionProof {
@@ -41,6 +42,10 @@ impl IssuedActionProof {
 
     pub(crate) fn secret(&self) -> &str {
         &self.secret
+    }
+
+    pub(crate) fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
     }
 }
 
@@ -226,7 +231,70 @@ async fn issue_proof(
     .bind(totp_verified_at)
     .execute(&mut **tx)
     .await?;
-    Ok(IssuedActionProof { id, secret })
+    Ok(IssuedActionProof {
+        id,
+        secret,
+        expires_at: totp_verified_at + Duration::seconds(CONFIRMATION_SECONDS),
+    })
+}
+
+pub(crate) async fn confirm_local_for_role(
+    state: &AppState,
+    access_token: &str,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+    password: &str,
+    totp_code: &str,
+) -> Result<IssuedActionProof, MutationError> {
+    if !matches!(operation, SensitiveOperation::ChangeRole { previous_role, .. } if previous_role == expected.assigned_role)
+    {
+        return Err(MutationError::App(AppError::Validation(
+            "invalid role operation".into(),
+        )));
+    }
+    let claims = super::operation::authenticated_claims(state, access_token)?;
+    let actor_id = claims.sub;
+    let session_id = claims.sid;
+    let password_key = failure_key(actor_id, MfaOperation::Password);
+    limit_attempt(state, &password_key)?;
+    let mut tx = begin_bounded(state).await?;
+    let scope = lock_scope_for_expected(
+        &mut tx, actor_id, session_id, target_id, operation, expected,
+    )
+    .await?;
+    let user = users::repository::find_user_by_id(&mut *tx, actor_id)
+        .await?
+        .ok_or(MutationError::Forbidden)?;
+    let password_hash = user
+        .password_hash
+        .as_deref()
+        .ok_or(MutationError::Forbidden)?;
+    if !crypto::verify_password(password, password_hash)
+        .map_err(|_| AppError::Internal("password verification failed".into()))?
+    {
+        return Err(MutationError::ConfirmationFailed);
+    }
+    let primary = primary_from_scope(
+        actor_id,
+        session_id,
+        target_id,
+        operation,
+        &scope,
+        database_time(&mut tx).await?,
+    );
+    match verify_totp(state, &mut tx, &user, totp_code).await {
+        Ok(()) => {}
+        Err(AppError::Forbidden(_)) => return Err(MutationError::ConfirmationFailed),
+        Err(error) => return Err(error.into()),
+    }
+    let factor_verified_at = database_time(&mut tx).await?;
+    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None).await?;
+    tx.commit()
+        .await
+        .map_err(|_| MutationError::OutcomeUnknown)?;
+    state.rate_limiter.clear_key(&password_key);
+    Ok(proof)
 }
 
 /// Verify a local password and Atlas TOTP for exactly one intended operation

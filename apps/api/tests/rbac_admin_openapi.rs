@@ -101,7 +101,15 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
         .collect();
     assert_eq!(
         admin_paths,
-        paths.iter().map(|(path, _, _)| *path).collect()
+        paths
+            .iter()
+            .map(|(path, _, _)| *path)
+            .chain([
+                "/admin/confirmations",
+                "/admin/users/{user_id}/role",
+                "/admin/operations/{operation_id}",
+            ])
+            .collect()
     );
     assert_eq!(
         doc["components"]["securitySchemes"]["bearer_auth"]["scheme"],
@@ -244,12 +252,12 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
         }
     }
     assert_eq!(
-        schema(&doc, "AdminContext")["properties"]["available_operations"]["maxItems"],
-        0
+        schema(&doc, "AdminContext")["properties"]["available_operations"]["type"],
+        "array"
     );
     assert_eq!(
-        fields(schema(&doc, "AdminUserDetail"), "available_actions").unwrap()["maxItems"],
-        0
+        fields(schema(&doc, "AdminUserDetail"), "available_actions").unwrap()["type"],
+        "array"
     );
     assert_eq!(
         schema(&doc, "AuditRoleSnapshot")["enum"],
@@ -280,7 +288,10 @@ fn s01_openapi_examples_match_s01_wire_contract() {
         context["session_assurance"],
         "local_password_totp_current_epoch"
     );
-    assert_eq!(context["available_operations"], serde_json::json!([]));
+    assert_eq!(
+        context["available_operations"],
+        serde_json::json!(["change_role"])
+    );
     let expected = [
         "access_administrative_panel",
         "list_users",
@@ -432,12 +443,20 @@ fn matches_schema_subset(doc: &Value, definition: &Value, value: &Value) -> bool
         {
             return false;
         }
+        if definition.get("additionalProperties") == Some(&Value::Bool(false))
+            && definition.get("properties").is_none()
+            && !object.is_empty()
+        {
+            return false;
+        }
         if let Some(properties) = definition.get("properties").and_then(Value::as_object) {
             for (name, item) in object {
                 if let Some(property) = properties.get(name) {
                     if !matches_schema_subset(doc, property, item) {
                         return false;
                     }
+                } else if definition.get("additionalProperties") == Some(&Value::Bool(false)) {
+                    return false;
                 }
             }
         }
@@ -473,6 +492,17 @@ fn matches_schema_subset(doc: &Value, definition: &Value, value: &Value) -> bool
         }
     }
     if let Some(text) = value.as_str() {
+        if definition
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|min| text.chars().count() < min as usize)
+            || definition
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .is_some_and(|max| text.chars().count() > max as usize)
+        {
+            return false;
+        }
         if definition.get("format") == Some(&Value::String("uuid".into()))
             && uuid::Uuid::parse_str(text).is_err()
         {
@@ -520,7 +550,12 @@ fn s01_openapi_full_dto_and_example_constraints() {
         ("AdminErrorResponse", vec!["status", "error"]),
     ] {
         let object = schema(&doc, name);
-        assert_keys(&object["properties"], &expected);
+        let mut properties = expected.clone();
+        if name == "AdminErrorDetail" {
+            properties.push("operation_id");
+            assert!(!requires(object, "operation_id"));
+        }
+        assert_keys(&object["properties"], &properties);
         for field in expected {
             assert!(requires(object, field), "{name}.{field} required");
             assert!(
@@ -733,6 +768,16 @@ fn s01_openapi_full_dto_and_example_constraints() {
             "ADMIN_FORBIDDEN",
             "ADMIN_ASSURANCE_REQUIRED",
             "ADMIN_TARGET_NOT_FOUND",
+            "ADMIN_CONFIRMATION_FAILED",
+            "ADMIN_PROOF_INVALID",
+            "ADMIN_PROOF_CONSUMED",
+            "ADMIN_PROOF_EXPIRED",
+            "ADMIN_STATE_CONFLICT",
+            "ADMIN_OPERATION_CONFLICT",
+            "ADMIN_TARGET_INELIGIBLE",
+            "ADMIN_RATE_LIMITED",
+            "ADMIN_OPERATION_UNAVAILABLE",
+            "ADMIN_OUTCOME_UNKNOWN",
             "ADMIN_SERVICE_UNAVAILABLE",
             "ADMIN_INTERNAL_ERROR"
         ]
@@ -894,5 +939,206 @@ async fn s01_openapi_actual_http_responses_match_documented_subset() {
             schema(&doc, "AdminErrorResponse"),
             &body
         ));
+    }
+}
+
+#[test]
+fn s02_openapi_mutation_contracts_and_stage_boundary() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for (path, method, request, response) in [
+        (
+            "/admin/confirmations",
+            "post",
+            Some("ConfirmationInput"),
+            "ConfirmationResponse",
+        ),
+        (
+            "/admin/users/{user_id}/role",
+            "patch",
+            Some("RoleChangeInput"),
+            "OperationResponse",
+        ),
+        (
+            "/admin/operations/{operation_id}",
+            "get",
+            None,
+            "OperationResponse",
+        ),
+    ] {
+        let operation = &doc["paths"][path][method];
+        assert!(operation.is_object(), "missing S02 route");
+        assert!(operation["security"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.get("bearer_auth").is_some()));
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{response}")
+        );
+        if let Some(request) = request {
+            assert_eq!(
+                operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+                format!("#/components/schemas/{request}")
+            );
+        } else {
+            assert!(operation.get("requestBody").is_none());
+        }
+        for status in ["400", "401", "403", "500", "503"] {
+            assert_eq!(
+                operation["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/AdminErrorResponse"
+            );
+        }
+    }
+    for (name, fields_expected) in [
+        (
+            "RoleConfirmationInput",
+            vec![
+                "action",
+                "target_user_id",
+                "expected_target",
+                "password",
+                "totp_code",
+                "parameters",
+            ],
+        ),
+        (
+            "RoleChangeInput",
+            vec![
+                "operation_id",
+                "expected_target",
+                "proof",
+                "previous_role",
+                "new_role",
+            ],
+        ),
+        ("ProofInput", vec!["proof_id", "proof_secret"]),
+        (
+            "ConfirmationResult",
+            vec!["proof_id", "proof_secret", "expires_at"],
+        ),
+        ("OperationResult", vec!["operation_id", "outcome"]),
+    ] {
+        let value = schema(&doc, name);
+        assert_keys(&value["properties"], &fields_expected);
+        for field in fields_expected {
+            assert!(requires(value, field), "{name}.{field} required");
+        }
+    }
+    for (name, field) in [
+        ("RoleConfirmationInput", "password"),
+        ("RoleConfirmationInput", "totp_code"),
+        ("SessionConfirmationInput", "password"),
+        ("SessionConfirmationInput", "totp_code"),
+        ("EmptyConfirmationInput", "password"),
+        ("EmptyConfirmationInput", "totp_code"),
+        ("ProofInput", "proof_secret"),
+    ] {
+        assert_eq!(schema(&doc, name)["properties"][field]["writeOnly"], true);
+    }
+    let parameter_refs: BTreeSet<_> = schema(&doc, "ConfirmationInput")["oneOf"]
+        .as_array()
+        .expect("parameter shape union")
+        .iter()
+        .filter_map(|value| value["$ref"].as_str())
+        .collect();
+    assert_eq!(
+        parameter_refs,
+        [
+            "#/components/schemas/RoleConfirmationInput",
+            "#/components/schemas/SessionConfirmationInput",
+            "#/components/schemas/EmptyConfirmationInput"
+        ]
+        .into_iter()
+        .collect()
+    );
+    let valid_role = serde_json::json!({"action":"change_role","target_user_id":"22222222-2222-4222-8222-222222222222","expected_target":{"assigned_role":"user","status":"active","email_verified":true,"email":"target@example.test"},"password":"synthetic password","totp_code":"123456","parameters":{"previous_role":"user","new_role":"admin"}});
+    assert!(matches_schema_subset(
+        &doc,
+        schema(&doc, "ConfirmationInput"),
+        &valid_role
+    ));
+    for (action, parameters, accepted) in [
+        (
+            "change_role",
+            serde_json::json!({"previous_role":"user","new_role":"admin"}),
+            true,
+        ),
+        ("change_role", serde_json::json!({}), false),
+        (
+            "change_role",
+            serde_json::json!({"management_id":"33333333-3333-4333-8333-333333333333"}),
+            false,
+        ),
+        (
+            "revoke_session",
+            serde_json::json!({"management_id":"33333333-3333-4333-8333-333333333333"}),
+            true,
+        ),
+        (
+            "revoke_session",
+            serde_json::json!({"previous_role":"user","new_role":"admin"}),
+            false,
+        ),
+        ("suspend_account", serde_json::json!({}), true),
+        (
+            "suspend_account",
+            serde_json::json!({"previous_role":"user","new_role":"admin"}),
+            false,
+        ),
+    ] {
+        let mut candidate = valid_role.clone();
+        candidate["action"] = Value::String(action.into());
+        candidate["parameters"] = parameters;
+        assert_eq!(
+            matches_schema_subset(&doc, schema(&doc, "ConfirmationInput"), &candidate),
+            accepted,
+            "action and parameter schemas correlate for {action}"
+        );
+    }
+    let mut unknown = valid_role.clone();
+    unknown["parameters"]["unexpected"] = Value::Bool(true);
+    assert!(!matches_schema_subset(
+        &doc,
+        schema(&doc, "ConfirmationInput"),
+        &unknown
+    ));
+    let mut owner_role = valid_role.clone();
+    owner_role["parameters"]["new_role"] = Value::String("owner".into());
+    assert!(!matches_schema_subset(
+        &doc,
+        schema(&doc, "ConfirmationInput"),
+        &owner_role
+    ));
+    assert_keys(
+        &schema(&doc, "RoleParameters")["properties"],
+        &["previous_role", "new_role"],
+    );
+    assert_keys(
+        &schema(&doc, "SessionParameters")["properties"],
+        &["management_id"],
+    );
+    let empty = schema(&doc, "EmptyParameters");
+    assert!(empty["properties"]
+        .as_object()
+        .is_none_or(|value| value.is_empty()));
+    assert_eq!(empty["additionalProperties"], false);
+    assert_eq!(
+        schema(&doc, "OperationOutcome")["enum"],
+        serde_json::json!(["committed", "unknown"])
+    );
+    for path in [
+        "/admin/users/{user_id}/manageable-sessions",
+        "/admin/users/{user_id}/suspend",
+        "/admin/users/{user_id}/disable",
+        "/admin/users/{user_id}/reactivate",
+        "/admin/users/{user_id}/password-recovery",
+        "/admin/users/{user_id}/email-verification",
+    ] {
+        assert!(
+            doc["paths"].get(path).is_none(),
+            "later-stage route must remain absent"
+        );
     }
 }

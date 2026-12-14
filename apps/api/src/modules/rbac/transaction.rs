@@ -3,7 +3,6 @@ use uuid::Uuid;
 
 use crate::{
     common::{
-        authz,
         errors::{AppError, AppResult},
         tokens,
     },
@@ -11,8 +10,8 @@ use crate::{
 };
 
 use super::{
-    operation::{target_state_digest, SensitiveOperation},
-    policy::{EffectiveRole, TargetAccount},
+    operation::{target_state_digest, ExpectedTarget, MutationError, SensitiveOperation},
+    policy::{AssignedRole, EffectiveRole, TargetAccount, TargetScope},
     repository,
 };
 
@@ -23,8 +22,18 @@ enum GuardedError {
     Application(AppError),
     Rollback(sqlx::Error),
     Commit(sqlx::Error),
-    #[cfg(test)]
+    AuthRequired,
+    SessionExpired,
+    SessionRevoked,
+    Forbidden,
+    AssuranceRequired,
+    TargetNotFound,
+    TargetIneligible,
+    StateConflict,
+    ProofInvalid,
     ProofAlreadyConsumed,
+    ProofExpired,
+    OperationConflict,
 }
 
 impl GuardedError {
@@ -44,8 +53,38 @@ impl GuardedError {
             Self::Commit(_) => {
                 AppError::Internal("administrative transaction commit outcome is unknown".into())
             }
-            #[cfg(test)]
-            Self::ProofAlreadyConsumed => denied(),
+            Self::AuthRequired | Self::SessionExpired | Self::SessionRevoked => {
+                AppError::Authentication("invalid or expired administrative session".into())
+            }
+            Self::Forbidden
+            | Self::AssuranceRequired
+            | Self::TargetNotFound
+            | Self::TargetIneligible
+            | Self::StateConflict
+            | Self::ProofInvalid
+            | Self::ProofAlreadyConsumed
+            | Self::ProofExpired
+            | Self::OperationConflict => denied(),
+        }
+    }
+
+    fn into_mutation(self) -> MutationError {
+        match self {
+            Self::Application(error) => MutationError::App(error),
+            Self::Database(error) => MutationError::App(AppError::from(error)),
+            Self::Rollback(_) | Self::Commit(_) => MutationError::OutcomeUnknown,
+            Self::AuthRequired => MutationError::AuthRequired,
+            Self::SessionExpired => MutationError::SessionExpired,
+            Self::SessionRevoked => MutationError::SessionRevoked,
+            Self::Forbidden => MutationError::Forbidden,
+            Self::AssuranceRequired => MutationError::AssuranceRequired,
+            Self::TargetNotFound => MutationError::TargetNotFound,
+            Self::TargetIneligible => MutationError::TargetIneligible,
+            Self::StateConflict => MutationError::StateConflict,
+            Self::ProofInvalid => MutationError::ProofInvalid,
+            Self::ProofAlreadyConsumed => MutationError::ProofConsumed,
+            Self::ProofExpired => MutationError::ProofExpired,
+            Self::OperationConflict => MutationError::OperationConflict,
         }
     }
 }
@@ -99,9 +138,30 @@ pub(super) async fn lock_scope(
         actor_session_id,
         target_id,
         operation,
+        None,
     )
     .await
     .map_err(GuardedError::into_app)
+}
+
+pub(super) async fn lock_scope_for_expected(
+    transaction: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    actor_session_id: Uuid,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+) -> Result<LockedScope, MutationError> {
+    lock_scope_checked(
+        transaction,
+        actor_id,
+        actor_session_id,
+        target_id,
+        operation,
+        Some(expected),
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
 }
 
 async fn lock_scope_checked(
@@ -110,10 +170,11 @@ async fn lock_scope_checked(
     actor_session_id: Uuid,
     target_id: Uuid,
     operation: SensitiveOperation,
+    expected: Option<&ExpectedTarget>,
 ) -> GuardedResult<LockedScope> {
     if actor_id.is_nil() || actor_session_id.is_nil() || target_id.is_nil() || actor_id == target_id
     {
-        return Err(denied().into());
+        return Err(GuardedError::TargetNotFound);
     }
 
     let (first, second) = if actor_id < target_id {
@@ -127,42 +188,26 @@ async fn lock_scope_checked(
                 .bind(user_id)
                 .fetch_optional(&mut **transaction)
                 .await?;
-        if locked.is_none() {
-            return Err(denied().into());
+        if locked.is_none() && user_id == actor_id {
+            return Err(GuardedError::SessionRevoked);
         }
     }
 
     let actor = repository::find_account_authority_raw(&mut **transaction, actor_id)
         .await?
         .ok_or_else(denied)?;
-    let target = repository::find_account_authority_raw(&mut **transaction, target_id)
-        .await?
-        .ok_or_else(denied)?;
-    let (target_email, target_epoch): (String, i64) = sqlx::query_as(
-        "SELECT email, administrative_security_epoch FROM public.users WHERE id = $1",
-    )
-    .bind(target_id)
-    .fetch_one(&mut **transaction)
-    .await?;
-    let target_account = TargetAccount {
-        id: target.user_id,
-        role: target.role,
-        status: &target.status,
-        email_verified: target.email_verified,
-        has_local_password: target.has_local_password,
-        has_current_local_totp_proof: target.has_current_local_totp_proof,
-        local_origin_proven: target.local_origin_proven,
-    };
-    if actor.status != "active"
-        || !actor.email_verified
+    if actor.status != "active" {
+        return Err(GuardedError::SessionRevoked);
+    }
+    if !actor.email_verified
         || !actor.has_local_password
         || !actor.has_current_local_totp_proof
         || !actor.local_origin_proven
-        || !operation.allows(actor_id, actor.role, &target_account)
+        || actor.role != EffectiveRole::Owner
+            && matches!(operation, SensitiveOperation::ChangeRole { .. })
     {
-        return Err(denied().into());
+        return Err(GuardedError::Forbidden);
     }
-
     let session = sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM public.sessions WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
@@ -171,7 +216,7 @@ async fn lock_scope_checked(
     .fetch_optional(&mut **transaction)
     .await?;
     if session.is_none() {
-        return Err(denied().into());
+        return Err(GuardedError::SessionRevoked);
     }
 
     if let SensitiveOperation::RevokeSession { target_session_id } = operation {
@@ -202,6 +247,39 @@ async fn lock_scope_checked(
         epoch,
     )
     .await?;
+    let target = repository::find_account_authority_raw(&mut **transaction, target_id)
+        .await?
+        .ok_or(GuardedError::TargetNotFound)?;
+    let (target_email, target_epoch): (String, i64) = sqlx::query_as(
+        "SELECT email, administrative_security_epoch FROM public.users WHERE id = $1",
+    )
+    .bind(target_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    let target_account = TargetAccount {
+        id: target.user_id,
+        role: target.role,
+        status: &target.status,
+        email_verified: target.email_verified,
+        has_local_password: target.has_local_password,
+        has_current_local_totp_proof: target.has_current_local_totp_proof,
+        local_origin_proven: target.local_origin_proven,
+    };
+    if !TargetScope::new(actor_id, actor.role).allows(target_id, target.role, &target.status) {
+        return Err(GuardedError::TargetNotFound);
+    }
+    if let Some(expected) = expected {
+        if target.role != EffectiveRole::from(expected.assigned_role)
+            || target.status != expected.status
+            || target.email_verified != expected.email_verified
+            || target_email != expected.email
+        {
+            return Err(GuardedError::StateConflict);
+        }
+    }
+    if !operation.allows(actor_id, actor.role, &target_account) {
+        return Err(GuardedError::TargetIneligible);
+    }
     Ok(LockedScope {
         actor_epoch: epoch,
         actor_role: actor.role,
@@ -262,7 +340,13 @@ async fn recheck_liveness(
     .fetch_one(&mut **transaction)
     .await?;
     if !eligible {
-        return Err(denied().into());
+        let session = sqlx::query_as::<_, (bool, bool)>("SELECT revoked_at IS NOT NULL, expires_at > clock_timestamp() FROM public.sessions WHERE id = $1 AND user_id = $2")
+            .bind(actor_session_id).bind(actor_id).fetch_optional(&mut **transaction).await?;
+        return Err(match session {
+            None | Some((true, _)) => GuardedError::SessionRevoked,
+            Some((false, false)) => GuardedError::SessionExpired,
+            Some((false, true)) => GuardedError::AssuranceRequired,
+        });
     }
 
     if let SensitiveOperation::RevokeSession { target_session_id } = operation {
@@ -313,16 +397,23 @@ impl<'pool> GuardedTransaction<'pool> {
         operation: SensitiveOperation,
         proof_id: Uuid,
         proof_secret: &str,
+        expected: Option<&ExpectedTarget>,
     ) -> GuardedResult<Self> {
-        let live = authz::require_live_session(state, access_token).await?;
+        let live = super::operation::authenticated_claims(state, access_token).map_err(
+            |error| match error {
+                MutationError::SessionExpired => GuardedError::SessionExpired,
+                _ => GuardedError::AuthRequired,
+            },
+        )?;
         Self::begin_with_identity(
             &state.db,
-            live.user.id,
-            live.session.id,
+            live.sub,
+            live.sid,
             target_id,
             operation,
             proof_id,
             proof_secret,
+            expected,
         )
         .await
     }
@@ -335,9 +426,10 @@ impl<'pool> GuardedTransaction<'pool> {
         operation: SensitiveOperation,
         proof_id: Uuid,
         proof_secret: &str,
+        expected: Option<&ExpectedTarget>,
     ) -> GuardedResult<Self> {
         if proof_id.is_nil() || proof_secret.len() != tokens::RAW_REFRESH_TOKEN_LEN {
-            return Err(denied().into());
+            return Err(GuardedError::ProofInvalid);
         }
         let mut transaction = pool.begin().await?;
         let checked: GuardedResult<LockedScope> = async {
@@ -359,6 +451,7 @@ impl<'pool> GuardedTransaction<'pool> {
                 actor_session_id,
                 target_id,
                 operation,
+                expected,
             )
             .await?;
 
@@ -370,7 +463,7 @@ impl<'pool> GuardedTransaction<'pool> {
             .bind(proof_id)
             .fetch_optional(&mut *transaction)
             .await?
-            .ok_or_else(denied)?;
+            .ok_or(GuardedError::ProofInvalid)?;
             let supplied_hash = tokens::hash_refresh_token(proof_secret);
             if !tokens::constant_time_eq(&proof.secret_hash, &supplied_hash)
                 || proof.actor_user_id != actor_id
@@ -381,7 +474,7 @@ impl<'pool> GuardedTransaction<'pool> {
                 || proof.target_state_digest != scope.target_state_digest
                 || proof.administrative_security_epoch != scope.actor_epoch
             {
-                return Err(denied().into());
+                return Err(GuardedError::ProofInvalid);
             }
 
             recheck_liveness(
@@ -409,19 +502,16 @@ impl<'pool> GuardedTransaction<'pool> {
             .fetch_optional(&mut *transaction)
             .await?;
             if consumed.is_none() {
-                #[cfg(test)]
-                {
-                    let was_consumed = sqlx::query_scalar::<_, bool>(
-                        "SELECT consumed_at IS NOT NULL FROM public.administrative_action_proofs WHERE id = $1",
-                    )
-                    .bind(proof_id)
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-                    if was_consumed == Some(true) {
-                        return Err(GuardedError::ProofAlreadyConsumed);
-                    }
+                let was_consumed = sqlx::query_scalar::<_, bool>(
+                    "SELECT consumed_at IS NOT NULL FROM public.administrative_action_proofs WHERE id = $1",
+                )
+                .bind(proof_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+                if was_consumed {
+                    return Err(GuardedError::ProofAlreadyConsumed);
                 }
-                return Err(denied().into());
+                return Err(GuardedError::ProofExpired);
             }
 
             Ok(scope)
@@ -458,6 +548,10 @@ mod sealed {
 trait GuardedEffect: sealed::Sealed {
     fn operation(&self) -> SensitiveOperation;
 
+    fn expected_target(&self) -> Option<&ExpectedTarget> {
+        None
+    }
+
     async fn apply(
         &self,
         guard: &mut GuardedTransaction<'_>,
@@ -472,6 +566,10 @@ trait GuardedEffect: sealed::Sealed {
 
 enum RequiredAudit {
     RoleChange(crate::modules::administrative_audit::repository::GuardedRoleChangeAudit),
+    RoleChangeWithId(
+        crate::modules::administrative_audit::repository::GuardedRoleChangeAudit,
+        Uuid,
+    ),
     #[cfg(test)]
     SyntheticStatusChange {
         actor_user_id: Uuid,
@@ -487,6 +585,17 @@ async fn append_required_audit(
     audit: RequiredAudit,
 ) -> GuardedResult<Uuid> {
     match audit {
+        RequiredAudit::RoleChangeWithId(event, event_id) => {
+            crate::modules::administrative_audit::repository::insert_guarded_role_change_with_id_raw(
+                &mut guard.transaction, event, event_id,
+            ).await.map_err(|error| {
+                if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505") && database.constraint() == Some("administrative_audit_events_pkey")) {
+                    GuardedError::OperationConflict
+                } else {
+                    GuardedError::Database(error)
+                }
+            })
+        },
         RequiredAudit::RoleChange(event) => Ok(
             crate::modules::administrative_audit::repository::insert_guarded_role_change_raw(
                 &mut guard.transaction,
@@ -544,7 +653,7 @@ async fn recheck_before_commit(guard: &mut GuardedTransaction<'_>) -> GuardedRes
     .fetch_one(&mut *guard.transaction)
     .await?;
     if !fresh {
-        return Err(denied().into());
+        return Err(GuardedError::ProofExpired);
     }
     Ok(())
 }
@@ -570,6 +679,7 @@ impl<'a> GuardedPrincipal<'a> {
         operation: SensitiveOperation,
         proof_id: Uuid,
         proof_secret: &str,
+        expected: Option<&ExpectedTarget>,
     ) -> GuardedResult<GuardedTransaction<'a>> {
         match self {
             Self::Bearer {
@@ -583,6 +693,7 @@ impl<'a> GuardedPrincipal<'a> {
                     operation,
                     proof_id,
                     proof_secret,
+                    expected,
                 )
                 .await
             }
@@ -600,6 +711,7 @@ impl<'a> GuardedPrincipal<'a> {
                     operation,
                     proof_id,
                     proof_secret,
+                    expected,
                 )
                 .await
             }
@@ -627,6 +739,7 @@ async fn run_guarded<E: GuardedEffect>(
         effect,
     )
     .await
+    .map_err(GuardedError::into_app)
 }
 
 async fn run_guarded_for_principal<E: GuardedEffect>(
@@ -635,7 +748,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
     proof_id: Uuid,
     proof_secret: &str,
     effect: &E,
-) -> AppResult<Uuid> {
+) -> GuardedResult<Uuid> {
     for attempt in 1..=MAX_GUARDED_ATTEMPTS {
         #[cfg(test)]
         if let Some(control) = effect.test_control() {
@@ -645,7 +758,13 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
         }
 
         let guard = principal
-            .begin(target_id, effect.operation(), proof_id, proof_secret)
+            .begin(
+                target_id,
+                effect.operation(),
+                proof_id,
+                proof_secret,
+                effect.expected_target(),
+            )
             .await;
         let mut guard = match guard {
             Ok(guard) => guard,
@@ -657,7 +776,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                     wait_after_rollback(effect.test_control(), attempt).await?;
                     continue;
                 }
-                return Err(error.into_app());
+                return Err(error);
             }
         };
         #[cfg(test)]
@@ -666,8 +785,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                 sqlx::query_as("SELECT pg_backend_pid(), pg_current_xact_id()::text")
                     .fetch_one(&mut *guard.transaction)
                     .await
-                    .map_err(GuardedError::Database)
-                    .map_err(GuardedError::into_app)?;
+                    .map_err(GuardedError::Database)?;
             control
                 .attempt_transaction_ids
                 .lock()
@@ -708,7 +826,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                 } else {
                     rollback
                 };
-                rollback.map_err(GuardedError::into_app)?;
+                rollback?;
                 #[cfg(test)]
                 observe_database_sqlstate(effect.test_control(), &error);
                 if error.retryable() && attempt < MAX_GUARDED_ATTEMPTS {
@@ -716,7 +834,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                     wait_after_rollback(effect.test_control(), attempt).await?;
                     continue;
                 }
-                return Err(error.into_app());
+                return Err(error);
             }
         };
         // SQLx consumes the transaction on commit, so no commit error is retried
@@ -725,21 +843,109 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
         if let Err(error) = &commit_result {
             observe_commit_sqlstate(effect.test_control(), error);
         }
-        commit_result.map_err(|error| GuardedError::Commit(error).into_app())?;
+        commit_result.map_err(GuardedError::Commit)?;
         #[cfg(test)]
         if matches!(
             effect.test_control().map(|control| control.fault),
             Some(TestRetryFault::CommitAckLost)
         ) {
-            return Err(AppError::Internal(
+            return Err(GuardedError::Commit(sqlx::Error::Protocol(
                 "administrative transaction commit outcome is unknown".into(),
-            ));
+            )));
         }
         return Ok(event);
     }
-    Err(AppError::Internal(
-        "administrative retry limit exhausted".into(),
-    ))
+    Err(AppError::Internal("administrative retry limit exhausted".into()).into())
+}
+
+struct ChangeRoleEffect<'a> {
+    previous_role: AssignedRole,
+    new_role: AssignedRole,
+    expected: &'a ExpectedTarget,
+    operation_id: Uuid,
+}
+
+impl sealed::Sealed for ChangeRoleEffect<'_> {}
+
+impl GuardedEffect for ChangeRoleEffect<'_> {
+    fn operation(&self) -> SensitiveOperation {
+        SensitiveOperation::ChangeRole {
+            previous_role: self.previous_role,
+            new_role: self.new_role,
+        }
+    }
+
+    fn expected_target(&self) -> Option<&ExpectedTarget> {
+        Some(self.expected)
+    }
+
+    async fn apply(
+        &self,
+        guard: &mut GuardedTransaction<'_>,
+        _attempt: usize,
+    ) -> GuardedResult<RequiredAudit> {
+        use crate::modules::administrative_audit::repository::GuardedRoleChangeAudit;
+        let updated = sqlx::query(
+            "UPDATE public.users SET role = $2, updated_at = clock_timestamp() WHERE id = $1 AND role = $3",
+        )
+        .bind(guard.target_id)
+        .bind(self.new_role.as_str())
+        .bind(self.previous_role.as_str())
+        .execute(&mut *guard.transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(GuardedError::StateConflict);
+        }
+        Ok(RequiredAudit::RoleChangeWithId(
+            GuardedRoleChangeAudit {
+                actor_user_id: guard.actor_id,
+                actor_session_id: guard.actor_session_id,
+                target_user_id: guard.target_id,
+                actor_effective_role: guard.scope.actor_role,
+                before_role: self.previous_role,
+                after_role: self.new_role,
+                correlation_id: self.operation_id,
+                request_id: None,
+            },
+            self.operation_id,
+        ))
+    }
+}
+
+pub(crate) async fn change_role(
+    state: &AppState,
+    access_token: &str,
+    target_id: Uuid,
+    previous_role: AssignedRole,
+    new_role: AssignedRole,
+    expected: &ExpectedTarget,
+    proof_id: Uuid,
+    proof_secret: &str,
+    operation_id: Uuid,
+) -> Result<Uuid, MutationError> {
+    if operation_id.is_nil() || previous_role != expected.assigned_role {
+        return Err(MutationError::App(AppError::Validation(
+            "invalid role operation".into(),
+        )));
+    }
+    let effect = ChangeRoleEffect {
+        previous_role,
+        new_role,
+        expected,
+        operation_id,
+    };
+    run_guarded_for_principal(
+        GuardedPrincipal::Bearer {
+            state,
+            access_token,
+        },
+        target_id,
+        proof_id,
+        proof_secret,
+        &effect,
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
 }
 
 /// Classifies proof consumption outcomes for isolated tests without exposing a public reason
@@ -769,6 +975,7 @@ pub(crate) async fn consume_proof_only_for_test(
         operation,
         proof_id,
         proof_secret,
+        None,
     )
     .await
     {
@@ -1225,6 +1432,7 @@ pub(crate) async fn execute_synthetic(
         &effect,
     )
     .await
+    .map_err(GuardedError::into_app)
 }
 
 #[cfg(test)]
@@ -1281,4 +1489,26 @@ pub(crate) async fn execute_synthetic_with_retry_control(
         &effect,
     )
     .await
+}
+
+#[cfg(test)]
+mod outcome_classification_tests {
+    use super::{GuardedError, MutationError};
+
+    #[test]
+    fn acknowledgement_failures_are_unknown_and_never_retryable() {
+        let commit = GuardedError::Commit(sqlx::Error::Protocol("acknowledgement lost".into()));
+        assert!(!commit.retryable());
+        assert!(matches!(
+            commit.into_mutation(),
+            MutationError::OutcomeUnknown
+        ));
+
+        let rollback = GuardedError::Rollback(sqlx::Error::Protocol("acknowledgement lost".into()));
+        assert!(!rollback.retryable());
+        assert!(matches!(
+            rollback.into_mutation(),
+            MutationError::OutcomeUnknown
+        ));
+    }
 }

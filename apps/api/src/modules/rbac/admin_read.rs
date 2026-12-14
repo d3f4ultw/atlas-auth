@@ -244,7 +244,11 @@ pub(crate) async fn context(
         account_eligible: true,
         session_assurance: "local_password_totp_current_epoch",
         capabilities: capabilities(scope.role),
-        available_operations: Vec::new(),
+        available_operations: if scope.role == EffectiveRole::Owner {
+            vec![dto::AdminOperation::ChangeRole]
+        } else {
+            Vec::new()
+        },
     };
     scope.finish(result).await
 }
@@ -289,13 +293,38 @@ pub(crate) async fn user_detail(
     let mut scope =
         ReadScope::begin(state, connection, token, Permission::ViewAccountDetails).await?;
     let target_scope = scope.target_scope();
-    let item = repository::find_account_in_scope(&mut *scope.transaction, target_scope, user_id)
-        .await
-        .map_err(database_error)?
-        .ok_or(AdminError::TargetNotFound)?;
+    let (item, authority) = repository::find_account_and_authority_in_scope(
+        &mut *scope.transaction,
+        target_scope,
+        user_id,
+    )
+    .await
+    .map_err(database_error)?
+    .ok_or(AdminError::TargetNotFound)?;
+    let target = policy::TargetAccount {
+        id: authority.user_id,
+        role: authority.role,
+        status: &authority.status,
+        email_verified: authority.email_verified,
+        has_local_password: authority.has_local_password,
+        has_current_local_totp_proof: authority.has_current_local_totp_proof,
+        local_origin_proven: authority.local_origin_proven,
+    };
+    let available_actions = if [
+        AssignedRole::User,
+        AssignedRole::Admin,
+        AssignedRole::Support,
+    ]
+    .into_iter()
+    .any(|new_role| policy::allows_role_change(scope.actor_id, scope.role, &target, new_role))
+    {
+        vec![dto::AdminOperation::ChangeRole]
+    } else {
+        Vec::new()
+    };
     let result = dto::AdminUserDetail {
         account: account(item)?,
-        available_actions: Vec::new(),
+        available_actions,
     };
     scope.finish(result).await
 }
@@ -541,6 +570,33 @@ pub(crate) async fn audit(
             has_more,
             limit: query.limit,
             offset: query.offset,
+        })
+        .await
+}
+
+pub(crate) async fn operation_status(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    operation_id: Uuid,
+) -> Result<dto::OperationResult, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
+    let committed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1 AND actor_user_id = $2 AND actor_session_id = $3 AND actor_kind = 'user' AND action = 'role_changed' AND outcome = 'success')")
+        .bind(operation_id).bind(scope.actor_id).bind(scope.session_id).fetch_one(&mut *scope.transaction).await.map_err(database_error)?;
+    scope
+        .finish(dto::OperationResult {
+            operation_id,
+            outcome: if committed {
+                dto::OperationOutcome::Committed
+            } else {
+                dto::OperationOutcome::Unknown
+            },
         })
         .await
 }
