@@ -1376,8 +1376,35 @@ mod lifecycle_tests {
     }
 }
 
+// Delegate field validation to Serde while refusing positional struct representations
+macro_rules! object_input {
+    ($name:ident) => {
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ObjectVisitor;
+                impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                    type Value = $name;
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str("a JSON object")
+                    }
+                    fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+                    where
+                        M: serde::de::MapAccess<'de>,
+                    {
+                        $name::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                deserializer.deserialize_map(ObjectVisitor)
+            }
+        }
+    };
+}
+
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct ExpectedTargetInput {
     assigned_role: AssignedRole,
     status: AccountStatus,
@@ -1385,6 +1412,7 @@ pub(crate) struct ExpectedTargetInput {
     #[schema(max_length = 254)]
     email: String,
 }
+object_input!(ExpectedTargetInput);
 impl ExpectedTargetInput {
     fn trusted_comparison(&self) -> Result<super::operation::ExpectedTarget, AdminError> {
         if self.email.is_empty() || self.email.chars().count() > 254 {
@@ -1415,19 +1443,22 @@ impl AssignedRole {
     }
 }
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct RoleParameters {
     previous_role: AssignedRole,
     new_role: AssignedRole,
 }
+object_input!(RoleParameters);
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct EmptyParameters {}
+object_input!(EmptyParameters);
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct SessionParameters {
     management_id: Uuid,
 }
+object_input!(SessionParameters);
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChangeRoleAction {
@@ -1451,7 +1482,7 @@ pub(crate) enum UnsupportedEmptyAction {
 macro_rules! confirmation_input {
     ($name:ident, $action:ty, $parameters:ty) => {
         #[derive(Deserialize, ToSchema)]
-        #[serde(deny_unknown_fields)]
+        #[serde(remote = "Self", deny_unknown_fields)]
         pub(crate) struct $name {
             action: $action,
             target_user_id: Uuid,
@@ -1462,6 +1493,7 @@ macro_rules! confirmation_input {
             totp_code: String,
             parameters: $parameters,
         }
+        object_input!($name);
     };
 }
 confirmation_input!(RoleConfirmationInput, ChangeRoleAction, RoleParameters);
@@ -1522,21 +1554,24 @@ impl ConfirmationInput {
     }
 }
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct ProofInput {
     proof_id: Uuid,
     #[schema(write_only = true, min_length = 1, max_length = 256)]
     proof_secret: String,
 }
+object_input!(ProofInput);
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct RoleChangeInput {
+    /// The proof_id issued by C06 for this exact confirmed intention
     operation_id: Uuid,
     expected_target: ExpectedTargetInput,
     proof: ProofInput,
     previous_role: AssignedRole,
     new_role: AssignedRole,
 }
+object_input!(RoleChangeInput);
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ConfirmationResult {
     proof_id: Uuid,
@@ -1618,15 +1653,28 @@ async fn mutation_body<T: serde::de::DeserializeOwned>(
     Ok((token, input))
 }
 
-// The task owns its admission permit until the transaction resolves, even after disconnect
+fn reconciliation_reference(
+    operation_id: Option<Uuid>,
+    identity_checked: &std::sync::atomic::AtomicBool,
+) -> Option<Uuid> {
+    operation_id.filter(|_| identity_checked.load(std::sync::atomic::Ordering::Acquire))
+}
+
+// Own the database lease through bounded execution and cleanup after caller disconnect
 async fn admitted_mutation<F>(
     state: &AppState,
     token: &str,
     operation_id: Option<Uuid>,
+    identity_checked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     operation: F,
 ) -> Result<Response, AdminError>
 where
-    F: std::future::Future<Output = Result<Response, AdminError>> + Send + 'static,
+    F: for<'a> FnOnce(
+            &'a mut sqlx::PgConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Response, AdminError>> + Send + 'a>,
+        > + Send
+        + 'static,
 {
     let claims = crate::common::jwt::decode_access_token(token, &state.jwt_access_secret).map_err(
         |error| match error.kind() {
@@ -1642,16 +1690,85 @@ where
         .clone()
         .try_acquire_owned()
         .map_err(|_| AdminError::ServiceUnavailable)?;
+    let connection = AdministrativeConnection(std::sync::Arc::new(tokio::sync::Mutex::new(None)));
+    let mut recovery = AdministrativeReadRecovery::new(
+        connection.clone(),
+        AdministrativeAdmissionPermit(Some(permit)),
+    );
+    let pool = state.db.clone();
     let (reply, response) = tokio::sync::oneshot::channel();
+    let task_identity = identity_checked.clone();
     tokio::spawn(async move {
-        let _permit = permit;
-        let result = operation.await;
+        use sqlx::Connection;
+        if reply.is_closed() {
+            recovery.release();
+            return;
+        }
+        let acquired =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), pool.acquire()).await {
+                Ok(Ok(connection)) => connection,
+                Ok(Err(_)) | Err(_) => {
+                    recovery.release();
+                    let _ = reply.send(Err(AdminError::ServiceUnavailable));
+                    return;
+                }
+            };
+        if !recovery.store_acquired_connection(acquired) {
+            recovery.close_owned().await;
+            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            return;
+        }
+        if reply.is_closed() {
+            recovery.close_owned().await;
+            return;
+        }
+        let mut lease = connection.0.lock().await;
+        let Some(database) = lease.as_mut() else {
+            drop(lease);
+            recovery.release();
+            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            return;
+        };
+        let synchronized = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), database.ping()).await,
+            Ok(Ok(()))
+        );
+        if !synchronized {
+            drop(lease);
+            recovery.close_owned().await;
+            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            return;
+        }
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(30), operation(database)).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => Err(AdminError::OutcomeUnknown(reconciliation_reference(
+                operation_id,
+                &task_identity,
+            ))),
+        };
+        let uncertain = result
+            .as_ref()
+            .is_err_and(|error| matches!(error, AdminError::OutcomeUnknown(_)));
+        let synchronized = !uncertain
+            && matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), database.ping()).await,
+                Ok(Ok(()))
+            );
+        drop(lease);
+        if synchronized {
+            // A failed pool return cannot change an already acknowledged transaction outcome
+            let _ = recovery.return_owned().await;
+        } else {
+            // Discard a stalled or uncertain protocol stream instead of returning it to the pool
+            recovery.close_owned().await;
+        }
         let _ = reply.send(result);
     });
-    match tokio::time::timeout(std::time::Duration::from_secs(30), response).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => Err(AdminError::OutcomeUnknown(operation_id)),
-    }
+    response.await.map_err(|_| {
+        AdminError::OutcomeUnknown(reconciliation_reference(operation_id, &identity_checked))
+    })?
 }
 
 #[utoipa::path(post, path = "/admin/confirmations", tag = "admin", security(("bearer_auth" = [])), request_body = ConfirmationInput,
@@ -1705,30 +1822,39 @@ pub(crate) async fn confirmation_handler(
     };
     let task_state = state.clone();
     let task_token = token.clone();
-    admitted_mutation(&state, &token, None, async move {
-        let proof = super::confirmation::confirm_local_for_role(
-            &task_state,
-            &task_token,
-            input.target_user_id,
-            operation,
-            &expected,
-            &input.password,
-            &input.totp_code,
-        )
-        .await
-        .map_err(|e| mutation_error(e, None))?;
-        Ok(ApiResponse::ok(ConfirmationResult {
-            proof_id: proof.id(),
-            proof_secret: proof.secret().to_owned(),
-            expires_at: proof.expires_at(),
-        })
-        .into_response())
-    })
+    admitted_mutation(
+        &state,
+        &token,
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        move |connection| {
+            Box::pin(async move {
+                let proof = super::confirmation::confirm_local_for_role(
+                    &task_state,
+                    connection,
+                    &task_token,
+                    input.target_user_id,
+                    operation,
+                    &expected,
+                    &input.password,
+                    &input.totp_code,
+                )
+                .await
+                .map_err(|e| mutation_error(e, None))?;
+                Ok(ApiResponse::ok(ConfirmationResult {
+                    proof_id: proof.id(),
+                    proof_secret: proof.secret().to_owned(),
+                    expires_at: proof.expires_at(),
+                })
+                .into_response())
+            })
+        },
+    )
     .await
 }
 
 #[utoipa::path(patch, path = "/admin/users/{user_id}/role", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path, description = "Non-nil target UUID")), request_body = RoleChangeInput,
-    responses((status = 200, description = "Role, proof consumption and audit committed atomically; duplicate IDs are rejected, never replayed", body = OperationResponse),
+    responses((status = 200, description = "Role, proof consumption and audit committed atomically; operation_id must equal C06 proof_id; duplicate effects are rejected, never replayed", body = OperationResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
     (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_PROOF_INVALID", body = AdminErrorResponse),
@@ -1748,6 +1874,7 @@ pub(crate) async fn change_role_handler(
     let target = target_uuid(&raw)?;
     let (token, input): (_, RoleChangeInput) = mutation_body(request).await?;
     if input.operation_id.is_nil()
+        || input.operation_id != input.proof.proof_id
         || input.proof.proof_id.is_nil()
         || input.proof.proof_secret.is_empty()
         || input.proof.proof_secret.len() > 256
@@ -1761,30 +1888,47 @@ pub(crate) async fn change_role_handler(
     let operation_id = input.operation_id;
     let task_state = state.clone();
     let task_token = token.clone();
-    admitted_mutation(&state, &token, Some(operation_id), async move {
-        super::transaction::change_role(
-            &task_state,
-            &task_token,
-            target,
-            input.previous_role.policy_role(),
-            input.new_role.policy_role(),
-            &expected,
-            input.proof.proof_id,
-            &input.proof.proof_secret,
-            operation_id,
-        )
-        .await
-        .map_err(|e| mutation_error(e, Some(operation_id)))?;
-        Ok(ApiResponse::ok(OperationResult {
-            operation_id,
-            outcome: OperationOutcome::Committed,
-        })
-        .into_response())
-    })
+    let identity_checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_identity = identity_checked.clone();
+    admitted_mutation(
+        &state,
+        &token,
+        Some(operation_id),
+        identity_checked,
+        move |connection| {
+            Box::pin(async move {
+                super::transaction::change_role(
+                    &task_state,
+                    connection,
+                    &task_token,
+                    target,
+                    input.previous_role.policy_role(),
+                    input.new_role.policy_role(),
+                    &expected,
+                    input.proof.proof_id,
+                    &input.proof.proof_secret,
+                    operation_id,
+                    &task_identity,
+                )
+                .await
+                .map_err(|e| {
+                    mutation_error(
+                        e,
+                        reconciliation_reference(Some(operation_id), &task_identity),
+                    )
+                })?;
+                Ok(ApiResponse::ok(OperationResult {
+                    operation_id,
+                    outcome: OperationOutcome::Committed,
+                })
+                .into_response())
+            })
+        },
+    )
     .await
 }
 
-#[utoipa::path(get, path = "/admin/operations/{operation_id}", tag = "admin", security(("bearer_auth" = [])), params(("operation_id" = Uuid, Path, description = "Non-nil caller operation UUID")),
+#[utoipa::path(get, path = "/admin/operations/{operation_id}", tag = "admin", security(("bearer_auth" = [])), params(("operation_id" = Uuid, Path, description = "C06 proof UUID identifying the confirmed intention")),
     responses((status = 200, description = "Only an own exact-session successful role audit is committed; absent/foreign unknown does not mean failed or not executed", body = OperationResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),

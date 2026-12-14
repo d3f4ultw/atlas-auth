@@ -3939,6 +3939,30 @@ async fn s02_request(
     )
 }
 
+async fn s02_raw_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: String,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    request.extensions_mut().insert(ConnectInfo(test_addr()));
+    let response = app.clone().oneshot(request).await.expect("router request");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("JSON response"),
+    )
+}
+
 fn s02_expected(target: Uuid, role: &str) -> Value {
     serde_json::json!({"assigned_role": role, "status": "active", "email_verified": true, "email": format!("{target}@example.test")})
 }
@@ -4026,6 +4050,174 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .generate_current()
         .unwrap();
     let app = s02_app(&pools.runtime);
+    // Reject positional, duplicate and unknown fields without creating a proof or effect
+    let count_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    let confirmation = s02_confirmation(target.id, "user", "admin", &code);
+    let mut expected_array = confirmation.clone();
+    expected_array["expected_target"] = serde_json::json!([
+        "user",
+        "active",
+        true,
+        format!("{}@example.test", target.id)
+    ]);
+    let mut parameters_array = confirmation.clone();
+    parameters_array["parameters"] = serde_json::json!(["user", "admin"]);
+    let mut unknown_nested = confirmation.clone();
+    unknown_nested["expected_target"]["unexpected"] = Value::Bool(true);
+    let encoded = serde_json::to_string(&confirmation).unwrap();
+    let duplicate = format!("{{\"action\":\"change_role\",{}", &encoded[1..]);
+    let duplicate_nested = encoded.replacen(
+        "\"previous_role\":\"user\"",
+        "\"previous_role\":\"user\",\"previous_role\":\"user\"",
+        1,
+    );
+    assert_ne!(duplicate_nested, encoded);
+    for body in [
+        serde_json::json!([
+            confirmation["action"],
+            confirmation["target_user_id"],
+            confirmation["expected_target"],
+            confirmation["password"],
+            confirmation["totp_code"],
+            confirmation["parameters"]
+        ])
+        .to_string(),
+        expected_array.to_string(),
+        parameters_array.to_string(),
+        unknown_nested.to_string(),
+        duplicate,
+        duplicate_nested,
+    ] {
+        let (status, failure) =
+            s02_raw_request(&app, "POST", "/admin/confirmations", &owner.token, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let dummy_id = Uuid::new_v4();
+    let dummy_proof = serde_json::json!({"proof_id":dummy_id,"proof_secret":"invalid-synthetic"});
+    let mutation = s02_mutation(target.id, "user", "admin", &dummy_proof, dummy_id);
+    let mut proof_array = mutation.clone();
+    proof_array["proof"] = serde_json::json!([dummy_id, "invalid-synthetic"]);
+    let mut expected_array = mutation.clone();
+    expected_array["expected_target"] = serde_json::json!([
+        "user",
+        "active",
+        true,
+        format!("{}@example.test", target.id)
+    ]);
+    let mut unknown_proof = mutation.clone();
+    unknown_proof["proof"]["unexpected"] = Value::Bool(true);
+    let encoded = serde_json::to_string(&mutation).unwrap();
+    let duplicate = format!("{{\"new_role\":\"admin\",{}", &encoded[1..]);
+    for body in [
+        serde_json::json!([
+            mutation["operation_id"],
+            mutation["expected_target"],
+            mutation["proof"],
+            mutation["previous_role"],
+            mutation["new_role"]
+        ])
+        .to_string(),
+        proof_array.to_string(),
+        expected_array.to_string(),
+        unknown_proof.to_string(),
+        duplicate,
+    ] {
+        let (status, failure) = s02_raw_request(
+            &app,
+            "PATCH",
+            &format!("/admin/users/{}/role", target.id),
+            &owner.token,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(count_before, count_after);
+    let unchanged: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
+        .bind(target.id)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, "user");
+
+    // An unauthorized actor is rejected while a separate connection holds the target row
+    let mut target_gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
+        .bind(target.id)
+        .execute(&mut *target_gate)
+        .await
+        .unwrap();
+    let (status, unauthorized) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &user.token,
+            Some(s02_confirmation(target.id, "user", "admin", &code)),
+        ),
+    )
+    .await
+    .expect("unauthorized request must not wait for target lock");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(unauthorized["error"]["code"], "ADMIN_FORBIDDEN");
+    target_gate.rollback().await.unwrap();
+
+    // Rejections before password verification do not spend the Owner password-attempt budget
+    let stale_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let mut stale_request = s02_confirmation(stale_target.id, "user", "admin", &code);
+    stale_request["expected_target"]["email"] = Value::String("stale-s02@example.test".into());
+    for _ in 0..6 {
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(stale_request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(failure["error"]["code"], "ADMIN_STATE_CONFLICT");
+    }
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let _valid_after_stale =
+        s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
+    let revoked_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,revoked_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour',clock_timestamp(),'password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2").bind(revoked_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let revoked_token = encode_access_token(JWT_SECRET, owner.id, revoked_session, 3600).unwrap();
+    for _ in 0..6 {
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &revoked_token,
+            Some(s02_confirmation(stale_target.id, "user", "admin", &code)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(failure["error"]["code"], "SESSION_REVOKED");
+    }
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let _valid_after_revoked =
+        s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
+
     for actor in [&admin, &support, &user] {
         let (status, _) = s02_request(
             &app,
@@ -4268,6 +4460,10 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .await
         .unwrap();
     let demotion_app = s02_app(&pools.runtime);
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
     let mut input = s02_confirmation(inactive_admin.id, "admin", "user", &code);
     input["expected_target"]["status"] = Value::String("disabled".into());
     let (status, confirmed) = s02_request(
@@ -4279,7 +4475,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let demotion_id = Uuid::new_v4();
+    let demotion_id = Uuid::parse_str(confirmed["data"]["proof_id"].as_str().unwrap()).unwrap();
     let mut input = s02_mutation(
         inactive_admin.id,
         "admin",
@@ -4335,12 +4531,53 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .generate_current()
         .unwrap();
     let proof = s02_confirm(&app, &owner, target.id, "user", "admin", &code).await;
+    let proof_id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+    // A historical unbound event cannot serve as a receipt for this new proof contract
+    let legacy_operation = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.administrative_audit_events(event_id,actor_kind,actor_user_id,actor_session_id,target_user_id,actor_effective_role,action,outcome,reason,before_role,after_role,correlation_id) VALUES($1,'user',$2,$3,$4,'owner','role_changed','success','role_assignment','user','admin',$5)").bind(legacy_operation).bind(owner.id).bind(owner.session).bind(target.id).bind(Uuid::new_v4()).execute(&pools.setup).await.unwrap();
+    let (status, legacy_receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{legacy_operation}"),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy_receipt["data"]["outcome"], "unknown");
+    let (effective_expiry, primary_earlier): (chrono::DateTime<chrono::Utc>,bool)=sqlx::query_as("SELECT LEAST(primary_verified_at+interval '5 minutes',totp_verified_at+interval '5 minutes',expires_at), primary_verified_at < totp_verified_at FROM public.administrative_action_proofs WHERE id=$1").bind(proof_id).fetch_one(&pools.setup).await.unwrap();
+    assert!(
+        primary_earlier,
+        "password verification timestamp precedes TOTP evidence"
+    );
+    let advertised = chrono::DateTime::parse_from_rfc3339(proof["expires_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        advertised, effective_expiry,
+        "advertised proof deadline matches effective database evidence"
+    );
     assert_eq!(s02_proof_state(&pools.setup, &proof).await, (false, true));
-    let op = Uuid::new_v4();
+    let op = proof_id;
     let changed = s02_mutation(target.id, "user", "admin", &proof, op);
+    // A different operation identifier is invalid and cannot consume the proof or create an event
+    let mismatched_id = Uuid::new_v4();
+    let mismatched = s02_mutation(target.id, "user", "admin", &proof, mismatched_id);
+    let (status, failure) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner.token,
+        Some(mismatched),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(failure["error"]["code"], "ADMIN_INVALID_REQUEST");
+    let unchanged: (String,bool,i64)=sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2").bind(target.id).bind(proof_id).bind(mismatched_id).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(unchanged, ("user".into(), false, 0));
     // C07 independently rejects every ordinary non-Owner role with no protected effect
     for denied_actor in [&admin, &support, &user] {
-        let denied_operation = Uuid::new_v4();
+        let denied_operation = op;
         let mut denied_body = changed.clone();
         denied_body["operation_id"] = serde_json::json!(denied_operation);
         let (status, denied) = s02_request(
@@ -4357,7 +4594,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
             .bind(target.id).bind(Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap()).bind(denied_operation).fetch_one(&pools.setup).await.unwrap();
         assert_eq!(protected, ("user".into(), false, 0));
     }
-    let stale_operation = Uuid::new_v4();
+    let stale_operation = op;
     let mut stale_visible = changed.clone();
     stale_visible["operation_id"] = serde_json::json!(stale_operation);
     stale_visible["expected_target"]["email"] = Value::String("stale@example.test".into());
@@ -4497,8 +4734,8 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         Some(s02_mutation(target.id, "admin", "user", &demotion, op)),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(conflict["error"]["code"], "ADMIN_OPERATION_CONFLICT");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(conflict["error"]["code"], "ADMIN_INVALID_REQUEST");
     assert!(!s02_proof_state(&pools.setup, &demotion).await.0);
     let role: String = sqlx::query_scalar("SELECT role FROM public.users WHERE id=$1")
         .bind(target.id)
@@ -4506,7 +4743,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .await
         .unwrap();
     assert_eq!(role, "admin");
-    let new_op = Uuid::new_v4();
+    let new_op = Uuid::parse_str(demotion["proof_id"].as_str().unwrap()).unwrap();
     let (status, _) = s02_request(
         &app,
         "PATCH",
@@ -4544,8 +4781,8 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .generate_current()
         .unwrap();
     let race_proof = s02_confirm(&app, &owner, other_target.id, "user", "support", &code).await;
-    let race_id_one = Uuid::new_v4();
-    let race_id_two = Uuid::new_v4();
+    let race_id_one = Uuid::parse_str(race_proof["proof_id"].as_str().unwrap()).unwrap();
+    let race_id_two = race_id_one;
     let path = format!("/admin/users/{}/role", other_target.id);
     let (status, foreign_proof) = s02_request(
         &app,
@@ -4557,7 +4794,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
             "user",
             "support",
             &race_proof,
-            Uuid::new_v4(),
+            race_id_one,
         )),
     )
     .await;
@@ -4631,7 +4868,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
             .generate_current()
             .unwrap();
         let role_proof = s02_confirm(&app, &owner, other_target.id, before, after, &code).await;
-        let operation = Uuid::new_v4();
+        let operation = Uuid::parse_str(role_proof["proof_id"].as_str().unwrap()).unwrap();
         let (status, _) = s02_request(
             &app,
             "PATCH",
@@ -4676,7 +4913,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .fetch_one(&mut *expiry_gate)
         .await
         .unwrap();
-    let expiry_operation = Uuid::new_v4();
+    let expiry_operation = expiry_id;
     let expiry_body = s02_mutation(
         expiry_target.id,
         "user",
@@ -4738,7 +4975,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .generate_current()
         .unwrap();
     let fault_proof = s02_confirm(&app, &owner, fault_target.id, "user", "admin", &code).await;
-    let failed_op = Uuid::new_v4();
+    let failed_op = Uuid::parse_str(fault_proof["proof_id"].as_str().unwrap()).unwrap();
     let audit_fault=format!("CREATE FUNCTION public.s02_fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_id = '{failed_op}'::uuid THEN RAISE EXCEPTION 'isolated audit fault'; END IF; RETURN NEW; END $$; CREATE TRIGGER s02_fail_audit BEFORE INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.s02_fail_audit();");
     sqlx::raw_sql(&audit_fault)
         .execute(&pools.setup)
@@ -4781,7 +5018,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .execute(&pools.setup)
         .await
         .unwrap();
-    let effect_op = Uuid::new_v4();
+    let effect_op = failed_op;
     let (status, _) = s02_request(
         &app,
         "PATCH",
@@ -4827,7 +5064,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         .unwrap();
     let stale_proof = s02_confirm(&app, &owner, stale_target.id, "user", "admin", &code).await;
     sqlx::query("UPDATE public.users SET administrative_security_epoch=administrative_security_epoch+1 WHERE id=$1").bind(stale_target.id).execute(&pools.setup).await.unwrap();
-    let stale_op = Uuid::new_v4();
+    let stale_op = Uuid::parse_str(stale_proof["proof_id"].as_str().unwrap()).unwrap();
     let (status, _) = s02_request(
         &app,
         "PATCH",
@@ -4861,7 +5098,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
 
     // A delayed audit exhausts proof lifetime inside the transaction before final checks
     let proof_id = Uuid::parse_str(fault_proof["proof_id"].as_str().unwrap()).unwrap();
-    let expired_op = Uuid::new_v4();
+    let expired_op = proof_id;
     let delay=format!("CREATE FUNCTION public.s02_delay_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_id = '{expired_op}'::uuid THEN PERFORM nextval('public.s02_final_expiry_marker'); PERFORM pg_sleep(2); END IF; RETURN NEW; END $$; CREATE TRIGGER s02_delay_audit AFTER INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.s02_delay_audit();");
     sqlx::query("CREATE SEQUENCE public.s02_final_expiry_marker")
         .execute(&pools.setup)
@@ -4920,6 +5157,94 @@ async fn s02_http_confirmation_roles_proof_and_status() {
     assert_eq!(count, 0);
     sqlx::raw_sql("DROP TRIGGER s02_delay_audit ON public.administrative_audit_events; DROP FUNCTION public.s02_delay_audit(); DROP SEQUENCE public.s02_final_expiry_marker;").execute(&pools.setup).await.unwrap();
 
+    // Proof insertion cannot commit when its exact actor session expires during a controlled wait
+    let expiry_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour','password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2").bind(expiry_session).bind(owner.id).execute(&pools.setup).await.unwrap();
+    let expiry_token = encode_access_token(JWT_SECRET, owner.id, expiry_session, 3600).unwrap();
+    let expiry_confirm_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let role = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").unwrap();
+    assert!(role
+        .bytes()
+        .all(|value| value.is_ascii_alphanumeric() || value == b'_'));
+    let trigger = format!("CREATE SEQUENCE public.s02_confirmation_wait_marker; GRANT USAGE ON SEQUENCE public.s02_confirmation_wait_marker TO {role}; CREATE FUNCTION public.s02_confirmation_wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.actor_session_id = '{expiry_session}'::uuid THEN PERFORM nextval('public.s02_confirmation_wait_marker'); PERFORM pg_advisory_xact_lock(46214095501); END IF; RETURN NEW; END $$; CREATE TRIGGER s02_confirmation_wait AFTER INSERT ON public.administrative_action_proofs FOR EACH ROW EXECUTE FUNCTION public.s02_confirmation_wait();");
+    sqlx::raw_sql(&trigger).execute(&pools.setup).await.unwrap();
+    let mut gate = pools.setup.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(46214095501)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    let deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("UPDATE public.sessions SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1 RETURNING expires_at").bind(expiry_session).fetch_one(&pools.setup).await.unwrap();
+    let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let app_for_expiry = app.clone();
+    let body = s02_confirmation(expiry_confirm_target.id, "user", "admin", &code);
+    let pending = tokio::spawn(async move {
+        s02_request(
+            &app_for_expiry,
+            "POST",
+            "/admin/confirmations",
+            &expiry_token,
+            Some(body),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+        loop {
+            let reached: bool =
+                sqlx::query_scalar("SELECT is_called FROM public.s02_confirmation_wait_marker")
+                    .fetch_one(&pools.setup)
+                    .await
+                    .unwrap();
+            if reached {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("proof insertion did not reach controlled gate");
+    wait_for_blocker(&pools.setup, gate_pid).await;
+    let live: bool = sqlx::query_scalar("SELECT clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert!(live, "session is live when proof insertion reaches gate");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let expired: bool = sqlx::query_scalar("SELECT clock_timestamp() >= $1")
+                .bind(deadline)
+                .fetch_one(&pools.setup)
+                .await
+                .unwrap();
+            if expired {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("database clock did not reach session expiry");
+    gate.rollback().await.unwrap();
+    let (status, response) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(response["error"]["code"], "SESSION_EXPIRED");
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_action_proofs WHERE actor_session_id=$1",
+    )
+    .bind(expiry_session)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(persisted, 0, "expired session cannot leave an issued proof");
+    sqlx::raw_sql("DROP TRIGGER s02_confirmation_wait ON public.administrative_action_proofs; DROP FUNCTION public.s02_confirmation_wait(); DROP SEQUENCE public.s02_confirmation_wait_marker;").execute(&pools.setup).await.unwrap();
+
     // Later-stage mutation routes remain absent in the real production router
     for suffix in [
         "suspend",
@@ -4962,7 +5287,7 @@ async fn s02_http_confirmation_roles_proof_and_status() {
         &code,
     )
     .await;
-    let epoch_op = Uuid::new_v4();
+    let epoch_op = Uuid::parse_str(epoch_proof["proof_id"].as_str().unwrap()).unwrap();
     sqlx::query("UPDATE public.users SET administrative_security_epoch=administrative_security_epoch+1 WHERE id=$1").bind(owner.id).execute(&pools.setup).await.unwrap();
     let path = format!("/admin/users/{}/role", epoch_target.id);
     let body = s02_mutation(epoch_target.id, "user", "admin", &epoch_proof, epoch_op);

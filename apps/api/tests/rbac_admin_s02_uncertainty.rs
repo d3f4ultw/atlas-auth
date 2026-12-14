@@ -128,6 +128,10 @@ struct Fault {
     command: &'static [u8],
     armed: AtomicBool,
     seen: AtomicUsize,
+    commits: AtomicUsize,
+    begins: AtomicUsize,
+    stalled: AtomicBool,
+    completed: AtomicUsize,
     reached: tokio::sync::Notify,
 }
 struct Proxy {
@@ -150,6 +154,10 @@ impl Proxy {
             command,
             armed: AtomicBool::new(false),
             seen: AtomicUsize::new(0),
+            commits: AtomicUsize::new(0),
+            begins: AtomicUsize::new(0),
+            stalled: AtomicBool::new(false),
+            completed: AtomicUsize::new(0),
             reached: tokio::sync::Notify::new(),
         });
         let shared = fault.clone();
@@ -175,7 +183,7 @@ impl Proxy {
     }
     async fn pool(&self, options: PgConnectOptions) -> PgPool {
         PgPoolOptions::new()
-            .max_connections(2)
+            .max_connections(8)
             .acquire_timeout(Duration::from_secs(5))
             .connect_with(
                 options
@@ -241,9 +249,43 @@ async fn relay(client: TcpStream, server: TcpStream, fault: Arc<Fault>) {
                 }
                 if !startup
                     && pending[0] == b'Q'
+                    && frontend_fault.armed.load(Ordering::SeqCst)
                     && pending[5..frame]
                         .strip_suffix(&[0])
-                        .is_some_and(|sql| sql.eq_ignore_ascii_case(frontend_fault.command))
+                        .is_some_and(|sql| sql.eq_ignore_ascii_case(b"BEGIN"))
+                {
+                    frontend_fault.begins.fetch_add(1, Ordering::SeqCst);
+                }
+                if !startup
+                    && pending[0] == b'P'
+                    && frontend_fault.command == b"PROOF_BINDING"
+                    && pending[5..frame]
+                        .windows(b"FROM public.administrative_action_proofs WHERE id".len())
+                        .any(|window| {
+                            window == b"FROM public.administrative_action_proofs WHERE id"
+                        })
+                    && frontend_fault.armed.load(Ordering::SeqCst)
+                {
+                    frontend_fault.seen.fetch_add(1, Ordering::SeqCst);
+                    frontend_target.store(true, Ordering::SeqCst);
+                }
+                if !startup
+                    && pending[0] == b'Q'
+                    && frontend_fault.armed.load(Ordering::SeqCst)
+                    && pending[5..frame]
+                        .strip_suffix(&[0])
+                        .is_some_and(|sql| sql.eq_ignore_ascii_case(b"COMMIT"))
+                {
+                    frontend_fault.commits.fetch_add(1, Ordering::SeqCst);
+                }
+                if !startup
+                    && pending[0] == b'Q'
+                    && pending[5..frame].strip_suffix(&[0]).is_some_and(|sql| {
+                        sql.eq_ignore_ascii_case(frontend_fault.command)
+                            || (frontend_fault.command == b"TERMINAL"
+                                && (sql.eq_ignore_ascii_case(b"COMMIT")
+                                    || sql.eq_ignore_ascii_case(b"ROLLBACK")))
+                    })
                     && frontend_fault.armed.load(Ordering::SeqCst)
                 {
                     frontend_fault.seen.fetch_add(1, Ordering::SeqCst);
@@ -264,6 +306,12 @@ async fn relay(client: TcpStream, server: TcpStream, fault: Arc<Fault>) {
             if n == 0 {
                 break;
             }
+            if fault.command == b"PROOF_BINDING" && targeted.load(Ordering::SeqCst) {
+                // Withhold the prepared proof query response before any binding evidence reaches the app
+                fault.completed.fetch_add(1, Ordering::SeqCst);
+                fault.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
             pending.extend_from_slice(&bytes[..n]);
             let mut ready = false;
             loop {
@@ -281,7 +329,12 @@ async fn relay(client: TcpStream, server: TcpStream, fault: Arc<Fault>) {
             }
             if ready && targeted.load(Ordering::SeqCst) {
                 // The server completed COMMIT/ROLLBACK, but the client receives no acknowledgement
+                fault.completed.fetch_add(1, Ordering::SeqCst);
                 fault.reached.notify_one();
+                if fault.stalled.load(Ordering::SeqCst) {
+                    // Keep both sockets open until the bounded application supervisor disposes its lease
+                    std::future::pending::<()>().await;
+                }
                 break;
             }
             cw.write_all(&bytes[..n]).await?;
@@ -338,7 +391,7 @@ async fn s02_production_ack_loss_and_disconnect_reconcile_without_replay() {
     ] {
         let target = actor(&pools.setup, &encrypted, &hash).await;
         let proof = confirm(&direct, &owner, target.id, &secret).await;
-        let id = Uuid::new_v4();
+        let id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
         let proxy = Proxy::start(&options, command).await;
         let runtime = proxy.pool(options.clone()).await;
         let fault_app = app(runtime.clone());
@@ -404,12 +457,289 @@ async fn s02_production_ack_loss_and_disconnect_reconcile_without_replay() {
             result["data"]["outcome"],
             if committed { "committed" } else { "unknown" }
         );
+        // A fresh confirmed intention cannot reuse this attempt's operation identity
+        let other = actor(&pools.setup, &encrypted, &hash).await;
+        let other_proof = confirm(&direct, &owner, other.id, &secret).await;
+        let other_id = Uuid::parse_str(other_proof["proof_id"].as_str().unwrap()).unwrap();
+        let (status, mismatch) = request(
+            &fault_app,
+            "PATCH",
+            &format!("/admin/users/{}/role", other.id),
+            &owner.token,
+            Some(mutation(other.id, &other_proof, id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(mismatch["error"]["code"], "ADMIN_INVALID_REQUEST");
+        assert!(mismatch["error"].get("operation_id").is_none());
+        assert_eq!(
+            state(&pools.setup, other.id, &other_proof, other_id).await,
+            ("user".into(), false, 0)
+        );
+        assert_eq!(proxy.fault.begins.load(Ordering::SeqCst), 1, "mismatched fresh proof cannot begin a transaction or reach lost rollback acknowledgement");
+        assert_eq!(
+            proxy.fault.seen.load(Ordering::SeqCst),
+            1,
+            "mismatched identity sends no terminal query to the armed fault proxy"
+        );
+        if committed {
+            let body = mutation(other.id, &other_proof, other_id);
+            let path = format!("/admin/users/{}/role", other.id);
+            let (first, second) = tokio::join!(
+                request(&direct, "PATCH", &path, &owner.token, Some(body.clone())),
+                request(&direct, "PATCH", &path, &owner.token, Some(body))
+            );
+            assert_eq!(
+                usize::from(first.0 == StatusCode::OK) + usize::from(second.0 == StatusCode::OK),
+                1,
+                "concurrent identical confirmed identity has one winner"
+            );
+            assert_eq!(
+                state(&pools.setup, other.id, &other_proof, other_id).await,
+                ("admin".into(), true, 1)
+            );
+            let (status, result) = request(
+                &direct,
+                "GET",
+                &format!("/admin/operations/{other_id}"),
+                &owner.token,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["data"]["outcome"], "committed");
+        }
         runtime.close().await;
         proxy.stop().await;
     }
+    // Stalled COMMIT and ROLLBACK acknowledgements exhaust the shared budget temporarily
+    let application = format!("s02_stalled_{}", Uuid::new_v4().simple());
+    let proxy = Proxy::start(&options, b"TERMINAL").await;
+    let runtime = proxy
+        .pool(options.clone().application_name(&application))
+        .await;
+    let stalled_app = app(runtime.clone());
+    let mut mutations = Vec::new();
+    let mut outcomes = Vec::new();
+    for index in 0..4 {
+        let target = actor(&pools.setup, &encrypted, &hash).await;
+        let proof = confirm(&direct, &owner, target.id, &secret).await;
+        let operation = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+        outcomes.push((target.id, proof, operation, index % 2 == 0));
+    }
+    let rejected_ids = outcomes
+        .iter()
+        .filter(|entry| !entry.3)
+        .map(|entry| format!("'{}'::uuid", entry.2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let fault = format!("CREATE FUNCTION public.s02_stall_audit_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_id=ANY(ARRAY[{rejected_ids}]) THEN RAISE EXCEPTION 'isolated stalled rollback fault'; END IF; RETURN NEW; END $$; CREATE TRIGGER s02_stall_audit_fault BEFORE INSERT ON public.administrative_audit_events FOR EACH ROW EXECUTE FUNCTION public.s02_stall_audit_fault();");
+    sqlx::raw_sql(&fault).execute(&pools.setup).await.unwrap();
+    let target_ids = outcomes
+        .iter()
+        .map(|entry| format!("'{}'::uuid", entry.0))
+        .collect::<Vec<_>>()
+        .join(",");
+    let marker = format!("CREATE SEQUENCE public.s02_stall_effect_attempts; CREATE FUNCTION public.s02_stall_effect_marker() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id=ANY(ARRAY[{target_ids}]) AND NEW.role<>OLD.role THEN PERFORM nextval('public.s02_stall_effect_attempts'); END IF; RETURN NEW; END $$; CREATE TRIGGER s02_stall_effect_marker BEFORE UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.s02_stall_effect_marker();");
+    sqlx::raw_sql(&marker).execute(&pools.setup).await.unwrap();
+    let runtime_role = std::env::var("AUTH_CLOSURE_RUNTIME_ROLE").unwrap();
+    assert!(runtime_role
+        .bytes()
+        .all(|v| v.is_ascii_alphanumeric() || v == b'_'));
+    sqlx::query(&format!(
+        "GRANT USAGE ON SEQUENCE public.s02_stall_effect_attempts TO {runtime_role}"
+    ))
+    .execute(&pools.setup)
+    .await
+    .unwrap();
+    proxy.fault.stalled.store(true, Ordering::SeqCst);
+    proxy.arm();
+    let started = tokio::time::Instant::now();
+    for (target, proof, operation, _) in &outcomes {
+        let body = mutation(*target, proof, *operation);
+        let path = format!("/admin/users/{target}/role");
+        let route = stalled_app.clone();
+        let token = owner.token.clone();
+        mutations.push(tokio::spawn(async move {
+            request(&route, "PATCH", &path, &token, Some(body)).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while proxy.fault.completed.load(Ordering::SeqCst) != 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all four real terminal commands reach withheld acknowledgement barriers");
+    assert!(
+        mutations.iter().all(|task| !task.is_finished()),
+        "proxy keeps transports stalled rather than reporting an early disconnect"
+    );
+    let backends: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT pid,backend_start::text FROM pg_catalog.pg_stat_activity WHERE application_name=$1",
+    )
+    .bind(&application)
+    .fetch_all(&pools.runtime)
+    .await
+    .unwrap();
+    assert_eq!(
+        backends.len(),
+        4,
+        "each admitted mutation owns one distinct database lease"
+    );
+    let (status, _) = request(
+        &stalled_app,
+        "GET",
+        &format!("/admin/operations/{}", outcomes[0].2),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transient shared admission saturation is observable"
+    );
+    for pending in mutations {
+        let (status, result) = tokio::time::timeout(Duration::from_secs(40), pending)
+            .await
+            .expect("mutation execution and disposal have a real deadline")
+            .unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(result["error"]["code"], "ADMIN_OUTCOME_UNKNOWN");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "bounded deadline includes safe lease disposal"
+    );
+    assert_eq!(
+        proxy.fault.begins.load(Ordering::SeqCst),
+        4,
+        "no stalled attempt restarts even if replay would stop before the effect"
+    );
+    let terminal_commands = proxy.fault.seen.load(Ordering::SeqCst);
+    assert!(
+        terminal_commands >= 4,
+        "terminal commands include safe queued rollback cleanup"
+    );
+    let effects: (i64, bool) =
+        sqlx::query_as("SELECT last_value,is_called FROM public.s02_stall_effect_attempts")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        (4, true),
+        "each role effect is attempted exactly once, including rolled-back effects"
+    );
+    assert_eq!(
+        proxy.fault.commits.load(Ordering::SeqCst),
+        2,
+        "only the two successful effects send COMMIT without replay"
+    );
+    proxy.fault.armed.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let mut remaining = 0;
+            for (pid, start) in &backends {
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_catalog.pg_stat_activity WHERE pid=$1 AND backend_start::text=$2)")
+                    .bind(pid).bind(start).fetch_one(&pools.runtime).await.unwrap();
+                remaining += usize::from(exists);
+            }
+            if remaining == 0 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("every uncertain PostgreSQL backend is disposed");
+    for (target, proof, operation, committed) in outcomes {
+        assert_eq!(
+            state(&pools.setup, target, &proof, operation).await,
+            if committed {
+                ("admin".into(), true, 1)
+            } else {
+                ("user".into(), false, 0)
+            }
+        );
+        let (status, result) = request(
+            &stalled_app,
+            "GET",
+            &format!("/admin/operations/{operation}"),
+            &owner.token,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "same AppState regains administrative admission and C08 after disposal"
+        );
+        assert_eq!(
+            result["data"]["outcome"],
+            if committed { "committed" } else { "unknown" }
+        );
+    }
+    sqlx::raw_sql("DROP TRIGGER s02_stall_audit_fault ON public.administrative_audit_events; DROP FUNCTION public.s02_stall_audit_fault(); DROP TRIGGER s02_stall_effect_marker ON public.users; DROP FUNCTION public.s02_stall_effect_marker(); DROP SEQUENCE public.s02_stall_effect_attempts;").execute(&pools.setup).await.unwrap();
+    assert!(
+        runtime.size() <= 8,
+        "recovery preserves the configured pool bound"
+    );
+    runtime.close().await;
+    proxy.stop().await;
+
+    // A deadline before proof binding cannot advertise any reconciliation reference
     let target = actor(&pools.setup, &encrypted, &hash).await;
     let proof = confirm(&direct, &owner, target.id, &secret).await;
-    let id = Uuid::new_v4();
+    let id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
+    let proxy = Proxy::start(&options, b"PROOF_BINDING").await;
+    let runtime = proxy.pool(options.clone()).await;
+    let before_binding_app = app(runtime.clone());
+    proxy.arm();
+    let route = before_binding_app.clone();
+    let token = owner.token.clone();
+    let body = mutation(target.id, &proof, id);
+    let path = format!("/admin/users/{}/role", target.id);
+    let pending =
+        tokio::spawn(async move { request(&route, "PATCH", &path, &token, Some(body)).await });
+    tokio::time::timeout(Duration::from_secs(5), proxy.fault.reached.notified())
+        .await
+        .expect("prebinding proof query reaches retained-socket fault barrier");
+    let (status, result) = tokio::time::timeout(Duration::from_secs(40), pending)
+        .await
+        .expect("prebinding transport stall resolves within supervisor deadline")
+        .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(result["error"]["code"], "ADMIN_OUTCOME_UNKNOWN");
+    assert!(
+        result["error"].get("operation_id").is_none(),
+        "unestablished identity has no misleading reconciliation reference"
+    );
+    assert_eq!(
+        state(&pools.setup, target.id, &proof, id).await,
+        ("user".into(), false, 0)
+    );
+    assert_eq!(
+        proxy.fault.seen.load(Ordering::SeqCst),
+        1,
+        "prebinding query is never retried after timeout"
+    );
+    assert_eq!(proxy.fault.begins.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.fault.commits.load(Ordering::SeqCst), 0);
+    proxy.fault.armed.store(false, Ordering::SeqCst);
+    let (status, result) = request(
+        &before_binding_app,
+        "GET",
+        &format!("/admin/operations/{id}"),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["data"]["outcome"], "unknown");
+    runtime.close().await;
+    proxy.stop().await;
+
+    let target = actor(&pools.setup, &encrypted, &hash).await;
+    let proof = confirm(&direct, &owner, target.id, &secret).await;
+    let id = Uuid::parse_str(proof["proof_id"].as_str().unwrap()).unwrap();
     let mut gate = pools.setup.begin().await.unwrap();
     sqlx::query("SELECT id FROM public.users WHERE id=$1 FOR UPDATE")
         .bind(target.id)

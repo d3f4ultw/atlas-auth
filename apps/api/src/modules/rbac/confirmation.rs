@@ -3,7 +3,7 @@
 //! These entry points do not expose an HTTP route or authorize a mutation
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{Postgres, Transaction};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     operation::{ExpectedTarget, MutationError, SensitiveOperation},
-    transaction::{lock_scope, lock_scope_for_expected, LockedScope},
+    transaction::{lock_scope, lock_scope_for_expected, lock_scope_for_issuance, LockedScope},
 };
 
 const CONFIRMATION_SECONDS: i64 = 300;
@@ -101,8 +101,8 @@ fn limit_google_attempt(limiter: &VolatileRateLimiter, actor_id: Uuid) -> AppRes
     }
 }
 
-async fn begin_bounded(state: &AppState) -> AppResult<Transaction<'_, Postgres>> {
-    let mut tx = state.db.begin().await?;
+async fn begin_bounded(connection: &mut PgConnection) -> AppResult<Transaction<'_, Postgres>> {
+    let mut tx = connection.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
@@ -181,14 +181,18 @@ fn evidence_is_fresh(
         && totp_verified_at > oldest
 }
 
+fn effective_expiration(primary: DateTime<Utc>, totp: DateTime<Utc>) -> DateTime<Utc> {
+    primary.min(totp) + Duration::seconds(CONFIRMATION_SECONDS)
+}
+
 async fn issue_proof(
     tx: &mut Transaction<'_, Postgres>,
     operation: SensitiveOperation,
     primary: VerifiedPrimary,
     totp_verified_at: DateTime<Utc>,
     challenge_expires_at: Option<DateTime<Utc>>,
-) -> AppResult<IssuedActionProof> {
-    let scope = lock_scope(
+) -> Result<IssuedActionProof, MutationError> {
+    let scope = lock_scope_for_issuance(
         tx,
         primary.actor_id,
         primary.session_id,
@@ -204,10 +208,28 @@ async fn issue_proof(
         || !evidence_is_fresh(primary.verified_at, totp_verified_at, now)
         || challenge_expires_at.is_some_and(|expires_at| expires_at <= now)
     {
-        return Err(confirmation_denied());
+        return Err(MutationError::ConfirmationFailed);
     }
 
-    let id = Uuid::new_v4();
+    let mut id = Uuid::new_v4();
+    for attempt in 0..3 {
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(AppError::from)?;
+        if !occupied {
+            break;
+        }
+        if attempt == 2 {
+            return Err(MutationError::App(AppError::Internal(
+                "unable to allocate administrative proof identity".into(),
+            )));
+        }
+        id = Uuid::new_v4();
+    }
     let secret = tokens::generate_refresh_token();
     let secret_hash = tokens::hash_refresh_token(&secret);
     sqlx::query(
@@ -230,16 +252,34 @@ async fn issue_proof(
     .bind(primary.verified_at)
     .bind(totp_verified_at)
     .execute(&mut **tx)
+    .await
+    .map_err(AppError::from)?;
+    let final_scope = lock_scope_for_issuance(
+        tx,
+        primary.actor_id,
+        primary.session_id,
+        primary.target_id,
+        operation,
+    )
     .await?;
+    let final_time = database_time(tx).await?;
+    if final_scope.actor_epoch != primary.security_epoch
+        || final_scope.target_state_digest != primary.target_state_digest
+        || !evidence_is_fresh(primary.verified_at, totp_verified_at, final_time)
+        || challenge_expires_at.is_some_and(|expires_at| expires_at <= final_time)
+    {
+        return Err(MutationError::ConfirmationFailed);
+    }
     Ok(IssuedActionProof {
         id,
         secret,
-        expires_at: totp_verified_at + Duration::seconds(CONFIRMATION_SECONDS),
+        expires_at: effective_expiration(primary.verified_at, totp_verified_at),
     })
 }
 
 pub(crate) async fn confirm_local_for_role(
     state: &AppState,
+    connection: &mut PgConnection,
     access_token: &str,
     target_id: Uuid,
     operation: SensitiveOperation,
@@ -257,8 +297,7 @@ pub(crate) async fn confirm_local_for_role(
     let actor_id = claims.sub;
     let session_id = claims.sid;
     let password_key = failure_key(actor_id, MfaOperation::Password);
-    limit_attempt(state, &password_key)?;
-    let mut tx = begin_bounded(state).await?;
+    let mut tx = begin_bounded(connection).await?;
     let scope = lock_scope_for_expected(
         &mut tx, actor_id, session_id, target_id, operation, expected,
     )
@@ -270,6 +309,7 @@ pub(crate) async fn confirm_local_for_role(
         .password_hash
         .as_deref()
         .ok_or(MutationError::Forbidden)?;
+    limit_attempt(state, &password_key)?;
     if !crypto::verify_password(password, password_hash)
         .map_err(|_| AppError::Internal("password verification failed".into()))?
     {
@@ -310,8 +350,8 @@ pub(crate) async fn confirm_local(
     let actor_id = context.user.id;
     let session_id = context.session.id;
     let password_key = failure_key(actor_id, MfaOperation::Password);
-    limit_attempt(state, &password_key)?;
-    let mut tx = begin_bounded(state).await?;
+    let mut connection = state.db.acquire().await?;
+    let mut tx = begin_bounded(&mut connection).await?;
     let scope = lock_scope(&mut tx, actor_id, session_id, target_id, operation).await?;
     let user = users::repository::find_user_by_id(&mut *tx, actor_id)
         .await?
@@ -320,6 +360,7 @@ pub(crate) async fn confirm_local(
         .password_hash
         .as_deref()
         .ok_or_else(confirmation_denied)?;
+    limit_attempt(state, &password_key)?;
     if !crypto::verify_password(password, password_hash)
         .map_err(|_| AppError::Internal("password verification failed".into()))?
     {
@@ -335,7 +376,17 @@ pub(crate) async fn confirm_local(
     );
     verify_totp(state, &mut tx, &user, totp_code).await?;
     let factor_verified_at = database_time(&mut tx).await?;
-    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None).await?;
+    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None)
+        .await
+        .map_err(|error| match error {
+            MutationError::App(error) => error,
+            MutationError::AuthRequired
+            | MutationError::SessionExpired
+            | MutationError::SessionRevoked => {
+                AppError::Authentication("administrative session unavailable".into())
+            }
+            _ => confirmation_denied(),
+        })?;
     tx.commit().await?;
     state.rate_limiter.clear_key(&password_key);
     Ok(proof)
@@ -386,6 +437,21 @@ mod tests {
         assert!(!evidence_is_fresh(now, four_minutes_ago, now));
         assert!(!evidence_is_fresh(now, now + Duration::seconds(1), now));
         assert!(!evidence_is_fresh(five_minutes_ago, five_minutes_ago, now));
+    }
+
+    #[test]
+    fn advertised_expiry_is_the_earliest_factor_deadline() {
+        let primary = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let totp = primary + Duration::seconds(37);
+        let deadline = effective_expiration(primary, totp);
+        assert_eq!(deadline, primary + Duration::minutes(5));
+        assert!(evidence_is_fresh(
+            primary,
+            totp,
+            deadline - Duration::milliseconds(1)
+        ));
+        assert!(!evidence_is_fresh(primary, totp, deadline));
+        assert_eq!(effective_expiration(totp, primary), deadline);
     }
 
     #[test]
