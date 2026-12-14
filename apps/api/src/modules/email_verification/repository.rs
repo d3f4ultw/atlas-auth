@@ -37,7 +37,7 @@ pub async fn resend_cooldown_active(
              FROM email_outbox
              WHERE user_id = $1
                AND state IN ('pending', 'processing', 'retry')
-         )",
+         ) OR EXISTS (SELECT 1 FROM administrative_email_intents i JOIN email_verification_tokens t ON t.id=i.verification_token_id WHERE i.target_user_id=$1 AND i.kind='email_verification' AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown') AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .fetch_one(executor)
@@ -241,6 +241,7 @@ pub async fn find_latest_active_for_update(
                 failed_attempts, locked_until, created_at \
          FROM email_verification_tokens \
          WHERE user_id = $1 AND used_at IS NULL AND expires_at > NOW() \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.verification_token_id=email_verification_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
          ORDER BY generation DESC \
          LIMIT 1 \
          FOR UPDATE",
@@ -319,4 +320,30 @@ pub async fn mark_email_verified(
         .await
         .map_err(AppError::from)?;
     Ok(())
+}
+
+/// Keeps prior codes usable while an administrative submission remains unresolved
+pub(crate) async fn find_matching_during_administrative_dispatch(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    exact_hash: &str,
+    lowercase_hash: Option<&str>,
+    cutover: Option<DateTime<Utc>>,
+) -> AppResult<Option<EmailVerificationTokenRow>> {
+    Ok(sqlx::query_as::<_, EmailVerificationTokenRow>(
+        "SELECT t.id,t.user_id,t.token_hash,t.generation,t.expires_at,t.used_at,t.failed_attempts,t.locked_until,t.created_at FROM email_verification_tokens t \
+         WHERE t.user_id=$1 AND t.used_at IS NULL AND t.expires_at>clock_timestamp() \
+         AND (t.token_hash=$2 OR (t.token_hash=$3 AND t.created_at >= $4)) \
+         AND EXISTS(SELECT 1 FROM administrative_email_intents a WHERE a.target_user_id=$1 AND a.kind='email_verification' AND a.token_finalized_at IS NULL AND a.state IN ('pending','dispatching','retry_pending','dispatch_unknown','submitted')) \
+         AND NOT EXISTS(SELECT 1 FROM administrative_email_intents a WHERE a.verification_token_id=t.id AND a.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
+         ORDER BY t.generation DESC LIMIT 1 FOR UPDATE OF t"
+    ).bind(user_id).bind(exact_hash).bind(lowercase_hash).bind(cutover).fetch_optional(connection).await?)
+}
+
+/// An unresolved administrative generation cannot bypass an existing code lock
+pub(crate) async fn administrative_dispatch_code_locked(
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM administrative_email_intents a WHERE a.target_user_id=$1 AND a.kind='email_verification' AND a.token_finalized_at IS NULL AND a.state IN ('pending','dispatching','retry_pending','dispatch_unknown','submitted')) AND EXISTS(SELECT 1 FROM email_verification_tokens t WHERE t.user_id=$1 AND t.used_at IS NULL AND t.expires_at>clock_timestamp() AND t.locked_until>clock_timestamp())").bind(user_id).fetch_one(connection).await?)
 }

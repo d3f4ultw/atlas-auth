@@ -327,7 +327,7 @@ pub async fn verify_email(
         AppError::Authentication("invalid or expired session".into()),
     )?;
 
-    let token = repository::find_latest_active_for_update(&mut *tx, user_id).await?;
+    let token = select_verification_token(state, &mut tx, user_id, code).await?;
     let Some(token) = token else {
         tx.commit().await?;
         return Err(invalid_code_error());
@@ -552,7 +552,7 @@ async fn verify_challenge_with_expected_token(
             repository::find_active_for_update(&mut *tx, challenge.user_id, token_id, generation)
                 .await?
         }
-        None => repository::find_latest_active_for_update(&mut *tx, challenge.user_id).await?,
+        None => select_verification_token(state, &mut tx, challenge.user_id, code).await?,
     };
     let Some(token) = token else {
         tx.commit().await?;
@@ -849,4 +849,34 @@ pub async fn resend_via_challenge(
     }
 
     Ok(())
+}
+
+/// Exact registration continuations keep their own lookup; ordinary verification
+/// may use a prior code until administrative submission finalization commits
+async fn select_verification_token(
+    state: &AppState,
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    code: &str,
+) -> AppResult<Option<repository::EmailVerificationTokenRow>> {
+    if repository::administrative_dispatch_code_locked(&mut *connection, user_id).await? {
+        return Err(AppError::Validation(
+            "too many failed attempts. Try again later.".into(),
+        ));
+    }
+    let exact = tokens::sha256_hex(code);
+    let lower = is_ascii_hex_verification_code(code)
+        .then(|| tokens::sha256_hex(&code.to_ascii_lowercase()));
+    if let Some(token) = repository::find_matching_during_administrative_dispatch(
+        connection,
+        user_id,
+        &exact,
+        lower.as_deref(),
+        state.config.email_verification_hex_cutover_at,
+    )
+    .await?
+    {
+        return Ok(Some(token));
+    }
+    repository::find_latest_active_for_update(connection, user_id).await
 }

@@ -60,9 +60,22 @@ fn database_url() -> Option<String> {
     std::env::var("DATABASE_URL").ok()
 }
 
-/// Returns a pool to the dev database, or `None` when unreachable so the
-/// caller can skip gracefully.
+/// Requires validated PostgreSQL 19 identities in explicit isolated mode
+/// Optional execution returns None when its database is unavailable
 async fn try_pool() -> Option<PgPool> {
+    if std::env::var("AUTH_CLOSURE_ISOLATED").as_deref() == Ok("1") {
+        let pools = auth_closure::try_pools(5)
+            .await
+            .expect("isolated setup and restricted runtime identities are required");
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&pools.runtime)
+                .await
+                .expect("inspect isolated PostgreSQL version");
+        assert!((190000..200000).contains(&version));
+        pools.setup.close().await;
+        return Some(pools.runtime);
+    }
     if let Some(pools) = auth_closure::try_pools(5).await {
         pools.setup.close().await;
         return Some(pools.runtime);

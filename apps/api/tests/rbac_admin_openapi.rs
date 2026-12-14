@@ -106,6 +106,8 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
             .map(|(path, _, _)| *path)
             .chain([
                 "/admin/confirmations",
+                "/admin/users/{user_id}/password-recovery",
+                "/admin/users/{user_id}/email-verification",
                 "/admin/users/{user_id}/role",
                 "/admin/operations/{operation_id}",
                 "/admin/users/{user_id}/suspend",
@@ -1023,12 +1025,19 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
             "ConfirmationResult",
             vec!["proof_id", "proof_secret", "expires_at"],
         ),
-        ("OperationResult", vec!["operation_id", "outcome"]),
+        (
+            "OperationResult",
+            vec!["operation_id", "outcome", "dispatch_state"],
+        ),
     ] {
         let value = schema(&doc, name);
         assert_keys(&value["properties"], &fields_expected);
         for field in fields_expected {
-            assert!(requires(value, field), "{name}.{field} required");
+            if name == "OperationResult" && field == "dispatch_state" {
+                assert!(!requires(value, field));
+            } else {
+                assert!(requires(value, field), "{name}.{field} required");
+            }
         }
     }
     for (name, field) in [
@@ -1133,15 +1142,6 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
         schema(&doc, "OperationOutcome")["enum"],
         serde_json::json!(["committed", "unknown"])
     );
-    for path in [
-        "/admin/users/{user_id}/password-recovery",
-        "/admin/users/{user_id}/email-verification",
-    ] {
-        assert!(
-            doc["paths"].get(path).is_none(),
-            "later-stage route must remain absent"
-        );
-    }
 }
 
 #[test]
@@ -1191,4 +1191,51 @@ fn s03_openapi_paths_and_minimized_management_projection() {
         .collect()
     );
     assert_eq!(schema(&doc, "MutationInput")["additionalProperties"], false);
+}
+
+#[test]
+fn s04_durable_mail_contract_and_public_dispatch_states() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for path in [
+        "/admin/users/{user_id}/password-recovery",
+        "/admin/users/{user_id}/email-verification",
+    ] {
+        let operation = &doc["paths"][path]["post"];
+        assert_eq!(
+            operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/MutationInput"
+        );
+        assert_eq!(
+            operation["responses"]["202"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/EmailAcceptanceResponse"
+        );
+        assert!(operation["responses"].get("200").is_none());
+        for status in [
+            "400", "401", "403", "404", "409", "410", "422", "429", "500", "503",
+        ] {
+            assert!(
+                operation["responses"][status].is_object(),
+                "{path} {status}"
+            );
+        }
+    }
+    assert_eq!(
+        schema(&doc, "DispatchState")["enum"],
+        serde_json::json!([
+            "pending",
+            "submitted",
+            "failed",
+            "dispatch_unknown",
+            "cancelled"
+        ])
+    );
+    assert_eq!(
+        schema(&doc, "DurableAcceptance")["enum"],
+        serde_json::json!(["durable"])
+    );
+    assert_keys(
+        &schema(&doc, "EmailAcceptance")["properties"],
+        &["operation_id", "acceptance", "dispatch_state"],
+    );
+    assert!(!requires(schema(&doc, "OperationResult"), "dispatch_state"));
 }

@@ -3,8 +3,8 @@
 -- Dump source PostgreSQL: 19
 -- Dump client PostgreSQL: 19
 -- Fingerprint format: repository-relative-sha256-v1
--- Source migration fingerprint: 4de90f1475b2a65f2d75de478ae0519d757755ef45608d97b7b62035a1dbedfc
--- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations,20260903000001_split_user_name,20260905000001_sensitive_reauth_challenges,20260906000001_sensitive_reauth_page_access,20260906000002_sensitive_reauth_proof_lineage,20260906000003_sensitive_reauth_visit_state,20260908000001_password_update_access_grant,20260914000001_oauth_browser_binding,20260914000002_oauth_pkce_verifier,20260918000001_sensitive_google_oidc_reauth,20260922000001_registration_work_outbox,20260923000001_email_verification_generation,20261202000001_rbac_role_persistence,20261203000001_owner_provisioning,20261203000002_administrative_session_assurance,20261203000003_transactional_administrative_authorization,20261204000001_owner_google_verification,20261204000002_owner_local_session_epoch_guard,20261211000001_rbac_database_security_concurrency
+-- Source migration fingerprint: 896a8369e542139b5e9c9eea0363d4209957bfcb12de04aadbbfd4a9f470bc89
+-- Migration versions: 20250708120001_core_auth_schema,20250708120002_password_reset_tokens,20250708120003_oauth_states,20250709000001_totp_columns,20250709000002_recovery_codes,20250709000003_auth_challenges,20250709000004_two_factor_pending,20250716000001_email_change_tokens,20250720000001_email_verification_tokens,20260701000001_password_reset_cycles,20260701000002_password_reset_delivery_reservations,20260903000001_split_user_name,20260905000001_sensitive_reauth_challenges,20260906000001_sensitive_reauth_page_access,20260906000002_sensitive_reauth_proof_lineage,20260906000003_sensitive_reauth_visit_state,20260908000001_password_update_access_grant,20260914000001_oauth_browser_binding,20260914000002_oauth_pkce_verifier,20260918000001_sensitive_google_oidc_reauth,20260922000001_registration_work_outbox,20260923000001_email_verification_generation,20261202000001_rbac_role_persistence,20261203000001_owner_provisioning,20261203000002_administrative_session_assurance,20261203000003_transactional_administrative_authorization,20261204000001_owner_google_verification,20261204000002_owner_local_session_epoch_guard,20261211000001_rbac_database_security_concurrency,20261214000001_administrative_email_intents
 -- Snapshot contains schema definitions only; migration-history rows are omitted.
 --
 -- PostgreSQL database dump
@@ -36,6 +36,221 @@ SET row_security = off;
 --
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+
+
+--
+--
+
+CREATE FUNCTION public.advance_administrative_email_intent() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    now_at TIMESTAMPTZ := pg_catalog.clock_timestamp();
+    token_cleanup_only BOOLEAN;
+BEGIN
+    IF NEW.operation_id IS DISTINCT FROM OLD.operation_id
+        OR NEW.target_user_id IS DISTINCT FROM OLD.target_user_id
+        OR NEW.kind IS DISTINCT FROM OLD.kind
+        OR NEW.key_version IS DISTINCT FROM OLD.key_version
+        OR NEW.nonce IS DISTINCT FROM OLD.nonce
+        OR NEW.ciphertext IS DISTINCT FROM OLD.ciphertext
+        OR NEW.message_id IS DISTINCT FROM OLD.message_id
+        OR NEW.created_at IS DISTINCT FROM OLD.created_at
+        OR (NEW.recovery_token_id IS DISTINCT FROM OLD.recovery_token_id
+            AND NEW.recovery_token_id IS NOT NULL)
+        OR (NEW.verification_token_id IS DISTINCT FROM OLD.verification_token_id
+            AND NEW.verification_token_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'administrative email intent identity and payload are immutable'
+            USING ERRCODE = '23514';
+    END IF;
+
+    token_cleanup_only := NEW.state = OLD.state
+        AND ((NEW.recovery_token_id IS NOT DISTINCT FROM OLD.recovery_token_id
+                OR (NEW.recovery_token_id IS NULL
+                    AND (OLD.state = 'failed' OR NOT EXISTS (
+                        SELECT 1 FROM public.password_reset_tokens AS token
+                        WHERE token.id = OLD.recovery_token_id
+                    ))))
+            AND (NEW.verification_token_id IS NOT DISTINCT FROM OLD.verification_token_id
+                OR (NEW.verification_token_id IS NULL
+                    AND (OLD.state = 'failed' OR NOT EXISTS (
+                        SELECT 1 FROM public.email_verification_tokens AS token
+                        WHERE token.id = OLD.verification_token_id
+                    )))))
+        AND (NEW.recovery_token_id IS DISTINCT FROM OLD.recovery_token_id
+            OR NEW.verification_token_id IS DISTINCT FROM OLD.verification_token_id)
+        AND NEW.attempt_count = OLD.attempt_count
+        AND NEW.next_attempt_at = OLD.next_attempt_at
+        AND NEW.claim_id IS NOT DISTINCT FROM OLD.claim_id
+        AND NEW.lease_expires_at IS NOT DISTINCT FROM OLD.lease_expires_at
+        AND NEW.submitted_at IS NOT DISTINCT FROM OLD.submitted_at
+        AND NEW.token_finalized_at IS NOT DISTINCT FROM OLD.token_finalized_at
+        AND NEW.last_error_category IS NOT DISTINCT FROM OLD.last_error_category;
+
+    IF NEW.state IS DISTINCT FROM OLD.state THEN
+        IF NOT (
+            (OLD.state IN ('pending', 'retry_pending') AND NEW.state IN ('dispatching', 'cancelled'))
+            OR (OLD.state = 'dispatching' AND NEW.state IN (
+                'retry_pending', 'submitted', 'failed', 'dispatch_unknown'
+            ))
+        ) THEN
+            RAISE EXCEPTION 'invalid administrative email intent state transition'
+                USING ERRCODE = '23514';
+        END IF;
+    ELSIF NOT token_cleanup_only AND (OLD.state <> 'submitted'
+        OR NEW.token_finalized_at IS NOT DISTINCT FROM OLD.token_finalized_at) THEN
+        RAISE EXCEPTION 'administrative email intent update has no permitted transition'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF OLD.state = 'dispatching' AND NEW.state IN (
+            'retry_pending', 'submitted', 'failed', 'dispatch_unknown'
+        ) AND NEW.claim_id IS DISTINCT FROM OLD.claim_id THEN
+        RAISE EXCEPTION 'administrative email intent completion must preserve its claim'
+            USING ERRCODE = '23514';
+    END IF;
+    IF OLD.state = 'submitted' AND NEW.state = 'submitted'
+        AND NEW.claim_id IS DISTINCT FROM OLD.claim_id THEN
+        RAISE EXCEPTION 'administrative email intent finalization must preserve its claim'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF token_cleanup_only THEN
+        NEW.updated_at := now_at;
+        RETURN NEW;
+    ELSIF NEW.state = 'dispatching' AND NEW.state IS DISTINCT FROM OLD.state THEN
+        IF OLD.attempt_count >= 3 OR OLD.next_attempt_at > now_at
+            OR NEW.claim_id IS NULL
+            OR NEW.claim_id = '00000000-0000-0000-0000-000000000000'::UUID
+            OR NEW.claim_id IS NOT DISTINCT FROM OLD.claim_id THEN
+            RAISE EXCEPTION 'administrative email intent is not claimable'
+                USING ERRCODE = '23514';
+        END IF;
+        NEW.attempt_count := OLD.attempt_count + 1;
+        NEW.lease_expires_at := now_at + INTERVAL '120 seconds';
+        NEW.submitted_at := NULL;
+        NEW.token_finalized_at := NULL;
+        NEW.last_error_category := NULL;
+    ELSIF NEW.state = 'retry_pending' THEN
+        IF OLD.state <> 'dispatching' OR OLD.attempt_count >= 3 THEN
+            RAISE EXCEPTION 'administrative email intent retry limit reached'
+                USING ERRCODE = '23514';
+        END IF;
+        NEW.lease_expires_at := NULL;
+        NEW.next_attempt_at := now_at + CASE OLD.attempt_count
+            WHEN 1 THEN INTERVAL '30 seconds'
+            WHEN 2 THEN INTERVAL '120 seconds'
+            ELSE INTERVAL '0 seconds'
+        END;
+    ELSIF NEW.state = 'submitted' AND OLD.state = 'dispatching' THEN
+        NEW.lease_expires_at := NULL;
+        NEW.submitted_at := now_at;
+        NEW.token_finalized_at := NULL;
+    ELSIF NEW.state = 'submitted' AND OLD.state = 'submitted' THEN
+        IF OLD.token_finalized_at IS NOT NULL OR NEW.token_finalized_at IS NULL THEN
+            RAISE EXCEPTION 'administrative email token finalization is already complete'
+                USING ERRCODE = '23514';
+        END IF;
+        NEW.claim_id := OLD.claim_id;
+        NEW.lease_expires_at := NULL;
+        NEW.submitted_at := OLD.submitted_at;
+        NEW.token_finalized_at := now_at;
+    ELSE
+        NEW.lease_expires_at := NULL;
+        NEW.submitted_at := NULL;
+        NEW.token_finalized_at := NULL;
+        IF NEW.state = 'cancelled' THEN
+            NEW.claim_id := NULL;
+        END IF;
+    END IF;
+
+    NEW.updated_at := now_at;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+--
+
+CREATE FUNCTION public.initialize_administrative_email_intent() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+    target_is_eligible BOOLEAN;
+    token_is_valid BOOLEAN;
+    now_at TIMESTAMPTZ := pg_catalog.clock_timestamp();
+BEGIN
+    IF NEW.state <> 'pending' THEN
+        RAISE EXCEPTION 'administrative email intents must start pending'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF NEW.kind = 'password_recovery' THEN
+        SELECT account.status = 'active' AND account.password_hash IS NOT NULL
+        INTO target_is_eligible
+        FROM public.users AS account
+        WHERE account.id = NEW.target_user_id
+        FOR UPDATE;
+
+        SELECT token.user_id = NEW.target_user_id
+            AND token.used_at IS NULL
+            AND token.expires_at > now_at
+            AND EXISTS (
+                SELECT 1 FROM public.password_reset_delivery_reservations AS reservation
+                WHERE reservation.token_id = token.id
+                    AND reservation.user_id = NEW.target_user_id
+            )
+        INTO token_is_valid
+        FROM public.password_reset_tokens AS token
+        WHERE token.id = NEW.recovery_token_id
+        FOR UPDATE;
+    ELSIF NEW.kind = 'email_verification' THEN
+        SELECT account.status = 'active'
+            AND account.password_hash IS NOT NULL
+            AND account.email_verified_at IS NULL
+        INTO target_is_eligible
+        FROM public.users AS account
+        WHERE account.id = NEW.target_user_id
+        FOR UPDATE;
+
+        SELECT token.user_id = NEW.target_user_id
+            AND token.used_at IS NULL
+            AND token.expires_at > now_at
+            AND (token.locked_until IS NULL OR token.locked_until <= now_at)
+            AND token.generation = (
+                SELECT account.email_verification_generation
+                FROM public.users AS account
+                WHERE account.id = NEW.target_user_id
+            )
+        INTO token_is_valid
+        FROM public.email_verification_tokens AS token
+        WHERE token.id = NEW.verification_token_id
+        FOR UPDATE;
+    ELSE
+        RAISE EXCEPTION 'unsupported administrative email intent kind'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF target_is_eligible IS DISTINCT FROM TRUE OR token_is_valid IS DISTINCT FROM TRUE THEN
+        RAISE EXCEPTION 'administrative email intent target or token is ineligible'
+            USING ERRCODE = '23514';
+    END IF;
+
+    NEW.attempt_count := 0;
+    NEW.next_attempt_at := now_at;
+    NEW.claim_id := NULL;
+    NEW.lease_expires_at := NULL;
+    NEW.submitted_at := NULL;
+    NEW.token_finalized_at := NULL;
+    NEW.created_at := now_at;
+    NEW.updated_at := now_at;
+    NEW.last_error_category := NULL;
+    RETURN NEW;
+END;
+$$;
 
 
 --
@@ -546,7 +761,7 @@ CREATE TABLE public.administrative_audit_events (
     target_session_id uuid,
     before_session_state text,
     after_session_state text,
-    CONSTRAINT administrative_audit_action_check CHECK ((action = ANY (ARRAY['owner_provisioned'::text, 'role_changed'::text, 'user_suspended'::text, 'user_disabled'::text, 'user_reactivated'::text, 'sessions_revoked'::text, 'administrative_recovery_dispatched'::text, 'email_verification_dispatched'::text]))),
+    CONSTRAINT administrative_audit_action_check CHECK ((action = ANY (ARRAY['owner_provisioned'::text, 'role_changed'::text, 'user_suspended'::text, 'user_disabled'::text, 'user_reactivated'::text, 'sessions_revoked'::text, 'administrative_recovery_dispatched'::text, 'email_verification_dispatched'::text, 'password_recovery_requested'::text, 'email_verification_requested'::text]))),
     CONSTRAINT administrative_audit_actor_identity_check CHECK ((((actor_kind = 'user'::text) AND (actor_user_id IS NOT NULL)) OR ((actor_kind = 'private_provisioner'::text) AND (actor_user_id IS NULL) AND (actor_session_id IS NULL)))),
     CONSTRAINT administrative_audit_actor_kind_check CHECK ((actor_kind = ANY (ARRAY['user'::text, 'private_provisioner'::text]))),
     CONSTRAINT administrative_audit_after_role_check CHECK ((after_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text, 'owner'::text]))),
@@ -561,6 +776,45 @@ CREATE TABLE public.administrative_audit_events (
     CONSTRAINT administrative_audit_reason_check CHECK ((reason = ANY (ARRAY['owner_provisioning'::text, 'role_assignment'::text, 'status_change'::text, 'session_revocation'::text, 'recovery_dispatch'::text, 'verification_dispatch'::text, 'unauthorized'::text, 'invalid_target'::text, 'invalid_state'::text, 'protected_owner'::text]))),
     CONSTRAINT administrative_audit_role_change_check CHECK (((action <> 'role_changed'::text) OR (outcome <> 'success'::text) OR ((actor_kind = 'user'::text) AND (reason = 'role_assignment'::text) AND (before_role IS NOT NULL) AND (after_role IS NOT NULL) AND (before_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text])) AND (after_role = ANY (ARRAY['user'::text, 'admin'::text, 'support'::text])) AND (before_role <> after_role)))),
     CONSTRAINT administrative_audit_target_session_id_check CHECK ((target_session_id <> '00000000-0000-0000-0000-000000000000'::uuid))
+);
+
+
+--
+--
+
+CREATE TABLE public.administrative_email_intents (
+    operation_id uuid NOT NULL,
+    target_user_id uuid NOT NULL,
+    kind text NOT NULL,
+    recovery_token_id uuid,
+    verification_token_id uuid,
+    key_version smallint NOT NULL,
+    nonce bytea NOT NULL,
+    ciphertext bytea NOT NULL,
+    message_id text NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempt_count integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    claim_id uuid,
+    lease_expires_at timestamp with time zone,
+    submitted_at timestamp with time zone,
+    token_finalized_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    updated_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    last_error_category text,
+    CONSTRAINT administrative_email_intents_attempt_count_check CHECK (((attempt_count >= 0) AND (attempt_count <= 3))),
+    CONSTRAINT administrative_email_intents_ciphertext_check CHECK ((octet_length(ciphertext) >= 16)),
+    CONSTRAINT administrative_email_intents_claim_shape_check CHECK ((((state = 'dispatching'::text) AND (claim_id IS NOT NULL) AND (claim_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (lease_expires_at IS NOT NULL)) OR ((state <> 'dispatching'::text) AND (lease_expires_at IS NULL)))),
+    CONSTRAINT administrative_email_intents_finalization_shape_check CHECK (((token_finalized_at IS NULL) OR ((state = 'submitted'::text) AND (submitted_at IS NOT NULL)))),
+    CONSTRAINT administrative_email_intents_identity_check CHECK (((operation_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (target_user_id <> '00000000-0000-0000-0000-000000000000'::uuid))),
+    CONSTRAINT administrative_email_intents_key_version_check CHECK ((key_version > 0)),
+    CONSTRAINT administrative_email_intents_kind_check CHECK ((kind = ANY (ARRAY['password_recovery'::text, 'email_verification'::text]))),
+    CONSTRAINT administrative_email_intents_last_error_category_check CHECK (((last_error_category IS NULL) OR ((char_length(last_error_category) >= 1) AND (char_length(last_error_category) <= 64) AND (last_error_category ~ '^[a-z0-9_]+$'::text)))),
+    CONSTRAINT administrative_email_intents_message_id_check CHECK (((char_length(message_id) >= 1) AND (char_length(message_id) <= 255) AND (message_id = btrim(message_id)))),
+    CONSTRAINT administrative_email_intents_nonce_check CHECK ((octet_length(nonce) = 12)),
+    CONSTRAINT administrative_email_intents_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'dispatching'::text, 'retry_pending'::text, 'submitted'::text, 'failed'::text, 'dispatch_unknown'::text, 'cancelled'::text]))),
+    CONSTRAINT administrative_email_intents_submission_shape_check CHECK ((((state = 'submitted'::text) AND (claim_id IS NOT NULL) AND (submitted_at IS NOT NULL)) OR ((state <> 'submitted'::text) AND (submitted_at IS NULL)))),
+    CONSTRAINT administrative_email_intents_token_kind_check CHECK ((((recovery_token_id IS NULL) OR (kind = 'password_recovery'::text)) AND ((verification_token_id IS NULL) OR (kind = 'email_verification'::text)) AND (NOT ((recovery_token_id IS NOT NULL) AND (verification_token_id IS NOT NULL)))))
 );
 
 
@@ -973,6 +1227,20 @@ ALTER TABLE public.administrative_audit_events
 --
 --
 
+ALTER TABLE ONLY public.administrative_email_intents
+    ADD CONSTRAINT administrative_email_intents_message_id_key UNIQUE (message_id);
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_email_intents
+    ADD CONSTRAINT administrative_email_intents_pkey PRIMARY KEY (operation_id);
+
+
+--
+--
+
 ALTER TABLE ONLY public.auth_challenges
     ADD CONSTRAINT auth_challenges_pkey PRIMARY KEY (id);
 
@@ -1182,6 +1450,30 @@ CREATE INDEX administrative_audit_events_happened_at_idx ON public.administrativ
 --
 
 CREATE INDEX administrative_audit_events_target_user_id_idx ON public.administrative_audit_events USING btree (target_user_id, happened_at DESC);
+
+
+--
+--
+
+CREATE INDEX administrative_email_intents_claim_idx ON public.administrative_email_intents USING btree (next_attempt_at, created_at, operation_id) WHERE (state = ANY (ARRAY['pending'::text, 'retry_pending'::text]));
+
+
+--
+--
+
+CREATE INDEX administrative_email_intents_failed_cleanup_idx ON public.administrative_email_intents USING btree (updated_at, operation_id) WHERE ((state = 'failed'::text) AND ((recovery_token_id IS NOT NULL) OR (verification_token_id IS NOT NULL)));
+
+
+--
+--
+
+CREATE INDEX administrative_email_intents_finalize_idx ON public.administrative_email_intents USING btree (submitted_at, operation_id) WHERE ((state = 'submitted'::text) AND (token_finalized_at IS NULL));
+
+
+--
+--
+
+CREATE INDEX administrative_email_intents_lease_idx ON public.administrative_email_intents USING btree (lease_expires_at, operation_id) WHERE (state = 'dispatching'::text);
 
 
 --
@@ -1403,6 +1695,18 @@ CREATE TRIGGER administrative_audit_origin BEFORE INSERT ON public.administrativ
 --
 --
 
+CREATE TRIGGER administrative_email_intents_advance BEFORE UPDATE ON public.administrative_email_intents FOR EACH ROW EXECUTE FUNCTION public.advance_administrative_email_intent();
+
+
+--
+--
+
+CREATE TRIGGER administrative_email_intents_initialize BEFORE INSERT ON public.administrative_email_intents FOR EACH ROW EXECUTE FUNCTION public.initialize_administrative_email_intent();
+
+
+--
+--
+
 CREATE TRIGGER owner_assignment_immutable BEFORE DELETE OR UPDATE OR TRUNCATE ON public.owner_assignment FOR EACH STATEMENT EXECUTE FUNCTION public.reject_protected_rbac_history_change();
 
 
@@ -1422,6 +1726,27 @@ CREATE TRIGGER users_invalidate_administrative_security_epoch BEFORE UPDATE OF p
 --
 
 CREATE TRIGGER users_protect_owner_identity BEFORE DELETE OR UPDATE ON public.users FOR EACH ROW EXECUTE FUNCTION public.protect_owner_user_identity();
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_email_intents
+    ADD CONSTRAINT administrative_email_intents_operation_id_audit_fkey FOREIGN KEY (operation_id) REFERENCES public.administrative_audit_events(event_id) DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_email_intents
+    ADD CONSTRAINT administrative_email_intents_recovery_token_fkey FOREIGN KEY (recovery_token_id) REFERENCES public.password_reset_tokens(id) ON DELETE SET NULL;
+
+
+--
+--
+
+ALTER TABLE ONLY public.administrative_email_intents
+    ADD CONSTRAINT administrative_email_intents_verification_token_fkey FOREIGN KEY (verification_token_id) REFERENCES public.email_verification_tokens(id) ON DELETE SET NULL;
 
 
 --

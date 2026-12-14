@@ -16,6 +16,8 @@ pub(crate) enum AdministrativeAction {
     SessionsRevoked,
     AdministrativeRecoveryDispatched,
     EmailVerificationDispatched,
+    PasswordRecoveryRequested,
+    EmailVerificationRequested,
 }
 
 impl AdministrativeAction {
@@ -29,6 +31,8 @@ impl AdministrativeAction {
             Self::SessionsRevoked => "sessions_revoked",
             Self::AdministrativeRecoveryDispatched => "administrative_recovery_dispatched",
             Self::EmailVerificationDispatched => "email_verification_dispatched",
+            Self::PasswordRecoveryRequested => "password_recovery_requested",
+            Self::EmailVerificationRequested => "email_verification_requested",
         }
     }
 }
@@ -196,4 +200,28 @@ async fn insert_guarded_role_change_inner(
     .bind(event_id)
     .fetch_one(&mut **transaction)
     .await
+}
+
+/// Required acceptance audit belongs to the same transaction as the encrypted intent
+pub(crate) async fn insert_guarded_email_raw(
+    transaction: &mut Transaction<'_, Postgres>,
+    actor_user_id: Uuid,
+    actor_session_id: Uuid,
+    target_user_id: Uuid,
+    actor_role: EffectiveRole,
+    operation_id: Uuid,
+    recovery: bool,
+) -> Result<Uuid, sqlx::Error> {
+    let action = if recovery {
+        AdministrativeAction::PasswordRecoveryRequested
+    } else {
+        AdministrativeAction::EmailVerificationRequested
+    };
+    let reason = if recovery {
+        AdministrativeReason::RecoveryDispatch
+    } else {
+        AdministrativeReason::VerificationDispatch
+    };
+    sqlx::query_scalar("INSERT INTO public.administrative_audit_events (event_id,actor_kind,actor_user_id,actor_session_id,target_user_id,actor_effective_role,action,outcome,reason,correlation_id,request_id) VALUES ($1,'user',$2,$3,$4,$5,$6,'success',$7,$1,$1) RETURNING event_id")
+        .bind(operation_id).bind(actor_user_id).bind(actor_session_id).bind(target_user_id).bind(actor_role.as_str()).bind(action.as_str()).bind(reason.as_str()).fetch_one(&mut **transaction).await
 }
