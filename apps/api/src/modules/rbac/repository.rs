@@ -285,14 +285,7 @@ pub(crate) async fn find_live_actor_authority_for_read(
         .map_err(AppError::from)
 }
 
-async fn find_authority(
-    executor: impl sqlx::Executor<'_, Database = Postgres>,
-    user_id: Uuid,
-    session_id: Option<Uuid>,
-    read_clock: bool,
-) -> Result<Option<AccountAuthority>, AuthorityError> {
-    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool)>(
-        "SELECT u.role, EXISTS (SELECT 1 FROM public.owner_assignment o WHERE o.user_id = u.id), \
+const ACCOUNT_AUTHORITY_PROJECTION: &str = "u.role, EXISTS (SELECT 1 FROM public.owner_assignment o WHERE o.user_id = u.id), \
                 u.status, u.email_verified_at IS NOT NULL, \
                 u.password_hash IS NOT NULL AND u.password_hash <> '', \
                 (u.totp_enabled_at IS NOT NULL \
@@ -332,8 +325,68 @@ async fn find_authority(
                               ) \
                               AND local_origin.created_at <= clock_timestamp() \
                         ) \
-                ) AS local_origin_proven \
-         FROM public.users u WHERE u.id = $1 \
+                ) AS local_origin_proven ";
+
+/// Return the scoped detail and its eligibility facts from one statement snapshot
+pub(crate) async fn find_account_and_authority_in_scope(
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
+    scope: TargetScope,
+    target_id: Uuid,
+) -> AppResult<Option<(ScopedAccount, AccountAuthority)>> {
+    let scope = AccountScopeParameters::from_scope(scope);
+    let statement = format!(
+        "SELECT {ACCOUNT_AUTHORITY_PROJECTION}, u.email FROM public.users u{SCOPED_ACCOUNT_FILTER} AND u.id = $5 LIMIT 1"
+    );
+    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool, String)>(
+        &statement,
+    )
+    .bind(scope.actor_id)
+    .bind(Uuid::nil())
+    .bind(scope.allowed_roles)
+    .bind(scope.allowed_statuses)
+    .bind(target_id)
+    .fetch_optional(executor)
+    .await?;
+    row.map(
+        |(
+            assigned_role,
+            is_owner,
+            status,
+            email_verified,
+            has_local_password,
+            has_current_local_totp_proof,
+            local_origin_proven,
+            email,
+        )| {
+            let account = ScopedAccount {
+                user_id: target_id,
+                email,
+                assigned_role,
+                status: status.clone(),
+                email_verified,
+            };
+            let authority = AccountAuthority {
+                user_id: target_id,
+                role: resolve_role(assigned_role, is_owner)?,
+                status,
+                email_verified,
+                has_local_password,
+                has_current_local_totp_proof,
+                local_origin_proven,
+            };
+            Ok((account, authority))
+        },
+    )
+    .transpose()
+}
+
+async fn find_authority(
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+    read_clock: bool,
+) -> Result<Option<AccountAuthority>, AuthorityError> {
+    let statement = format!("SELECT {ACCOUNT_AUTHORITY_PROJECTION} FROM public.users u WHERE u.id = $1 \
            AND ($2::uuid IS NULL OR EXISTS ( \
                SELECT 1 FROM public.sessions s \
                WHERE s.id = $2 AND s.user_id = u.id \
@@ -351,14 +404,14 @@ async fn find_authority(
                  AND s.second_factor_verified_at <= CASE WHEN $3 THEN clock_timestamp() ELSE NOW() END \
                  AND s.administrative_security_epoch >= 0 \
                  AND s.administrative_security_epoch = u.administrative_security_epoch \
-           ))",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .bind(read_clock)
-    .fetch_optional(executor)
-    .await
-    .map_err(AuthorityError::Database)?;
+           ))");
+    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool)>(&statement)
+        .bind(user_id)
+        .bind(session_id)
+        .bind(read_clock)
+        .fetch_optional(executor)
+        .await
+        .map_err(AuthorityError::Database)?;
 
     row.map(
         |(

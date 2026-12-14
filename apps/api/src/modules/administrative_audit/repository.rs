@@ -107,11 +107,27 @@ pub(crate) async fn insert_guarded_role_change_raw(
     transaction: &mut Transaction<'_, Postgres>,
     event: GuardedRoleChangeAudit,
 ) -> Result<Uuid, sqlx::Error> {
+    insert_guarded_role_change_inner(transaction, event, None).await
+}
+
+pub(crate) async fn insert_guarded_role_change_with_id_raw(
+    transaction: &mut Transaction<'_, Postgres>,
+    event: GuardedRoleChangeAudit,
+    event_id: Uuid,
+) -> Result<Uuid, sqlx::Error> {
+    insert_guarded_role_change_inner(transaction, event, Some(event_id)).await
+}
+
+async fn insert_guarded_role_change_inner(
+    transaction: &mut Transaction<'_, Postgres>,
+    event: GuardedRoleChangeAudit,
+    event_id: Option<Uuid>,
+) -> Result<Uuid, sqlx::Error> {
     sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO public.administrative_audit_events \
-         (actor_kind, actor_user_id, actor_session_id, target_user_id, action, outcome, \
+         (event_id, actor_kind, actor_user_id, actor_session_id, target_user_id, action, outcome, \
           reason, before_role, after_role, correlation_id, request_id, actor_effective_role) \
-         VALUES ('user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING event_id",
+         VALUES (COALESCE($12, gen_random_uuid()), 'user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING event_id",
     )
     .bind(event.actor_user_id)
     .bind(event.actor_session_id)
@@ -124,6 +140,7 @@ pub(crate) async fn insert_guarded_role_change_raw(
     .bind(event.correlation_id)
     .bind(event.request_id)
     .bind(event.actor_effective_role.as_str())
+    .bind(event_id)
     .fetch_one(&mut **transaction)
     .await
 }
