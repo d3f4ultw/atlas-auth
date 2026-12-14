@@ -256,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
     .context("axum::serve terminated unexpectedly");
 
     let _ = mail_shutdown.send(true);
-    match tokio::time::timeout(std::time::Duration::from_secs(46), &mut mail_worker).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(55), &mut mail_worker).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => tracing::warn!(
             category = "administrative_email_worker_stopped",

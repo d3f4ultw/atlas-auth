@@ -14,7 +14,10 @@
 //! (CASCADE removes sessions and tokens).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 #[path = "support/auth_closure.rs"]
@@ -33,12 +36,17 @@ use axum::Router;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const SEND_URI: &str = "/auth/email-verification/send";
 const RESEND_URI: &str = "/auth/email-verification/resend";
 const VERIFY_URI: &str = "/auth/email-verification/verify";
+const CHALLENGE_RESEND_URI: &str = "/auth/email-verification/challenge/resend";
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -197,6 +205,96 @@ async fn post(
     (status, value)
 }
 
+async fn receive_smtp_submissions(listener: Arc<TcpListener>) -> usize {
+    let mut accepted_data_count = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(250), listener.accept()).await {
+            Ok(Ok((stream, _))) => {
+                accepted_data_count += receive_smtp_submission(stream).await;
+            }
+            Ok(Err(error)) => panic!("accept loopback SMTP connection: {error}"),
+            Err(_) => return accepted_data_count,
+        }
+    }
+}
+
+async fn receive_smtp_submission(stream: TcpStream) -> usize {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(b"220 localhost ESMTP ready\r\n")
+        .await
+        .expect("write SMTP greeting");
+    let mut accepted_data_count = 0;
+
+    loop {
+        let mut line = String::new();
+        let bytes_read = reader
+            .read_line(&mut line)
+            .await
+            .expect("read SMTP command");
+        if bytes_read == 0 {
+            break;
+        }
+        let command = line.split_ascii_whitespace().next().unwrap_or_default();
+        match command.to_ascii_uppercase().as_str() {
+            "EHLO" | "HELO" => write_half
+                .write_all(b"250 localhost\r\n")
+                .await
+                .expect("acknowledge SMTP hello"),
+            "MAIL" => write_half
+                .write_all(b"250 2.1.0 sender accepted\r\n")
+                .await
+                .expect("acknowledge SMTP sender"),
+            "RCPT" => write_half
+                .write_all(b"250 2.1.5 recipient accepted\r\n")
+                .await
+                .expect("acknowledge SMTP recipient"),
+            "DATA" => {
+                write_half
+                    .write_all(b"354 end with dot line\r\n")
+                    .await
+                    .expect("request SMTP message data");
+                loop {
+                    line.clear();
+                    let bytes_read = reader
+                        .read_line(&mut line)
+                        .await
+                        .expect("read SMTP message data");
+                    if bytes_read == 0 {
+                        return accepted_data_count;
+                    }
+                    if line == ".\r\n" || line == ".\n" {
+                        write_half
+                            .write_all(b"250 2.0.0 accepted\r\n")
+                            .await
+                            .expect("acknowledge SMTP message data");
+                        accepted_data_count += 1;
+                        break;
+                    }
+                }
+            }
+            "RSET" | "NOOP" => write_half
+                .write_all(b"250 2.0.0 ok\r\n")
+                .await
+                .expect("acknowledge SMTP command"),
+            "QUIT" => {
+                write_half
+                    .write_all(b"221 2.0.0 closing connection\r\n")
+                    .await
+                    .expect("acknowledge SMTP quit");
+                break;
+            }
+            _ => write_half
+                .write_all(b"500 5.5.1 unsupported command\r\n")
+                .await
+                .expect("reject unsupported SMTP command"),
+        }
+    }
+
+    accepted_data_count
+}
+
 /// Inserts a token row whose hash matches a known raw `code`.
 async fn insert_known_token(pool: &PgPool, user_id: Uuid, code: &str) {
     sqlx::query(
@@ -208,6 +306,70 @@ async fn insert_known_token(pool: &PgPool, user_id: Uuid, code: &str) {
     .execute(pool)
     .await
     .expect("insert known token");
+}
+
+async fn insert_dispatch_unknown_verification_intent(
+    setup: &PgPool,
+    user_id: Uuid,
+    token_id: Uuid,
+) {
+    let operation_id = Uuid::new_v4();
+    let claim_id = Uuid::new_v4();
+    let session_id: Uuid = sqlx::query_scalar("SELECT id FROM sessions WHERE user_id = $1 LIMIT 1")
+        .bind(user_id)
+        .fetch_one(setup)
+        .await
+        .expect("select fixture session for audit event");
+    let mut transaction = setup.begin().await.expect("begin intent fixture");
+    sqlx::query(
+        "INSERT INTO administrative_audit_events \
+         (event_id, actor_kind, actor_user_id, actor_session_id, actor_effective_role, \
+          target_user_id, action, outcome, reason, correlation_id, request_id) \
+         VALUES ($1, 'user', $2, $3, 'user', $2, 'email_verification_requested', \
+                 'success', 'verification_dispatch', $1, $1)",
+    )
+    .bind(operation_id)
+    .bind(user_id)
+    .bind(session_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("insert synthetic verification audit event");
+    sqlx::query(
+        "INSERT INTO administrative_email_intents \
+         (operation_id, target_user_id, kind, verification_token_id, key_version, \
+          nonce, ciphertext, message_id) \
+         VALUES ($1, $2, 'email_verification', $3, 1, \
+                 decode(repeat('00', 12), 'hex'), decode(repeat('00', 16), 'hex'), $4)",
+    )
+    .bind(operation_id)
+    .bind(user_id)
+    .bind(token_id)
+    .bind(format!("<email-verification-{operation_id}@atlas.test>"))
+    .execute(&mut *transaction)
+    .await
+    .expect("insert synthetic pending verification intent");
+    sqlx::query(
+        "UPDATE administrative_email_intents SET state = 'dispatching', claim_id = $2 \
+         WHERE operation_id = $1",
+    )
+    .bind(operation_id)
+    .bind(claim_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("claim synthetic verification intent");
+    sqlx::query(
+        "UPDATE administrative_email_intents \
+         SET state = 'dispatch_unknown', last_error_category = 'smtp_ack_unknown' \
+         WHERE operation_id = $1",
+    )
+    .bind(operation_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("mark synthetic verification intent dispatch unknown");
+    transaction
+        .commit()
+        .await
+        .expect("commit synthetic verification intent");
 }
 
 fn log_sender_config() -> AppConfig {
@@ -452,6 +614,616 @@ async fn verify_with_invalid_code_returns_400_and_increments_failed_attempts() {
         "error message must not hint at which part failed"
     );
     assert_eq!(failed_attempts, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires its isolated PostgreSQL database with the S04 email-intent migration"]
+async fn dispatch_unknown_verification_attempts_persist_for_authenticated_and_challenge_flows() {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("explicit isolated PostgreSQL identities are required");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("inspect isolated PostgreSQL version");
+    assert!((190000..200000).contains(&version));
+
+    let config = AppConfig::default();
+    let user = create_user(&pools.runtime, &config).await;
+    sqlx::query("UPDATE users SET email_verification_generation = 1 WHERE id = $1")
+        .bind(user.user_id)
+        .execute(&pools.setup)
+        .await
+        .expect("set fixture generation");
+    let token_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO email_verification_tokens \
+         (user_id, token_hash, generation, expires_at) \
+         VALUES ($1, $2, 1, clock_timestamp() + INTERVAL '15 minutes') RETURNING id",
+    )
+    .bind(user.user_id)
+    .bind(sha256_hex("AB12CD34"))
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert the only eligible verification token");
+    insert_dispatch_unknown_verification_intent(&pools.setup, user.user_id, token_id).await;
+
+    let challenge_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO auth_challenges (user_id, challenge_type, expires_at) \
+         VALUES ($1, 'email_verification', clock_timestamp() + INTERVAL '15 minutes') \
+         RETURNING id",
+    )
+    .bind(user.user_id)
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert email verification challenge");
+    let app = test_app(&pools.runtime, config, DynEmailSender::Disabled);
+
+    let (authenticated_status, authenticated_body) = post(
+        app.clone(),
+        VERIFY_URI,
+        &user.jwt,
+        next_addr(),
+        Some(json!({ "code": "ZZ99YY88" })),
+    )
+    .await;
+    let failed_after_authenticated: i32 =
+        sqlx::query_scalar("SELECT failed_attempts FROM email_verification_tokens WHERE id = $1")
+            .bind(token_id)
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read authenticated failure count");
+
+    let (challenge_status, challenge_body) = post(
+        app,
+        "/auth/email-verification/challenge/verify",
+        &user.jwt,
+        next_addr(),
+        Some(json!({ "challenge_token": challenge_id, "code": "ZZ99YY88" })),
+    )
+    .await;
+    let (failed_attempts, used_at, locked_until): (
+        i32,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "SELECT failed_attempts, used_at, locked_until \
+         FROM email_verification_tokens WHERE id = $1",
+    )
+    .bind(token_id)
+    .fetch_one(&pools.runtime)
+    .await
+    .expect("read combined failure state");
+    let (challenge_used, challenge_failed_attempts): (bool, i32) = sqlx::query_as(
+        "SELECT used_at IS NOT NULL, failed_attempts FROM auth_challenges WHERE id = $1",
+    )
+    .bind(challenge_id)
+    .fetch_one(&pools.runtime)
+    .await
+    .expect("read challenge state");
+    let email_verified: bool =
+        sqlx::query_scalar("SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1")
+            .bind(user.user_id)
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read verification state");
+
+    cleanup_user(&pools.runtime, user.user_id).await;
+    pools.setup.close().await;
+    pools.runtime.close().await;
+
+    assert_eq!(
+        authenticated_status,
+        StatusCode::BAD_REQUEST,
+        "{authenticated_body}"
+    );
+    assert_eq!(failed_after_authenticated, 1);
+    assert_eq!(
+        challenge_status,
+        StatusCode::BAD_REQUEST,
+        "{challenge_body}"
+    );
+    assert_eq!(
+        failed_attempts, 2,
+        "both flows must count against the durable token"
+    );
+    assert!(
+        used_at.is_none(),
+        "incorrect proofs must not consume the token"
+    );
+    assert!(
+        locked_until.is_none(),
+        "two failures must not lock the token"
+    );
+    assert!(
+        !challenge_used,
+        "an incorrect proof must preserve the challenge"
+    );
+    assert_eq!(
+        challenge_failed_attempts, 0,
+        "token attempts own email-code lockout"
+    );
+    assert!(
+        !email_verified,
+        "incorrect proofs must not verify the account"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires its isolated PostgreSQL database with the S04 email-intent migration"]
+async fn accepted_delivery_finalization_retries_database_only_for_the_exact_generation() {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("explicit isolated PostgreSQL identities are required");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("inspect isolated PostgreSQL version");
+    assert!((190000..200000).contains(&version));
+
+    let config = AppConfig::default();
+    let user = create_user(&pools.runtime, &config).await;
+    sqlx::query("UPDATE users SET email_verification_generation = 1 WHERE id = $1")
+        .bind(user.user_id)
+        .execute(&pools.setup)
+        .await
+        .expect("set fixture generation");
+    let older_token_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO email_verification_tokens \
+         (user_id, token_hash, generation, expires_at) \
+         VALUES ($1, $2, 0, clock_timestamp() + INTERVAL '15 minutes') RETURNING id",
+    )
+    .bind(user.user_id)
+    .bind(sha256_hex("OLD00001"))
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert older token");
+    let token_id: Uuid = sqlx::query_scalar(
+        "WITH token_time AS (SELECT clock_timestamp() AS created_at) \
+         INSERT INTO email_verification_tokens \
+         (user_id, token_hash, generation, expires_at, created_at, used_at) \
+         SELECT $1, $2, 1, token_time.created_at + INTERVAL '15 minutes', \
+                token_time.created_at, token_time.created_at \
+         FROM token_time RETURNING id",
+    )
+    .bind(user.user_id)
+    .bind(sha256_hex("AB12CD34"))
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert reserved token for accepted delivery");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let sequence_name = format!("s04_verification_finalize_{suffix}");
+    let function_name = format!("s04_verification_finalize_{suffix}");
+    let trigger_name = format!("s04_verification_finalize_{suffix}");
+    sqlx::query(&format!("CREATE SEQUENCE public.{sequence_name}"))
+        .execute(&pools.setup)
+        .await
+        .expect("create one-shot transient-failure sequence");
+    sqlx::query(&format!(
+        "CREATE FUNCTION public.{function_name}() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$ \
+         BEGIN \
+             IF NEW.id = '{token_id}'::uuid THEN \
+                 IF nextval('public.{sequence_name}'::regclass) = 1 THEN \
+                     RAISE EXCEPTION 'synthetic transient finalization failure' \
+                         USING ERRCODE = '40001'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END $$"
+    ))
+    .execute(&pools.setup)
+    .await
+    .expect("create one-shot transient-failure trigger function");
+    sqlx::query(&format!(
+        "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF used_at \
+         ON public.email_verification_tokens FOR EACH ROW \
+         EXECUTE FUNCTION public.{function_name}()"
+    ))
+    .execute(&pools.setup)
+    .await
+    .expect("install one-shot transient-failure trigger");
+
+    repository::finalize_token_delivery_for_generation(&pools.runtime, user.user_id, token_id, 2)
+        .await
+        .expect("stale generation confirmation must be an idempotent no-op");
+    let still_reserved: bool = sqlx::query_scalar(
+        "SELECT used_at = created_at FROM email_verification_tokens WHERE id = $1",
+    )
+    .bind(token_id)
+    .fetch_one(&pools.runtime)
+    .await
+    .expect("read reservation after stale generation confirmation");
+    assert!(
+        still_reserved,
+        "a different generation must remain reserved"
+    );
+
+    repository::finalize_token_delivery_for_generation(&pools.runtime, user.user_id, token_id, 1)
+        .await
+        .expect("retry the database finalization after transient SQLSTATE 40001");
+
+    let (token_used, token_generation): (Option<DateTime<Utc>>, i64) =
+        sqlx::query_as("SELECT used_at, generation FROM email_verification_tokens WHERE id = $1")
+            .bind(token_id)
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read finalized token");
+    let older_used: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM email_verification_tokens WHERE id = $1",
+    )
+    .bind(older_token_id)
+    .fetch_one(&pools.runtime)
+    .await
+    .expect("read older token retirement state");
+    let attempts: i64 =
+        sqlx::query_scalar(&format!("SELECT last_value FROM public.{sequence_name}"))
+            .fetch_one(&pools.setup)
+            .await
+            .expect("read transient failure attempts");
+
+    sqlx::query(&format!(
+        "DROP TRIGGER {trigger_name} ON public.email_verification_tokens"
+    ))
+    .execute(&pools.setup)
+    .await
+    .expect("remove one-shot trigger");
+    sqlx::query(&format!("DROP FUNCTION public.{function_name}()"))
+        .execute(&pools.setup)
+        .await
+        .expect("remove one-shot trigger function");
+    sqlx::query(&format!("DROP SEQUENCE public.{sequence_name}"))
+        .execute(&pools.setup)
+        .await
+        .expect("remove one-shot failure sequence");
+    cleanup_user(&pools.runtime, user.user_id).await;
+    pools.setup.close().await;
+    pools.runtime.close().await;
+
+    assert_eq!(token_generation, 1);
+    assert!(
+        token_used.is_none(),
+        "accepted generation must become usable"
+    );
+    assert!(older_used, "accepted generation must retire older tokens");
+    assert_eq!(attempts, 2, "one transient DB failure must cause one retry");
+}
+
+#[tokio::test]
+#[ignore = "requires its fresh, isolated PostgreSQL database with the S04 migration"]
+async fn confirmed_smtp_delivery_retries_finalization_without_resubmitting_authenticated_or_challenge_email(
+) {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("explicit isolated PostgreSQL identities are required");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("inspect isolated PostgreSQL version");
+    assert!((190000..200000).contains(&version));
+
+    let listener = Arc::new(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind private loopback SMTP receiver"),
+    );
+    let smtp_port = listener
+        .local_addr()
+        .expect("read loopback SMTP address")
+        .port();
+    let config = AppConfig {
+        email_provider: "smtp".into(),
+        email_from: "no-reply@atlas.test".into(),
+        smtp_host: "127.0.0.1".into(),
+        smtp_port,
+        smtp_tls_mode: SmtpTlsMode::None,
+        ..AppConfig::default()
+    };
+    let sender = DynEmailSender::from_config(&config).expect("build loopback SMTP sender");
+    let authenticated_user = create_user(&pools.runtime, &config).await;
+    let challenge_user = create_user(&pools.runtime, &config).await;
+    let challenge_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO auth_challenges (user_id, challenge_type, expires_at) \
+         VALUES ($1, 'email_verification', clock_timestamp() + INTERVAL '15 minutes') \
+         RETURNING id",
+    )
+    .bind(challenge_user.user_id)
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert email verification challenge");
+    let (fault_function, fault_trigger, fault_sequences) = install_finalization_fault_for_users(
+        &pools.setup,
+        [authenticated_user.user_id, challenge_user.user_id],
+    )
+    .await;
+    let app = test_app(&pools.runtime, config, sender);
+
+    let authenticated_receiver = tokio::spawn(receive_smtp_submissions(Arc::clone(&listener)));
+    let (authenticated_status, authenticated_body) = post(
+        app.clone(),
+        SEND_URI,
+        &authenticated_user.jwt,
+        next_addr(),
+        None,
+    )
+    .await;
+    let authenticated_data_count = authenticated_receiver
+        .await
+        .expect("authenticated SMTP receiver task");
+    let authenticated_state =
+        verification_token_state(&pools.runtime, authenticated_user.user_id).await;
+
+    let challenge_receiver = tokio::spawn(receive_smtp_submissions(Arc::clone(&listener)));
+    let (challenge_status, challenge_body) = post(
+        app,
+        CHALLENGE_RESEND_URI,
+        &challenge_user.jwt,
+        next_addr(),
+        Some(json!({ "challenge_token": challenge_id })),
+    )
+    .await;
+    let challenge_data_count = challenge_receiver
+        .await
+        .expect("challenge SMTP receiver task");
+    let challenge_state = verification_token_state(&pools.runtime, challenge_user.user_id).await;
+    let challenge_used: bool =
+        sqlx::query_scalar("SELECT used_at IS NOT NULL FROM auth_challenges WHERE id = $1")
+            .bind(challenge_id)
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read challenge lifecycle state");
+    let retry_counts: (i64, i64) = sqlx::query_as(&format!(
+        "SELECT (SELECT last_value FROM public.{}), \
+                (SELECT last_value FROM public.{})",
+        fault_sequences[0], fault_sequences[1]
+    ))
+    .fetch_one(&pools.setup)
+    .await
+    .expect("read independent finalization retry markers");
+
+    sqlx::query(&format!(
+        "DROP TRIGGER {fault_trigger} ON public.email_verification_tokens"
+    ))
+    .execute(&pools.setup)
+    .await
+    .expect("remove finalization fault trigger");
+    sqlx::query(&format!("DROP FUNCTION public.{fault_function}()"))
+        .execute(&pools.setup)
+        .await
+        .expect("remove finalization fault function");
+    for sequence in &fault_sequences {
+        sqlx::query(&format!("DROP SEQUENCE public.{sequence}"))
+            .execute(&pools.setup)
+            .await
+            .expect("remove finalization fault sequence");
+    }
+    cleanup_user(&pools.runtime, authenticated_user.user_id).await;
+    cleanup_user(&pools.runtime, challenge_user.user_id).await;
+    pools.setup.close().await;
+    pools.runtime.close().await;
+
+    assert_eq!(authenticated_status, StatusCode::OK, "{authenticated_body}");
+    assert_eq!(authenticated_body["status"], "ok");
+    assert_eq!(
+        authenticated_data_count, 1,
+        "authenticated send must accept one DATA"
+    );
+    assert_eq!(
+        authenticated_state.0, 1,
+        "one authenticated token is expected"
+    );
+    assert_eq!(
+        authenticated_state.1, 1,
+        "authenticated token generation is exact"
+    );
+    assert!(
+        authenticated_state.2.is_none(),
+        "accepted token must be active"
+    );
+    assert!(
+        authenticated_state.3 > Utc::now(),
+        "accepted token must be unexpired"
+    );
+    assert_eq!(challenge_status, StatusCode::OK, "{challenge_body}");
+    assert_eq!(challenge_body["status"], "ok");
+    assert_eq!(
+        challenge_data_count, 1,
+        "challenge resend must accept one DATA"
+    );
+    assert_eq!(challenge_state.0, 1, "one challenge token is expected");
+    assert_eq!(challenge_state.1, 1, "challenge token generation is exact");
+    assert!(challenge_state.2.is_none(), "accepted token must be active");
+    assert!(
+        challenge_state.3 > Utc::now(),
+        "accepted token must be unexpired"
+    );
+    assert!(!challenge_used, "resend must preserve the challenge");
+    assert_eq!(
+        retry_counts,
+        (2, 2),
+        "both accepted sends need one DB-only retry"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires its fresh, isolated PostgreSQL database with the S04 migration"]
+async fn authenticated_send_rechecks_email_eligibility_after_waiting_for_user_lock() {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("explicit isolated PostgreSQL identities are required");
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pools.runtime)
+        .await
+        .expect("inspect isolated PostgreSQL version");
+    assert!((190000..200000).contains(&version));
+
+    let listener = Arc::new(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind private loopback SMTP receiver"),
+    );
+    let smtp_port = listener
+        .local_addr()
+        .expect("read loopback SMTP address")
+        .port();
+    let config = AppConfig {
+        email_provider: "smtp".into(),
+        email_from: "no-reply@atlas.test".into(),
+        smtp_host: "127.0.0.1".into(),
+        smtp_port,
+        smtp_tls_mode: SmtpTlsMode::None,
+        ..AppConfig::default()
+    };
+    let sender = DynEmailSender::from_config(&config).expect("build loopback SMTP sender");
+    let user = create_user(&pools.runtime, &config).await;
+    let app = test_app(&pools.runtime, config, sender);
+
+    let mut lock_tx = pools
+        .setup
+        .begin()
+        .await
+        .expect("begin user-lock transaction");
+    let lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("read user-lock backend PID");
+    sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+        .bind(user.user_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("lock eligible user row");
+
+    let jwt = user.jwt.clone();
+    let request = tokio::spawn(async move { post(app, SEND_URI, &jwt, next_addr(), None).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (\
+                    SELECT 1 FROM pg_stat_activity AS activity \
+                    WHERE activity.datname = current_database() \
+                      AND activity.usename = 'atlas_auth_dev' \
+                      AND $1 = ANY(pg_blocking_pids(activity.pid))\
+                )",
+            )
+            .bind(lock_pid)
+            .fetch_one(&pools.setup)
+            .await
+            .expect("observe authenticated request waiting for user row lock");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("authenticated request must reach the locked-user recheck");
+
+    sqlx::query("UPDATE public.users SET email_verified_at = clock_timestamp() WHERE id = $1")
+        .bind(user.user_id)
+        .execute(&mut *lock_tx)
+        .await
+        .expect("make user ineligible while authenticated request waits");
+    lock_tx
+        .commit()
+        .await
+        .expect("commit verified user state and release row lock");
+
+    let (status, body) = request.await.expect("authenticated send request task");
+    let smtp_data_count = receive_smtp_submissions(Arc::clone(&listener)).await;
+    let token_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_one(&pools.setup)
+    .await
+    .expect("count tokens after locked eligibility denial");
+
+    cleanup_user(&pools.runtime, user.user_id).await;
+    pools.setup.close().await;
+    pools.runtime.close().await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "validation");
+    assert_eq!(token_count, 0, "ineligible send must not reserve a token");
+    assert_eq!(
+        smtp_data_count, 0,
+        "ineligible send must not submit SMTP DATA"
+    );
+}
+
+async fn install_finalization_fault_for_users(
+    setup: &PgPool,
+    user_ids: [Uuid; 2],
+) -> (String, String, [String; 2]) {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let function_name = format!("s04_email_finalize_fault_{suffix}");
+    let trigger_name = format!("s04_email_finalize_fault_{suffix}");
+    let sequences = [
+        format!("s04_email_finalize_fault_{suffix}_first"),
+        format!("s04_email_finalize_fault_{suffix}_second"),
+    ];
+    for sequence in &sequences {
+        sqlx::query(&format!("CREATE SEQUENCE public.{sequence}"))
+            .execute(setup)
+            .await
+            .expect("create per-user finalization fault sequence");
+    }
+    sqlx::query(&format!(
+        "CREATE FUNCTION public.{function_name}() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$ \
+         BEGIN \
+             IF NEW.user_id = '{first_user}'::uuid \
+                 AND OLD.used_at = OLD.created_at AND NEW.used_at IS NULL THEN \
+                 IF nextval('public.{first_sequence}'::regclass) = 1 THEN \
+                     RAISE EXCEPTION 'synthetic transient finalization failure' \
+                         USING ERRCODE = '40001'; \
+                 END IF; \
+             ELSIF NEW.user_id = '{second_user}'::uuid \
+                 AND OLD.used_at = OLD.created_at AND NEW.used_at IS NULL THEN \
+                 IF nextval('public.{second_sequence}'::regclass) = 1 THEN \
+                     RAISE EXCEPTION 'synthetic transient finalization failure' \
+                         USING ERRCODE = '40001'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END $$",
+        first_user = user_ids[0],
+        first_sequence = sequences[0],
+        second_user = user_ids[1],
+        second_sequence = sequences[1],
+    ))
+    .execute(setup)
+    .await
+    .expect("create per-user finalization fault function");
+    sqlx::query(&format!(
+        "CREATE TRIGGER {trigger_name} BEFORE UPDATE OF used_at \
+         ON public.email_verification_tokens FOR EACH ROW \
+         EXECUTE FUNCTION public.{function_name}()"
+    ))
+    .execute(setup)
+    .await
+    .expect("install per-user finalization fault trigger");
+    (function_name, trigger_name, sequences)
+}
+
+async fn verification_token_state(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> (i64, i64, Option<DateTime<Utc>>, DateTime<Utc>) {
+    let (token_count, generation, used_at, expires_at): (
+        i64,
+        i64,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+    ) = sqlx::query_as(
+        "SELECT COUNT(*) OVER (), generation, used_at, expires_at \
+         FROM email_verification_tokens WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("read verification token lifecycle");
+    (token_count, generation, used_at, expires_at)
 }
 
 // ---------------------------------------------------------------------------

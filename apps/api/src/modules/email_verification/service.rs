@@ -163,6 +163,14 @@ pub async fn send_verification(
         &locked_user,
         AppError::Authentication("invalid or expired session".into()),
     )?;
+    if locked_user.password_hash.is_none() {
+        return Err(AppError::Forbidden(
+            "cannot verify email: no local password set".into(),
+        ));
+    }
+    if locked_user.email_verified_at.is_some() {
+        return Err(AppError::Validation("email already verified".into()));
+    }
 
     let account_deliveries = repository::count_tokens_in_window(&mut *tx, user_id).await?;
     if account_deliveries >= MAX_ACCOUNT_DELIVERIES_PER_WINDOW {
@@ -187,12 +195,12 @@ pub async fn send_verification(
     // the provider-agnostic OutgoingEmail.  All template values are
     // owned Strings by this point — no borrows cross the send() await.
     let display_name = identity::display_name(
-        user.first_name.as_deref(),
-        user.last_name.as_deref(),
-        user.name.as_deref(),
+        locked_user.first_name.as_deref(),
+        locked_user.last_name.as_deref(),
+        locked_user.name.as_deref(),
     );
     let ctx = EmailVerificationContext {
-        user_email: &user.email,
+        user_email: &locked_user.email,
         user_name: display_name.as_deref(),
         verification_code: &raw_code,
         // expires_in_minutes: 15 must stay in sync with the
@@ -202,7 +210,7 @@ pub async fn send_verification(
     };
     let (subject, plain_body, html_body) = render_verification_email(&ctx);
     let outgoing = OutgoingEmail {
-        to: user.email.clone(),
+        to: locked_user.email.clone(),
         subject,
         plain_body,
         html_body,
@@ -217,7 +225,8 @@ pub async fn send_verification(
         ));
     }
 
-    repository::finalize_token_delivery(&state.db, user_id, token_id).await?;
+    repository::finalize_token_delivery_for_generation(&state.db, user_id, token_id, generation)
+        .await?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -835,7 +844,13 @@ pub async fn resend_via_challenge(
         ));
     }
 
-    repository::finalize_token_delivery(&state.db, challenge_user_id, token_id).await?;
+    repository::finalize_token_delivery_for_generation(
+        &state.db,
+        challenge_user_id,
+        token_id,
+        generation,
+    )
+    .await?;
 
     let metadata = json!({
         "ip_address": ip_address,
