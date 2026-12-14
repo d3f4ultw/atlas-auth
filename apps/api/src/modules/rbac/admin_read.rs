@@ -219,6 +219,49 @@ fn capabilities(role: EffectiveRole) -> Vec<dto::AdminCapability> {
         .collect()
 }
 
+fn available_operations(role: EffectiveRole) -> Vec<dto::AdminOperation> {
+    use super::operation::SensitiveOperation as Op;
+    let mut operations = Vec::new();
+    if role == EffectiveRole::Owner
+        && (Op::ChangeRole {
+            previous_role: AssignedRole::User,
+            new_role: AssignedRole::Admin,
+        })
+        .production_available()
+    {
+        operations.push(dto::AdminOperation::ChangeRole);
+    }
+    for (operation, permission, action) in [
+        (
+            Op::SuspendAccount,
+            Permission::SuspendAccounts,
+            dto::AdminOperation::SuspendAccount,
+        ),
+        (
+            Op::DisableAccount,
+            Permission::DisableAccounts,
+            dto::AdminOperation::DisableAccount,
+        ),
+        (
+            Op::ReactivateAccount,
+            Permission::ReactivateAccounts,
+            dto::AdminOperation::ReactivateAccount,
+        ),
+        (
+            Op::RevokeSession {
+                target_session_id: Uuid::from_u128(1),
+            },
+            Permission::RevokeThirdPartySessions,
+            dto::AdminOperation::RevokeSession,
+        ),
+    ] {
+        if operation.production_available() && policy::allows_permission(role, permission) {
+            operations.push(action);
+        }
+    }
+    operations
+}
+
 pub(crate) async fn context(
     state: &AppState,
     connection: &mut PgConnection,
@@ -244,11 +287,7 @@ pub(crate) async fn context(
         account_eligible: true,
         session_assurance: "local_password_totp_current_epoch",
         capabilities: capabilities(scope.role),
-        available_operations: if scope.role == EffectiveRole::Owner {
-            vec![dto::AdminOperation::ChangeRole]
-        } else {
-            Vec::new()
-        },
+        available_operations: available_operations(scope.role),
     };
     scope.finish(result).await
 }
@@ -310,18 +349,42 @@ pub(crate) async fn user_detail(
         has_current_local_totp_proof: authority.has_current_local_totp_proof,
         local_origin_proven: authority.local_origin_proven,
     };
-    let available_actions = if [
+    use super::operation::SensitiveOperation as Op;
+    let mut available_actions = Vec::new();
+    if [
         AssignedRole::User,
         AssignedRole::Admin,
         AssignedRole::Support,
     ]
     .into_iter()
-    .any(|new_role| policy::allows_role_change(scope.actor_id, scope.role, &target, new_role))
-    {
-        vec![dto::AdminOperation::ChangeRole]
-    } else {
-        Vec::new()
-    };
+    .any(|new_role| {
+        let operation = Op::ChangeRole {
+            previous_role: item.assigned_role,
+            new_role,
+        };
+        operation.production_available() && operation.allows(scope.actor_id, scope.role, &target)
+    }) {
+        available_actions.push(dto::AdminOperation::ChangeRole);
+    }
+    for (operation, action) in [
+        (Op::SuspendAccount, dto::AdminOperation::SuspendAccount),
+        (Op::DisableAccount, dto::AdminOperation::DisableAccount),
+        (
+            Op::ReactivateAccount,
+            dto::AdminOperation::ReactivateAccount,
+        ),
+        (
+            Op::RevokeSession {
+                target_session_id: Uuid::from_u128(1),
+            },
+            dto::AdminOperation::RevokeSession,
+        ),
+    ] {
+        if operation.production_available() && operation.allows(scope.actor_id, scope.role, &target)
+        {
+            available_actions.push(action);
+        }
+    }
     let result = dto::AdminUserDetail {
         account: account(item)?,
         available_actions,
@@ -406,6 +469,76 @@ pub(crate) async fn user_sessions(
     items.truncate(query.limit as usize);
     scope
         .finish(dto::SessionPage {
+            items,
+            has_more,
+            limit: query.limit,
+            offset: query.offset,
+        })
+        .await
+}
+
+#[derive(sqlx::FromRow)]
+struct ManageableSessionRow {
+    id: Option<Uuid>,
+    user_agent: Option<String>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub(crate) async fn manageable_sessions(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    user_id: Uuid,
+    query: dto::SmallPageQuery,
+) -> Result<dto::ManageableSessionPage, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::RevokeThirdPartySessions,
+    )
+    .await?;
+    let (actor, roles, statuses) = scope_parameters(scope.target_scope());
+    let rows = sqlx::query_as::<_, ManageableSessionRow>(
+        "WITH target AS MATERIALIZED (SELECT id FROM public.users u WHERE u.id = $1 \
+         AND u.id <> $2 AND u.id <> '00000000-0000-0000-0000-000000000000'::uuid \
+         AND u.role = ANY($3::text[]) AND u.status = ANY($4::text[]) \
+         AND NOT EXISTS (SELECT 1 FROM public.owner_assignment o WHERE o.user_id = u.id)) \
+         SELECT s.id, s.user_agent, s.created_at, s.last_seen_at, s.expires_at \
+         FROM target t LEFT JOIN LATERAL (SELECT s.id, s.user_agent, s.created_at, s.last_seen_at, s.expires_at \
+         FROM public.sessions s WHERE s.user_id = t.id AND s.revoked_at IS NULL AND s.expires_at > statement_timestamp() \
+         ORDER BY s.created_at DESC, s.id DESC LIMIT $5 OFFSET $6) s ON TRUE ORDER BY s.created_at DESC, s.id DESC")
+        .bind(user_id).bind(actor).bind(roles).bind(statuses).bind(query.limit + 1).bind(query.offset)
+        .fetch_all(&mut *scope.transaction).await.map_err(database_error)?;
+    if rows.is_empty() {
+        return Err(AdminError::TargetNotFound);
+    }
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(management_id) = row.id else {
+            continue;
+        };
+        let device_category = match projections::coarse_device_category(row.user_agent.as_deref()) {
+            CoarseDeviceCategory::Desktop => dto::DeviceCategory::Desktop,
+            CoarseDeviceCategory::Mobile => dto::DeviceCategory::Mobile,
+            CoarseDeviceCategory::Tablet => dto::DeviceCategory::Tablet,
+            CoarseDeviceCategory::Unknown => dto::DeviceCategory::Unknown,
+        };
+        items.push(dto::ManageableSessionView {
+            management_id,
+            device_category,
+            created_at: row.created_at.ok_or(AdminError::Internal)?,
+            last_seen_at: row.last_seen_at,
+            expires_at: row.expires_at.ok_or(AdminError::Internal)?,
+            state: dto::SessionState::Active,
+        });
+    }
+    let has_more = items.len() > query.limit as usize;
+    items.truncate(query.limit as usize);
+    scope
+        .finish(dto::ManageableSessionPage {
             items,
             has_more,
             limit: query.limit,
@@ -587,31 +720,67 @@ pub(crate) async fn operation_status(
         Permission::AccessAdministrativePanel,
     )
     .await?;
-    let binding: Option<(Vec<u8>, AssignedRole, AssignedRole)> = sqlx::query_as(
-        "SELECT p.parameters_digest, e.before_role, e.after_role \
-         FROM public.administrative_action_proofs p \
-         JOIN public.administrative_audit_events e ON e.event_id = p.id \
-         WHERE p.id = $1 AND p.actor_user_id = $2 AND p.actor_session_id = $3 \
-           AND p.action = 'change_role' AND p.consumed_at IS NOT NULL \
-           AND e.request_id = p.id AND e.correlation_id = p.id \
-           AND e.actor_kind = 'user' AND e.actor_user_id = p.actor_user_id \
-           AND e.actor_session_id = p.actor_session_id AND e.target_user_id = p.target_user_id \
-           AND e.action = 'role_changed' AND e.outcome = 'success' \
-           AND e.before_role IS NOT NULL AND e.after_role IS NOT NULL",
-    )
-    .bind(operation_id)
-    .bind(scope.actor_id)
-    .bind(scope.session_id)
-    .fetch_optional(&mut *scope.transaction)
-    .await
-    .map_err(database_error)?;
-    let committed = binding.is_some_and(|(digest, previous_role, new_role)| {
-        digest
-            == super::operation::SensitiveOperation::ChangeRole {
-                previous_role,
-                new_role,
+    #[derive(sqlx::FromRow)]
+    struct Binding {
+        parameters_digest: Vec<u8>,
+        action: String,
+        audit_action: String,
+        before_role: Option<AssignedRole>,
+        after_role: Option<AssignedRole>,
+        before_status: Option<String>,
+        after_status: Option<String>,
+        target_session_id: Option<Uuid>,
+        before_session_state: Option<String>,
+        after_session_state: Option<String>,
+    }
+    let binding = sqlx::query_as::<_, Binding>(
+        "SELECT p.parameters_digest, p.action, e.action AS audit_action, e.before_role, e.after_role, \
+         e.before_status, e.after_status, e.target_session_id, e.before_session_state, e.after_session_state \
+         FROM public.administrative_action_proofs p JOIN public.administrative_audit_events e ON e.event_id = p.id \
+         WHERE p.id = $1 AND p.actor_user_id = $2 AND p.actor_session_id = $3 AND p.consumed_at IS NOT NULL \
+         AND e.request_id = p.id AND e.correlation_id = p.id AND e.actor_kind = 'user' \
+         AND e.actor_user_id = p.actor_user_id AND e.actor_session_id = p.actor_session_id \
+         AND e.target_user_id = p.target_user_id AND e.outcome = 'success'"
+    ).bind(operation_id).bind(scope.actor_id).bind(scope.session_id)
+        .fetch_optional(&mut *scope.transaction).await.map_err(database_error)?;
+    use super::operation::SensitiveOperation as Op;
+    let committed = binding.is_some_and(|b| {
+        let operation = match (b.action.as_str(), b.audit_action.as_str()) {
+            ("change_role", "role_changed") => match (b.before_role, b.after_role) {
+                (Some(previous_role), Some(new_role)) => Some(Op::ChangeRole {
+                    previous_role,
+                    new_role,
+                }),
+                _ => None,
+            },
+            ("suspend_account", "user_suspended")
+                if b.before_status.as_deref() == Some("active")
+                    && b.after_status.as_deref() == Some("suspended") =>
+            {
+                Some(Op::SuspendAccount)
             }
-            .parameters_digest()
+            ("disable_account", "user_disabled")
+                if b.before_status.as_deref() == Some("active")
+                    && b.after_status.as_deref() == Some("disabled") =>
+            {
+                Some(Op::DisableAccount)
+            }
+            ("reactivate_account", "user_reactivated")
+                if matches!(b.before_status.as_deref(), Some("disabled" | "suspended"))
+                    && b.after_status.as_deref() == Some("active") =>
+            {
+                Some(Op::ReactivateAccount)
+            }
+            ("revoke_session", "sessions_revoked")
+                if b.before_session_state.as_deref() == Some("live")
+                    && b.after_session_state.as_deref() == Some("revoked") =>
+            {
+                b.target_session_id
+                    .map(|target_session_id| Op::RevokeSession { target_session_id })
+            }
+            _ => None,
+        };
+        operation.is_some_and(|op| b.parameters_digest == op.parameters_digest())
     });
     scope
         .finish(dto::OperationResult {

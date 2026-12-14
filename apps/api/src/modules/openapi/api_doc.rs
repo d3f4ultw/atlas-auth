@@ -26,6 +26,11 @@ use utoipa::{Modify, OpenApi};
     paths(
         crate::modules::rbac::admin_http::confirmation_handler,
         crate::modules::rbac::admin_http::change_role_handler,
+        crate::modules::rbac::admin_http::suspend_handler,
+        crate::modules::rbac::admin_http::disable_handler,
+        crate::modules::rbac::admin_http::reactivate_handler,
+        crate::modules::rbac::admin_http::revoke_managed_session_handler,
+        crate::modules::rbac::admin_http::manageable_sessions_handler,
         crate::modules::rbac::admin_http::operation_handler,
         crate::modules::rbac::admin_http::context_handler,
         crate::modules::rbac::admin_http::users_handler,
@@ -103,6 +108,7 @@ use utoipa::{Modify, OpenApi};
             crate::modules::rbac::admin_http::ConfirmationInput,
             crate::modules::rbac::admin_http::ProofInput,
             crate::modules::rbac::admin_http::RoleChangeInput,
+            crate::modules::rbac::admin_http::MutationInput,
             crate::modules::rbac::admin_http::ConfirmationResult,
             crate::modules::rbac::admin_http::OperationOutcome,
             crate::modules::rbac::admin_http::OperationResult,
@@ -126,6 +132,9 @@ use utoipa::{Modify, OpenApi};
             crate::modules::rbac::admin_http::SessionState,
             crate::modules::rbac::admin_http::SessionView,
             crate::modules::rbac::admin_http::SessionPage,
+            crate::modules::rbac::admin_http::ManageableSessionView,
+            crate::modules::rbac::admin_http::ManageableSessionPage,
+            crate::modules::rbac::admin_http::ManageableSessionsResponse,
             crate::modules::rbac::admin_http::AuditActorKind,
             crate::modules::rbac::admin_http::AuditAction,
             crate::modules::rbac::admin_http::AuditOutcome,
@@ -242,6 +251,7 @@ impl Modify for AdministrativeQueryDefaults {
         for path in [
             "/admin/users",
             "/admin/users/{user_id}/sessions",
+            "/admin/users/{user_id}/manageable-sessions",
             "/admin/audit",
         ] {
             let Some(parameters) = openapi
@@ -316,6 +326,11 @@ mod tests {
         let expected: BTreeSet<String> = [
             "POST /admin/confirmations",
             "PATCH /admin/users/{user_id}/role",
+            "POST /admin/users/{user_id}/suspend",
+            "POST /admin/users/{user_id}/disable",
+            "POST /admin/users/{user_id}/reactivate",
+            "POST /admin/users/{user_id}/sessions/{management_id}/revoke",
+            "GET /admin/users/{user_id}/manageable-sessions",
             "GET /admin/operations/{operation_id}",
             "GET /admin/context",
             "GET /admin/users",

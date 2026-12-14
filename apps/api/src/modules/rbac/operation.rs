@@ -56,6 +56,13 @@ pub(crate) enum SensitiveOperation {
 }
 
 impl SensitiveOperation {
+    pub(crate) const fn production_available(self) -> bool {
+        !matches!(
+            self,
+            Self::SendPasswordRecoveryEmail | Self::ResendEmailVerification
+        )
+    }
+
     pub(crate) const fn action_tag(self) -> &'static str {
         match self {
             Self::SuspendAccount => "suspend_account",
