@@ -1150,10 +1150,6 @@ async fn future_administrative_routes_remain_absent() {
         "/admin/roles",
         "/admin/sessions",
         "/admin/confirm-access",
-        "/admin/users/11111111-1111-4111-8111-111111111111/suspend",
-        "/admin/users/11111111-1111-4111-8111-111111111111/disable",
-        "/admin/users/11111111-1111-4111-8111-111111111111/reactivate",
-        "/admin/users/11111111-1111-4111-8111-111111111111/manageable-sessions",
         "/admin/users/11111111-1111-4111-8111-111111111111/password-recovery",
         "/admin/users/11111111-1111-4111-8111-111111111111/email-verification",
     ] {

@@ -90,6 +90,59 @@ pub(crate) struct GuardedRoleChangeAudit {
     pub(crate) request_id: Option<Uuid>,
 }
 
+pub(crate) struct GuardedAccountSessionAudit {
+    pub(crate) actor_user_id: Uuid,
+    pub(crate) actor_session_id: Uuid,
+    pub(crate) target_user_id: Uuid,
+    pub(crate) actor_effective_role: EffectiveRole,
+    pub(crate) action: AdministrativeAction,
+    pub(crate) before_status: Option<String>,
+    pub(crate) after_status: Option<String>,
+    pub(crate) target_session_id: Option<Uuid>,
+    pub(crate) operation_id: Uuid,
+}
+
+/// Persist the confirmed intention and its authoritative effect in the caller transaction
+pub(crate) async fn insert_guarded_account_session_raw(
+    transaction: &mut Transaction<'_, Postgres>,
+    event: GuardedAccountSessionAudit,
+) -> Result<Uuid, sqlx::Error> {
+    let reason = match event.action {
+        AdministrativeAction::UserSuspended
+        | AdministrativeAction::UserDisabled
+        | AdministrativeAction::UserReactivated => AdministrativeReason::StatusChange,
+        AdministrativeAction::SessionsRevoked => AdministrativeReason::SessionRevocation,
+        _ => {
+            return Err(sqlx::Error::Protocol(
+                "invalid account/session audit action".into(),
+            ))
+        }
+    };
+    let session_effect = event.action == AdministrativeAction::SessionsRevoked;
+    sqlx::query_scalar(
+        "INSERT INTO public.administrative_audit_events \
+         (event_id, actor_kind, actor_user_id, actor_session_id, target_user_id, \
+          actor_effective_role, action, outcome, reason, before_status, after_status, \
+          target_session_id, before_session_state, after_session_state, correlation_id, request_id) \
+         VALUES ($1, 'user', $2, $3, $4, $5, $6, 'success', $7, $8, $9, $10, $11, $12, $1, $1) \
+         RETURNING event_id",
+    )
+    .bind(event.operation_id)
+    .bind(event.actor_user_id)
+    .bind(event.actor_session_id)
+    .bind(event.target_user_id)
+    .bind(event.actor_effective_role.as_str())
+    .bind(event.action.as_str())
+    .bind(reason.as_str())
+    .bind(event.before_status)
+    .bind(event.after_status)
+    .bind(event.target_session_id)
+    .bind(session_effect.then_some("live"))
+    .bind(session_effect.then_some("revoked"))
+    .fetch_one(&mut **transaction)
+    .await
+}
+
 /// Records the actor role obtained by the guarded transaction with the effect
 /// Database defaults and guards own time, database identity and empty metadata
 /// An insertion error propagates and must abort the protected operation

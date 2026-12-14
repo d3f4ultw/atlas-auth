@@ -171,6 +171,23 @@ pub(crate) struct SessionPage {
     pub limit: i64,
     pub offset: i64,
 }
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ManageableSessionView {
+    pub management_id: Uuid,
+    pub device_category: DeviceCategory,
+    pub created_at: DateTime<Utc>,
+    #[schema(required = true)]
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub expires_at: DateTime<Utc>,
+    pub state: SessionState,
+}
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ManageableSessionPage {
+    pub items: Vec<ManageableSessionView>,
+    pub has_more: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AuditActorKind {
@@ -430,6 +447,7 @@ enum AdministrativeRead {
     Users(String, UsersQuery),
     User(String, Uuid),
     Sessions(String, Uuid, SmallPageQuery),
+    ManageableSessions(String, Uuid, SmallPageQuery),
     Audit(String, AuditQuery),
     Operation(String, Uuid),
 }
@@ -441,6 +459,7 @@ impl AdministrativeRead {
             | Self::Users(token, _)
             | Self::User(token, _)
             | Self::Sessions(token, _, _)
+            | Self::ManageableSessions(token, _, _)
             | Self::Audit(token, _)
             | Self::Operation(token, _) => token,
         }
@@ -762,6 +781,12 @@ async fn dispatch_read(
                 .map(ApiResponse::ok)
                 .into_response()
         }
+        AdministrativeRead::ManageableSessions(token, user_id, query) => {
+            admin_read::manageable_sessions(&state, database, &token, user_id, query)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
         AdministrativeRead::Audit(token, query) => {
             admin_read::audit(&state, database, &token, query)
                 .await
@@ -929,10 +954,24 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/admin/context", get(context_handler))
         .route("/admin/confirmations", post(confirmation_handler))
         .route("/admin/users/{user_id}/role", patch(change_role_handler))
+        .route("/admin/users/{user_id}/suspend", post(suspend_handler))
+        .route("/admin/users/{user_id}/disable", post(disable_handler))
+        .route(
+            "/admin/users/{user_id}/reactivate",
+            post(reactivate_handler),
+        )
+        .route(
+            "/admin/users/{user_id}/sessions/{management_id}/revoke",
+            post(revoke_managed_session_handler),
+        )
         .route("/admin/operations/{operation_id}", get(operation_handler))
         .route("/admin/users", get(users_handler))
         .route("/admin/users/{user_id}", get(user_handler))
         .route("/admin/users/{user_id}/sessions", get(sessions_handler))
+        .route(
+            "/admin/users/{user_id}/manageable-sessions",
+            get(manageable_sessions_handler),
+        )
         .route("/admin/audit", get(audit_handler))
 }
 
@@ -1261,6 +1300,41 @@ pub(crate) async fn sessions_handler(
     admitted_read(state, AdministrativeRead::Sessions(token, target, query)).await
 }
 
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ManageableSessionsResponse {
+    status: AdminSuccessStatus,
+    data: ManageableSessionPage,
+}
+
+#[utoipa::path(
+    get, path = "/admin/users/{user_id}/manageable-sessions", tag = "admin", security(("bearer_auth" = [])),
+    params(("user_id" = Uuid, Path, description = "Non-nil target UUID"),
+        ("limit" = Option<i64>, Query, minimum = 1, maximum = 50, description = "Page size, default 20"),
+        ("offset" = Option<i64>, Query, minimum = 0, maximum = 100000, description = "Page offset, default 0")),
+    responses((status = 200, description = "Live selectable target sessions", body = ManageableSessionsResponse),
+        (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+        (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse),
+        (status = 403, description = "ADMIN_FORBIDDEN or ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
+        (status = 404, description = "ADMIN_TARGET_NOT_FOUND", body = AdminErrorResponse),
+        (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+        (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE", body = AdminErrorResponse))
+)]
+pub(crate) async fn manageable_sessions_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    let (token, uri) = validate_request(request).await?;
+    let target = target_uuid(&raw)?;
+    let query = small_page(&uri)?;
+    admitted_read(
+        state,
+        AdministrativeRead::ManageableSessions(token, target, query),
+    )
+    .await
+}
+
 #[utoipa::path(
     get, path = "/admin/audit", tag = "admin", security(("bearer_auth" = [])),
     params(
@@ -1526,14 +1600,13 @@ struct ConfirmationCommon {
 enum ConfirmationIntent {
     Role(RoleParameters),
     Session(SessionParameters),
-    Unavailable,
+    Empty(UnsupportedEmptyAction),
 }
 
 impl ConfirmationInput {
     fn into_parts(self) -> (ConfirmationCommon, ConfirmationIntent) {
         macro_rules! unpack {
             ($input:ident, $intent:expr) => {{
-                let _ = $input.action;
                 let common = ConfirmationCommon {
                     target_user_id: $input.target_user_id,
                     expected_target: $input.expected_target,
@@ -1548,7 +1621,7 @@ impl ConfirmationInput {
             Self::Session(input) => unpack!(input, ConfirmationIntent::Session(input.parameters)),
             Self::Empty(input) => unpack!(input, {
                 let _ = input.parameters;
-                ConfirmationIntent::Unavailable
+                ConfirmationIntent::Empty(input.action)
             }),
         }
     }
@@ -1572,6 +1645,14 @@ pub(crate) struct RoleChangeInput {
     new_role: AssignedRole,
 }
 object_input!(RoleChangeInput);
+#[derive(Deserialize, ToSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct MutationInput {
+    operation_id: Uuid,
+    expected_target: ExpectedTargetInput,
+    proof: ProofInput,
+}
+object_input!(MutationInput);
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ConfirmationResult {
     proof_id: Uuid,
@@ -1772,7 +1853,7 @@ where
 }
 
 #[utoipa::path(post, path = "/admin/confirmations", tag = "admin", security(("bearer_auth" = [])), request_body = ConfirmationInput,
-    responses((status = 200, description = "Single-use change_role proof, valid at most five minutes", body = ConfirmationResponse),
+    responses((status = 200, description = "Single-use proof for a delivered operation, valid at most five minutes", body = ConfirmationResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
     (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_CONFIRMATION_FAILED", body = AdminErrorResponse),
@@ -1797,28 +1878,39 @@ pub(crate) async fn confirmation_handler(
         return Err(AdminError::InvalidRequest);
     }
     let expected = input.expected_target.trusted_comparison()?;
-    let parameters = match intent {
-        ConfirmationIntent::Role(parameters) => parameters,
-        ConfirmationIntent::Session(SessionParameters { management_id })
-            if management_id.is_nil() =>
-        {
-            return Err(AdminError::InvalidRequest);
+    use super::operation::SensitiveOperation as Op;
+    let operation = match intent {
+        ConfirmationIntent::Role(parameters) => {
+            if expected.assigned_role != parameters.previous_role.policy_role() {
+                return Err(AdminError::StateConflict);
+            }
+            Op::ChangeRole {
+                previous_role: parameters.previous_role.policy_role(),
+                new_role: parameters.new_role.policy_role(),
+            }
         }
-        ConfirmationIntent::Session(_) | ConfirmationIntent::Unavailable => {
-            let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
-            return if authority.status().is_success() {
-                Err(AdminError::OperationUnavailable)
-            } else {
-                Ok(authority)
-            };
+        ConfirmationIntent::Session(SessionParameters { management_id }) => {
+            if management_id.is_nil() {
+                return Err(AdminError::InvalidRequest);
+            }
+            Op::RevokeSession {
+                target_session_id: management_id,
+            }
         }
-    };
-    if expected.assigned_role != parameters.previous_role.policy_role() {
-        return Err(AdminError::StateConflict);
-    }
-    let operation = super::operation::SensitiveOperation::ChangeRole {
-        previous_role: parameters.previous_role.policy_role(),
-        new_role: parameters.new_role.policy_role(),
+        ConfirmationIntent::Empty(action) => match action {
+            UnsupportedEmptyAction::SuspendAccount => Op::SuspendAccount,
+            UnsupportedEmptyAction::DisableAccount => Op::DisableAccount,
+            UnsupportedEmptyAction::ReactivateAccount => Op::ReactivateAccount,
+            UnsupportedEmptyAction::SendPasswordRecoveryEmail
+            | UnsupportedEmptyAction::ResendEmailVerification => {
+                let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
+                return if authority.status().is_success() {
+                    Err(AdminError::OperationUnavailable)
+                } else {
+                    Ok(authority)
+                };
+            }
+        },
     };
     let task_state = state.clone();
     let task_token = token.clone();
@@ -1924,6 +2016,134 @@ pub(crate) async fn change_role_handler(
                 .into_response())
             })
         },
+    )
+    .await
+}
+
+async fn execute_s03_http(
+    state: AppState,
+    target: Uuid,
+    operation: super::operation::SensitiveOperation,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (token, input): (_, MutationInput) = mutation_body(request).await?;
+    if input.operation_id.is_nil()
+        || input.operation_id != input.proof.proof_id
+        || input.proof.proof_id.is_nil()
+        || input.proof.proof_secret.is_empty()
+        || input.proof.proof_secret.len() > 256
+    {
+        return Err(AdminError::InvalidRequest);
+    }
+    let expected = input.expected_target.trusted_comparison()?;
+    let operation_id = input.operation_id;
+    let task_state = state.clone();
+    let task_token = token.clone();
+    let identity_checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_identity = identity_checked.clone();
+    admitted_mutation(
+        &state,
+        &token,
+        Some(operation_id),
+        identity_checked,
+        move |connection| {
+            Box::pin(async move {
+                super::transaction::execute_s03(
+                    &task_state,
+                    connection,
+                    &task_token,
+                    target,
+                    operation,
+                    &expected,
+                    input.proof.proof_id,
+                    &input.proof.proof_secret,
+                    operation_id,
+                    &task_identity,
+                )
+                .await
+                .map_err(|e| {
+                    mutation_error(
+                        e,
+                        reconciliation_reference(Some(operation_id), &task_identity),
+                    )
+                })?;
+                Ok(ApiResponse::ok(OperationResult {
+                    operation_id,
+                    outcome: OperationOutcome::Committed,
+                })
+                .into_response())
+            })
+        },
+    )
+    .await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/suspend", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+pub(crate) async fn suspend_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw)?,
+        super::operation::SensitiveOperation::SuspendAccount,
+        request,
+    )
+    .await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/disable", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+pub(crate) async fn disable_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw)?,
+        super::operation::SensitiveOperation::DisableAccount,
+        request,
+    )
+    .await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/reactivate", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+pub(crate) async fn reactivate_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw)?,
+        super::operation::SensitiveOperation::ReactivateAccount,
+        request,
+    )
+    .await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/sessions/{management_id}/revoke", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path), ("management_id" = Uuid, Path)), request_body = MutationInput,
+    responses((status = 200, description = "Selected session, refresh tokens, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+pub(crate) async fn revoke_managed_session_handler(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path((raw_target, raw_session)) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw_target)?,
+        super::operation::SensitiveOperation::RevokeSession {
+            target_session_id: target_uuid(&raw_session)?,
+        },
+        request,
     )
     .await
 }
