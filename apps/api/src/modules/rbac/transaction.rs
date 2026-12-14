@@ -211,6 +211,16 @@ async fn lock_scope_checked(
         || !preliminary_actor.local_origin_proven
         || (matches!(operation, SensitiveOperation::ChangeRole { .. })
             && preliminary_actor.role != EffectiveRole::Owner)
+        || (matches!(
+            operation,
+            SensitiveOperation::SuspendAccount
+                | SensitiveOperation::DisableAccount
+                | SensitiveOperation::ReactivateAccount
+                | SensitiveOperation::RevokeSession { .. }
+        ) && !matches!(
+            preliminary_actor.role,
+            EffectiveRole::Owner | EffectiveRole::Admin
+        ))
     {
         return Err(GuardedError::Forbidden);
     }
@@ -226,6 +236,8 @@ async fn lock_scope_checked(
         target_id,
         operation,
         preliminary_epoch,
+        None,
+        false,
     )
     .await?;
     if repository::find_account_in_scope(
@@ -267,6 +279,13 @@ async fn lock_scope_checked(
         || !actor.local_origin_proven
         || actor.role != EffectiveRole::Owner
             && matches!(operation, SensitiveOperation::ChangeRole { .. })
+        || (matches!(
+            operation,
+            SensitiveOperation::SuspendAccount
+                | SensitiveOperation::DisableAccount
+                | SensitiveOperation::ReactivateAccount
+                | SensitiveOperation::RevokeSession { .. }
+        ) && !matches!(actor.role, EffectiveRole::Owner | EffectiveRole::Admin))
     {
         return Err(GuardedError::Forbidden);
     }
@@ -279,19 +298,6 @@ async fn lock_scope_checked(
     .await?;
     if session.is_none() {
         return Err(GuardedError::SessionRevoked);
-    }
-
-    if let SensitiveOperation::RevokeSession { target_session_id } = operation {
-        let session = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM public.sessions WHERE id = $1 AND user_id = $2 FOR UPDATE",
-        )
-        .bind(target_session_id)
-        .bind(target_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        if session.is_none() {
-            return Err(denied().into());
-        }
     }
 
     let epoch = sqlx::query_scalar::<_, i64>(
@@ -307,6 +313,8 @@ async fn lock_scope_checked(
         target_id,
         operation,
         epoch,
+        None,
+        false,
     )
     .await?;
     let target = repository::find_account_authority_raw(&mut **transaction, target_id)
@@ -342,6 +350,30 @@ async fn lock_scope_checked(
     if !operation.allows(actor_id, actor.role, &target_account) {
         return Err(GuardedError::TargetIneligible);
     }
+    if let SensitiveOperation::RevokeSession { target_session_id } = operation {
+        let session = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM public.sessions WHERE id = $1 AND user_id = $2 FOR UPDATE",
+        )
+        .bind(target_session_id)
+        .bind(target_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if session.is_none() {
+            return Err(denied().into());
+        }
+    }
+
+    recheck_liveness(
+        transaction,
+        actor_id,
+        actor_session_id,
+        target_id,
+        operation,
+        epoch,
+        None,
+        true,
+    )
+    .await?;
     Ok(LockedScope {
         actor_epoch: epoch,
         actor_role: actor.role,
@@ -357,6 +389,8 @@ async fn recheck_liveness(
     target_id: Uuid,
     operation: SensitiveOperation,
     epoch: i64,
+    revoked_session_at: Option<chrono::DateTime<chrono::Utc>>,
+    check_target_session: bool,
 ) -> GuardedResult<()> {
     let eligible = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM public.users u JOIN public.sessions s ON s.user_id = u.id \
@@ -411,13 +445,19 @@ async fn recheck_liveness(
         });
     }
 
-    if let SensitiveOperation::RevokeSession { target_session_id } = operation {
+    if let (true, SensitiveOperation::RevokeSession { target_session_id }) =
+        (check_target_session, operation)
+    {
         let target_live = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM public.sessions WHERE id = $1 AND user_id = $2 \
-             AND revoked_at IS NULL AND expires_at > clock_timestamp())",
+             AND (($3::timestamptz IS NULL AND revoked_at IS NULL AND expires_at > clock_timestamp()) \
+                  OR ($3::timestamptz IS NOT NULL AND revoked_at = $3)) \
+             AND ($3::timestamptz IS NULL OR NOT EXISTS \
+               (SELECT 1 FROM public.refresh_tokens WHERE session_id = $1 AND revoked_at IS NULL)))",
         )
         .bind(target_session_id)
         .bind(target_id)
+        .bind(revoked_session_at)
         .fetch_one(&mut **transaction)
         .await?;
         if !target_live {
@@ -448,6 +488,7 @@ struct GuardedTransaction<'pool> {
     target_id: Uuid,
     operation: SensitiveOperation,
     proof_id: Uuid,
+    revoked_session_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl<'pool> GuardedTransaction<'pool> {
@@ -610,6 +651,8 @@ impl<'pool> GuardedTransaction<'pool> {
                 target_id,
                 operation,
                 scope.actor_epoch,
+                None,
+                true,
             )
             .await?;
             if let Some(identity_checked) = identity_checked {
@@ -665,6 +708,7 @@ impl<'pool> GuardedTransaction<'pool> {
             target_id,
             operation,
             proof_id,
+            revoked_session_at: None,
         })
     }
 }
@@ -698,6 +742,12 @@ trait GuardedEffect: sealed::Sealed {
 }
 
 enum RequiredAudit {
+    S03 {
+        action: &'static str,
+        before_status: Option<String>,
+        after_status: Option<&'static str>,
+        target_session_id: Option<Uuid>,
+    },
     RoleChange(crate::modules::administrative_audit::repository::GuardedRoleChangeAudit),
     RoleChangeWithId(
         crate::modules::administrative_audit::repository::GuardedRoleChangeAudit,
@@ -718,6 +768,26 @@ async fn append_required_audit(
     audit: RequiredAudit,
 ) -> GuardedResult<Uuid> {
     match audit {
+        RequiredAudit::S03 { action, before_status, after_status, target_session_id } => {
+            use crate::modules::administrative_audit::repository::{AdministrativeAction, GuardedAccountSessionAudit, insert_guarded_account_session_raw};
+            let action = match action {
+                "user_suspended" => AdministrativeAction::UserSuspended,
+                "user_disabled" => AdministrativeAction::UserDisabled,
+                "user_reactivated" => AdministrativeAction::UserReactivated,
+                "sessions_revoked" => AdministrativeAction::SessionsRevoked,
+                _ => return Err(GuardedError::TargetIneligible),
+            };
+            insert_guarded_account_session_raw(&mut guard.transaction, GuardedAccountSessionAudit {
+                actor_user_id: guard.actor_id, actor_session_id: guard.actor_session_id,
+                target_user_id: guard.target_id, actor_effective_role: guard.scope.actor_role,
+                action, before_status, after_status: after_status.map(str::to_owned),
+                target_session_id, operation_id: guard.proof_id,
+            }).await.map_err(|error| {
+                if error.as_database_error().is_some_and(|database| database.code().as_deref() == Some("23505") && database.constraint() == Some("administrative_audit_events_pkey")) {
+                    GuardedError::OperationConflict
+                } else { GuardedError::Database(error) }
+            })
+        },
         RequiredAudit::RoleChangeWithId(event, event_id) => {
             crate::modules::administrative_audit::repository::insert_guarded_role_change_with_id_raw(
                 &mut guard.transaction, event, event_id,
@@ -769,6 +839,8 @@ async fn recheck_before_commit(guard: &mut GuardedTransaction<'_>) -> GuardedRes
         guard.target_id,
         guard.operation,
         guard.scope.actor_epoch,
+        guard.revoked_session_at,
+        true,
     )
     .await?;
     let fresh = sqlx::query_scalar::<_, bool>(
@@ -1100,6 +1172,127 @@ pub(crate) async fn change_role(
         new_role,
         expected,
         operation_id,
+        identity_checked,
+    };
+    run_guarded_for_principal(
+        GuardedPrincipal::Borrowed {
+            state,
+            connection,
+            access_token,
+        },
+        target_id,
+        proof_id,
+        proof_secret,
+        &effect,
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
+}
+
+struct S03Effect<'a> {
+    operation: SensitiveOperation,
+    expected: &'a ExpectedTarget,
+    identity_checked: &'a AtomicBool,
+}
+
+impl sealed::Sealed for S03Effect<'_> {}
+
+impl GuardedEffect for S03Effect<'_> {
+    fn operation(&self) -> SensitiveOperation {
+        self.operation
+    }
+    fn expected_target(&self) -> Option<&ExpectedTarget> {
+        Some(self.expected)
+    }
+    fn identity_marker(&self) -> Option<&AtomicBool> {
+        Some(self.identity_checked)
+    }
+
+    async fn apply(
+        &self,
+        guard: &mut GuardedTransaction<'_>,
+        _attempt: usize,
+    ) -> GuardedResult<RequiredAudit> {
+        if let SensitiveOperation::RevokeSession { target_session_id } = self.operation {
+            let revoked_at = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                "UPDATE public.sessions SET revoked_at = clock_timestamp() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > clock_timestamp() RETURNING revoked_at",
+            ).bind(target_session_id).bind(guard.target_id).fetch_optional(&mut *guard.transaction).await?
+                .ok_or(GuardedError::TargetIneligible)?;
+            crate::modules::refresh_tokens::repository::revoke_all_tokens_for_session_raw(
+                &mut *guard.transaction,
+                target_session_id,
+            )
+            .await?;
+            guard.revoked_session_at = Some(revoked_at);
+            return Ok(RequiredAudit::S03 {
+                action: "sessions_revoked",
+                before_status: None,
+                after_status: None,
+                target_session_id: Some(target_session_id),
+            });
+        }
+        let (action, new_status) = match self.operation {
+            SensitiveOperation::SuspendAccount => ("user_suspended", "suspended"),
+            SensitiveOperation::DisableAccount => ("user_disabled", "disabled"),
+            SensitiveOperation::ReactivateAccount => ("user_reactivated", "active"),
+            _ => return Err(GuardedError::TargetIneligible),
+        };
+        let old_status = self.expected.status.as_str();
+        if !matches!(
+            (self.operation, old_status),
+            (
+                SensitiveOperation::SuspendAccount | SensitiveOperation::DisableAccount,
+                "active"
+            ) | (
+                SensitiveOperation::ReactivateAccount,
+                "suspended" | "disabled"
+            )
+        ) {
+            return Err(GuardedError::TargetIneligible);
+        }
+        let updated = sqlx::query("UPDATE public.users SET status = $2, updated_at = clock_timestamp() WHERE id = $1 AND status = $3")
+            .bind(guard.target_id).bind(new_status).bind(old_status).execute(&mut *guard.transaction).await?;
+        if updated.rows_affected() != 1 {
+            return Err(GuardedError::StateConflict);
+        }
+        Ok(RequiredAudit::S03 {
+            action,
+            before_status: Some(old_status.to_owned()),
+            after_status: Some(new_status),
+            target_session_id: None,
+        })
+    }
+}
+
+pub(crate) async fn execute_s03(
+    state: &AppState,
+    connection: &mut PgConnection,
+    access_token: &str,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+    proof_id: Uuid,
+    proof_secret: &str,
+    operation_id: Uuid,
+    identity_checked: &AtomicBool,
+) -> Result<Uuid, MutationError> {
+    if operation_id.is_nil()
+        || operation_id != proof_id
+        || !matches!(
+            operation,
+            SensitiveOperation::SuspendAccount
+                | SensitiveOperation::DisableAccount
+                | SensitiveOperation::ReactivateAccount
+                | SensitiveOperation::RevokeSession { .. }
+        )
+    {
+        return Err(MutationError::App(AppError::Validation(
+            "invalid administrative operation".into(),
+        )));
+    }
+    let effect = S03Effect {
+        operation,
+        expected,
         identity_checked,
     };
     run_guarded_for_principal(

@@ -287,7 +287,8 @@ pub(crate) async fn confirm_local_for_role(
     password: &str,
     totp_code: &str,
 ) -> Result<IssuedActionProof, MutationError> {
-    if !matches!(operation, SensitiveOperation::ChangeRole { previous_role, .. } if previous_role == expected.assigned_role)
+    if !operation.production_available()
+        || matches!(operation, SensitiveOperation::ChangeRole { previous_role, .. } if previous_role != expected.assigned_role)
     {
         return Err(MutationError::App(AppError::Validation(
             "invalid role operation".into(),
