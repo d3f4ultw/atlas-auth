@@ -242,6 +242,20 @@ async function waitForReadyMarker() {
   throw new Error('The isolated Nuxt and Vite harness did not become ready')
 }
 
+async function waitForPromise(promise, timeoutMs, message) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 before(async () => {
   check(resolve(webRoot, 'test/s05a').startsWith(resolve(repositoryRoot, 'apps/web')), 'the test must run from apps/web')
   fixtures = JSON.parse(readFileSync(fixturesPath, 'utf8'))
@@ -259,7 +273,10 @@ after(async () => {
   await browser?.close()
 })
 
-test('cold Nuxt first browser request performs one SSR read per resource', { timeout: 120_000 }, async (t) => {
+test('cold Nuxt first browser request performs one SSR read per resource', {
+  timeout: 120_000,
+  skip: requireColdStart ? false : 'S05A_COLD_START=0 permits an already-used harness',
+}, async (t) => {
   const context = await makeContext('admin', 'admin')
   try {
     const page = await context.newPage()
@@ -324,6 +341,52 @@ test('F5 independently performs one fresh SSR read per resource and hydrates cle
     assertCounts(reloadCounts, { context: 1, users: 1 }, 'F5 should perform one context and one users read')
     assert.deepEqual(diagnostics.pageErrors, [], 'F5 hydration should not produce page errors')
     assertNoHydrationDiagnostics(diagnostics, 'F5 hydration should not produce hydration warnings')
+  } finally {
+    await context.close()
+  }
+})
+
+test('focus during pending protected navigation does not compete with or abort route authorization', { timeout: 90_000 }, async () => {
+  const context = await makeContext('admin', 'admin')
+  try {
+    const page = await context.newPage()
+    const diagnostics = attachDiagnostics(page)
+    await page.goto(new URL('/admin/probe-first', origin).href, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+    await page.locator('#admitted[data-mounted="true"]').waitFor({ timeout: 20_000 })
+
+    let release
+    let resolveIntercepted
+    const gate = new Promise(resolveGate => { release = resolveGate })
+    const intercepted = new Promise(resolveSignal => { resolveIntercepted = resolveSignal })
+    let contextRequests = 0
+    await page.route('**/api/bff/admin/context', async (route) => {
+      contextRequests++
+      const response = await route.fetch()
+      resolveIntercepted()
+      await gate
+      await route.fulfill({ response })
+    })
+
+    const start = countEvents().length
+    try {
+      await page.locator('#next').click()
+      await waitForPromise(intercepted, 15_000, 'the route authorization context read was not intercepted')
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+      await page.waitForTimeout(250)
+      assert.equal(contextRequests, 1, 'focus while route authorization is pending must not start a competing context read')
+      release()
+      await page.waitForURL(url => url.pathname === '/admin/probe-second', { timeout: 20_000 })
+      await page.locator('#admin-probe-second #admitted[data-mounted="true"]').waitFor({ timeout: 20_000 })
+      assert.equal(await page.locator('#admitted').getAttribute('data-id'), fixture('admin').id,
+        'the intended navigation should complete with the authorized admin data')
+      assertCounts(countsAfter(start), { context: 1, users: 1 },
+        'focus during pending navigation should preserve the one intended authorization and resource read')
+      assert.deepEqual(diagnostics.pageErrors, [], 'focus during protected navigation should not create page errors')
+      assertNoHydrationDiagnostics(diagnostics, 'focus during protected navigation should not create hydration warnings')
+    } finally {
+      release()
+      await page.unroute('**/api/bff/admin/context')
+    }
   } finally {
     await context.close()
   }

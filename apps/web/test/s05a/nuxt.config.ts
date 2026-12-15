@@ -9,6 +9,7 @@ export default defineNuxtConfig({
     'pages:extend'(pages) {
       pages.push({ name: 'probe-first', path: '/admin/probe-first', file: local('./S05aProbe.vue') })
       pages.push({ name: 'probe-second', path: '/admin/probe-second', file: local('./ProbeSecond.vue') })
+      pages.push({ name: 'probe-delayed', path: '/admin/probe-delayed', file: local('./S05aDelayed.vue') })
       pages.push({ name: 'probe-entry', path: '/probe-entry', file: local('./S05aProbeEntry.vue') })
     },
   },
