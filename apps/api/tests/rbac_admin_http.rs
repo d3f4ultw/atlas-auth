@@ -382,14 +382,18 @@ async fn s01_http_role_scope_contracts_and_minimization() {
             );
         }
     }
-    for path in [
+    let email_mutation_routes = [
         "/admin/users/{user_id}/password-recovery",
         "/admin/users/{user_id}/email-verification",
-    ] {
-        assert!(
-            schema["paths"].get(path).is_none(),
-            "future route documented: {path}"
-        );
+    ];
+    for path in email_mutation_routes {
+        let operation = &schema["paths"][path]["post"];
+        assert!(operation.is_object(), "OpenAPI POST missing for {path}");
+        assert!(operation["security"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.get("bearer_auth").is_some()));
     }
     assert_eq!(
         schema["components"]["schemas"]["AdminContext"]["properties"]["available_operations"]
@@ -451,29 +455,33 @@ async fn s01_http_role_scope_contracts_and_minimization() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(body["error"]["code"], "ADMIN_INVALID_REQUEST");
-    for (method, path) in [
-        (
-            "POST",
-            "/admin/users/00000000-0000-0000-0000-000000000001/password-recovery",
-        ),
-        (
-            "POST",
-            "/admin/users/00000000-0000-0000-0000-000000000001/email-verification",
-        ),
-    ] {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(path)
-            .body(Body::empty())
-            .unwrap();
-        req.extensions_mut().insert(ConnectInfo(test_addr()));
-        let response = app.clone().oneshot(req).await.unwrap();
+    for path in email_mutation_routes {
+        let operation_id = Uuid::new_v4();
+        let request_body = serde_json::json!({
+            "operation_id": operation_id,
+            "expected_target": {
+                "assigned_role": "admin",
+                "status": "active",
+                "email_verified": true,
+                "email": format!("{}@example.test", admin.id),
+            },
+            "proof": {
+                "proof_id": operation_id,
+                "proof_secret": "x".repeat(64),
+            },
+        });
+        let path = path.replace("{user_id}", &admin.id.to_string());
+        let (status, body) =
+            s02_request(&app, "POST", &path, &user.token, Some(request_body)).await;
         assert_eq!(
-            response.status(),
+            status,
             StatusCode::NOT_FOUND,
-            "future mutation route must be absent: {path}"
+            "a regular user must not reach an administrative target through {path}"
         );
-        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["error"]["code"], "ADMIN_TARGET_NOT_FOUND");
+        assert_eq!(body["error"]["message"], "Target not found");
+        assert!(body.get("data").is_none());
     }
     let no_peer = Request::builder()
         .method("GET")
