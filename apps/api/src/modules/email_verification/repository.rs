@@ -233,8 +233,8 @@ async fn finalize_token_delivery_attempt(
         return Ok(());
     }
 
-    let current = sqlx::query_as::<_, (i64, DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>)>(
-        "SELECT generation, expires_at, used_at, created_at
+    let current = sqlx::query_as::<_, (i64, Option<DateTime<Utc>>, DateTime<Utc>)>(
+        "SELECT generation, used_at, created_at
          FROM email_verification_tokens
          WHERE id = $1 AND user_id = $2
          FOR UPDATE",
@@ -244,17 +244,12 @@ async fn finalize_token_delivery_attempt(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((generation, expires_at, used_at, created_at)) = current else {
+    let Some((generation, used_at, created_at)) = current else {
         tx.commit().await?;
         return Ok(());
     };
 
     if generation != expected_generation {
-        tx.commit().await?;
-        return Ok(());
-    }
-
-    if expires_at <= Utc::now() {
         tx.commit().await?;
         return Ok(());
     }

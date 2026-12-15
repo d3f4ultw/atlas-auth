@@ -75,7 +75,7 @@ application behavior. Remove only task-owned resources after collecting evidence
 1. Web `/api/health`.
 2. API `/api/health`.
 3. API `/api/health/db`.
-4. API `/api/health/redis` when Redis is intentionally enabled.
+4. Redis health is outside the S04 path; S04 requires `REDIS_ENABLED=false`.
 5. Web → API service DNS or native host URL.
 6. BFF/API trust chain for an authenticated route.
 
@@ -96,6 +96,33 @@ trust.
 
 `EMAIL_PROVIDER=log` is development-only. Do not copy OAuth, SMTP, Turnstile,
 JWT, Auth.js, TOTP, or database secrets from production.
+
+Administrative recovery (C14) shares `PASSWORD_RESET_TOKEN_TTL_MINUTES` with
+public password reset. A value below 3 minutes makes C14 unavailable without
+changing the public reset lifetime; C15 email verification is unaffected.
+Three minutes is the smallest whole-minute setting above the worker's strict
+150-second send and recipient-use budget. The worker checks each token against
+authoritative database time and cancels it if 150 seconds or less remain.
+S04 requires `REDIS_ENABLED=false`; any other value is rejected before Redis
+connections are opened.
+
+Run the C14 boundary unit test and OpenAPI contract test directly:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml --lib \
+  administrative_recovery_ttl_boundary_matches_worker_send_and_use_budget
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_openapi s04_durable_mail_contract_and_public_dispatch_states
+```
+
+Run the ignored C14 HTTP acceptance regression only with a fresh isolated API
+database prepared as described in `native-setup.md`:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml --lib \
+  s04_http_acceptance_is_atomic_authorized_single_use_and_shared_with_public_reset_budget \
+  -- --ignored --test-threads=1
+```
 
 ## Cookie validation
 

@@ -505,6 +505,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let live = super::operation::authenticated_claims(state, access_token).map_err(
@@ -522,6 +523,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -536,6 +538,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let transaction = pool.begin().await?;
@@ -548,6 +551,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -562,6 +566,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let claims = super::operation::authenticated_claims(state, access_token).map_err(
@@ -580,6 +585,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -594,6 +600,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         if proof_id.is_nil() || proof_secret.len() != tokens::RAW_REFRESH_TOKEN_LEN {
@@ -662,6 +669,9 @@ impl<'pool> GuardedTransaction<'pool> {
             if let Some(identity_checked) = identity_checked {
                 identity_checked.store(true, Ordering::Release);
             }
+            if !proof_consumption_available {
+                return Err(AppError::Unavailable("administrative email unavailable".into()).into());
+            }
             let consumed = sqlx::query_scalar::<_, Uuid>(
                 "UPDATE public.administrative_action_proofs SET consumed_at = clock_timestamp() \
              WHERE id = $1 AND consumed_at IS NULL \
@@ -724,6 +734,10 @@ mod sealed {
 /// Only operations implemented within this module can use the transaction
 trait GuardedEffect: sealed::Sealed {
     fn operation(&self) -> SensitiveOperation;
+
+    fn proof_consumption_available(&self) -> bool {
+        true
+    }
 
     fn expected_target(&self) -> Option<&ExpectedTarget> {
         None
@@ -899,6 +913,7 @@ impl<'a> GuardedPrincipal<'a> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<GuardedTransaction<'_>> {
         match self {
@@ -916,6 +931,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -932,6 +948,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -951,6 +968,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -1004,6 +1022,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                 proof_id,
                 proof_secret,
                 effect.expected_target(),
+                effect.proof_consumption_available(),
                 effect.identity_marker(),
             )
             .await;
@@ -1348,6 +1367,7 @@ pub(crate) async fn consume_proof_only_for_test(
         proof_id,
         proof_secret,
         None,
+        true,
         None,
     )
     .await

@@ -15,9 +15,10 @@ agent configuration, generated files, or container runtime are needed.
 
 Use the PostgreSQL distribution's native package instructions for your OS. A
 server alone is insufficient when local administration or dumps require matching
-clients. The application keeps Auth and Web in separate databases. Redis is
-optional and disabled by the development template. Vite+ is not declared by this
-workspace; use the existing Nuxt scripts.
+clients. The application keeps Auth and Web in separate databases. S04 uses
+PostgreSQL-only operation and requires `REDIS_ENABLED=false`; Redis settings are
+outside the S04 setup path. Vite+ is not declared by this workspace; use the
+existing Nuxt scripts.
 
 The JavaScript workspace requires Node.js `^22.22.3 || ^24.15.0 || >=26.0.0`.
 Use a release in that range; Node.js 20 is insufficient for this lockfile.
@@ -187,7 +188,10 @@ restricted administrative proof/function privileges. The S04 migration grants
 `administrative_email_intents` SELECT/INSERT and only the required UPDATE
 columns; keep it outside the ordinary table grant list below. Administrative
 mail operations require the configured SMTP sender; the log provider does not
-submit administrative mail.
+submit administrative mail. C14 administrative recovery also requires
+`PASSWORD_RESET_TOKEN_TTL_MINUTES` to be at least 3; the public reset flow keeps
+its configured TTL, and C15 email verification does not use this setting. The
+worker cancels any token with 150 seconds or less remaining before SMTP.
 
 ```sql
 \connect atlas_auth_local
@@ -811,7 +815,11 @@ Stop only these foreground processes with Ctrl-C when finished.
 
 Email delivery starts disabled. To exercise verification/recovery, configure
 `EMAIL_PROVIDER=smtp` and your SMTP settings from the template; loopback-only
-Mailpit may use development plaintext SMTP without authentication. Google
+Mailpit may use development plaintext SMTP without authentication. C14
+administrative recovery is available when `PASSWORD_RESET_TOKEN_TTL_MINUTES` is
+at least 3; public recovery keeps the selected TTL and C15 email verification
+is unaffected. The worker still cancels a queued token if 150 seconds or less
+remain before SMTP. Google
 OAuth and Turnstile start disabled and require your own provider setup and
 matching callback/site settings before real provider flows work. S04 supports
 PostgreSQL-only operation: keep `REDIS_ENABLED=false`; no Redis service is used

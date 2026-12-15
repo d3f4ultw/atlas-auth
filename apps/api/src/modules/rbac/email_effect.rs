@@ -12,6 +12,9 @@ impl GuardedEffect for EmailEffect<'_> {
     fn operation(&self) -> SensitiveOperation {
         self.operation
     }
+    fn proof_consumption_available(&self) -> bool {
+        self.operation.configured_available(self.state)
+    }
     fn expected_target(&self) -> Option<&ExpectedTarget> {
         Some(self.expected)
     }

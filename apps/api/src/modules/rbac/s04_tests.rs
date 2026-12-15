@@ -1628,6 +1628,187 @@ async fn s04_http_acceptance_is_atomic_authorized_single_use_and_shared_with_pub
     .await
     .expect("read expired proof effects");
     assert_eq!(expired_effects, (0, 0, true));
+
+    let mut two_minute_state = fixture.state.clone();
+    two_minute_state.config.password_reset_token_ttl_minutes = 2;
+    let two_minute_router = build_app(two_minute_state);
+    let mut three_minute_state = fixture.state.clone();
+    three_minute_state.config.password_reset_token_ttl_minutes = 3;
+    let three_minute_router = build_app(three_minute_state);
+
+    for (router, expected_available) in [
+        (two_minute_router.clone(), false),
+        (three_minute_router.clone(), true),
+    ] {
+        let response = fixture
+            .request(
+                router,
+                Method::GET,
+                "/admin/context",
+                Some(&admin.token),
+                json!({}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let context = body_json(response).await;
+        let operations = context["data"]["available_operations"]
+            .as_array()
+            .expect("context operations array");
+        assert_eq!(
+            operations
+                .iter()
+                .any(|item| item.as_str() == Some("send_password_recovery_email")),
+            expected_available,
+            "C14 availability follows the strict 150-second minimum"
+        );
+        assert!(operations
+            .iter()
+            .any(|item| item.as_str() == Some("resend_email_verification")));
+    }
+
+    let proof_gate_target = fixture.target("user", "active", true).await;
+    let effects_before_proof_gate = email_effect_counts(&fixture.setup).await;
+    let unavailable_confirmation = fixture
+        .request(
+            two_minute_router.clone(),
+            Method::POST,
+            "/admin/confirmations",
+            Some(&admin.token),
+            json!({
+                "action": "send_password_recovery_email",
+                "target_user_id": proof_gate_target.id,
+                "expected_target": expected_target(&proof_gate_target),
+                "password": PASSWORD,
+                "totp_code": fixture.totp_code(&admin),
+                "parameters": {}
+            }),
+        )
+        .await;
+    assert_admin_error(
+        unavailable_confirmation,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ADMIN_OPERATION_UNAVAILABLE",
+        "C14 confirmation is unavailable below the configured token TTL minimum",
+    )
+    .await;
+    let proof_gate_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_action_proofs \
+         WHERE target_user_id=$1 AND action='send_password_recovery_email'",
+    )
+    .bind(proof_gate_target.id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read C14 proof issuance gate");
+    assert_eq!(proof_gate_count, 0);
+    assert_eq!(
+        email_effect_counts(&fixture.setup).await,
+        effects_before_proof_gate
+    );
+
+    let acceptance_target = fixture.target("user", "active", true).await;
+    let available_confirmation = fixture
+        .confirmation(&admin, &acceptance_target, "send_password_recovery_email")
+        .await;
+    let acceptance_proof = proof_input(&available_confirmation);
+    let acceptance_id = Uuid::parse_str(acceptance_proof["proof_id"].as_str().unwrap()).unwrap();
+    let effects_before_acceptance_gate = email_effect_counts(&fixture.setup).await;
+    let rejected_acceptance = fixture
+        .request(
+            two_minute_router,
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", acceptance_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": acceptance_id,
+                "expected_target": expected_target(&acceptance_target),
+                "proof": acceptance_proof
+            }),
+        )
+        .await;
+    assert_admin_error(
+        rejected_acceptance,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ADMIN_SERVICE_UNAVAILABLE",
+        "C14 acceptance is unavailable below the configured token TTL minimum",
+    )
+    .await;
+    let acceptance_effects: (i64, i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.password_reset_delivery_reservations WHERE user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents \
+                 WHERE operation_id=$2 AND target_user_id=$1), \
+                (SELECT count(*) FROM public.administrative_audit_events \
+                 WHERE correlation_id=$2 AND action='password_recovery_requested' \
+                   AND outcome='success'), \
+                (SELECT consumed_at IS NULL FROM public.administrative_action_proofs WHERE id=$2)",
+    )
+    .bind(acceptance_target.id)
+    .bind(acceptance_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read C14 acceptance gate effects");
+    assert_eq!(acceptance_effects, (0, 0, 0, 0, true));
+    assert_eq!(
+        email_effect_counts(&fixture.setup).await,
+        effects_before_acceptance_gate
+    );
+    fixture.assert_no_smtp_connection().await;
+
+    let available_target = fixture.target("user", "active", true).await;
+    let available_confirmation = fixture
+        .request(
+            three_minute_router.clone(),
+            Method::POST,
+            "/admin/confirmations",
+            Some(&admin.token),
+            json!({
+                "action": "send_password_recovery_email",
+                "target_user_id": available_target.id,
+                "expected_target": expected_target(&available_target),
+                "password": PASSWORD,
+                "totp_code": fixture.totp_code(&admin),
+                "parameters": {}
+            }),
+        )
+        .await;
+    assert_eq!(available_confirmation.status(), StatusCode::OK);
+    let available_confirmation = body_json(available_confirmation).await;
+    let available_proof = proof_input(&available_confirmation);
+    let available_operation_id =
+        Uuid::parse_str(available_proof["proof_id"].as_str().unwrap()).unwrap();
+    let accepted_three_minute = fixture
+        .request(
+            three_minute_router,
+            Method::POST,
+            &format!("/admin/users/{}/password-recovery", available_target.id),
+            Some(&admin.token),
+            json!({
+                "operation_id": available_operation_id,
+                "expected_target": expected_target(&available_target),
+                "proof": available_proof
+            }),
+        )
+        .await;
+    assert_eq!(accepted_three_minute.status(), StatusCode::ACCEPTED);
+    let accepted_three_minute = body_json(accepted_three_minute).await;
+    assert_eq!(
+        accepted_three_minute["data"]["operation_id"],
+        available_operation_id.to_string()
+    );
+    let accepted_effects: (i64, i64, bool, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM public.password_reset_tokens WHERE user_id=$1), \
+                (SELECT count(*) FROM public.administrative_email_intents WHERE operation_id=$2), \
+                (SELECT consumed_at IS NOT NULL FROM public.administrative_action_proofs WHERE id=$2), \
+                (SELECT count(*) FROM public.administrative_audit_events WHERE correlation_id=$2 \
+                 AND action='password_recovery_requested' AND outcome='success')",
+    )
+    .bind(available_target.id)
+    .bind(available_operation_id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("read C14 three-minute acceptance effects");
+    assert_eq!(accepted_effects, (1, 1, true, 1));
+    fixture.assert_no_smtp_connection().await;
 }
 
 #[tokio::test]
