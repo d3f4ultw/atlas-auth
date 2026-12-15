@@ -24,6 +24,7 @@ onMounted(() => { mounted.value = true })
   <main v-if="context" id="admin-probe" :data-actor="context.actor_user_id" :data-settled-search="settledSearch">
     <button id="slow-search" type="button" @click="searchAndObserveSettlement('__s05a_slow__')">Slow search</button>
     <button id="empty-search" type="button" @click="searchAndObserveSettlement('__s05a_no_match__')">Search empty result</button>
+    <button id="feff-search" type="button" @click="searchAndObserveSettlement('\uFEFF')">Search literal Unicode</button>
     <NuxtLink id="next" to="/admin/probe-second" no-prefetch>Next page</NuxtLink>
     <section
       v-if="data"

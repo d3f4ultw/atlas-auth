@@ -325,6 +325,38 @@ test('a delayed SSR resource succeeds after refresh coordination grace has elaps
       const after = (await context.cookies(origin)).find(cookie => cookie.name === cookieName)
       check(Boolean(before && after) && before.value !== after.value,
         'the delayed SSR response should preserve the refreshed sealed session cookie')
+      const delayedPayload = await decode({ token: after.value, secret: testSecret })
+      check(isRecord(delayedPayload), 'the delayed SSR cookie should decode as an Auth.js session')
+      const delayedUser = isRecord(delayedPayload.user) ? delayedPayload.user : null
+      const delayedTokens = isRecord(delayedPayload.tokens) ? delayedPayload.tokens : null
+      check(delayedUser?.id === delayed.id, 'the delayed SSR cookie should retain the expected identity')
+      check(typeof delayedTokens?.accessToken === 'string' && delayedTokens.accessToken.length > 0,
+        'the delayed SSR cookie should contain a renewed access token')
+      check(typeof delayedTokens?.refreshToken === 'string' && delayedTokens.refreshToken.length > 0,
+        'the delayed SSR cookie should contain a renewed refresh token')
+      check(delayedTokens.accessToken !== delayed.access && delayedTokens.refreshToken !== delayed.refresh,
+        'the delayed SSR cookie should contain both rotated backend tokens')
+      const rotatedTokens = new Set([delayedTokens.accessToken, delayedTokens.refreshToken])
+      assertNoTokens(html, fixtures, testSecret, new Set([initialCookie, after.value]), rotatedTokens,
+        'the delayed SSR document and payload')
+      const refreshedContext = await readJson(context, '/api/bff/admin/context')
+      assert.equal(refreshedContext.response.status(), 200,
+        'a subsequent C01 read should accept the delayed SSR cookie and rotated token pair')
+      check(isRecord(refreshedContext.body) && refreshedContext.body.actor_user_id === delayed.id,
+        'the subsequent C01 read should preserve the expected identity')
+      assertNoTokens(refreshedContext.text, fixtures, testSecret, new Set([initialCookie, after.value]), rotatedTokens,
+        'the post-refresh delayed C01 response')
+      const publicSession = await readJson(context, '/api/auth/session')
+      assert.equal(publicSession.response.status(), 200,
+        'the ordinary Auth.js session should remain available after delayed SSR refresh')
+      check(isRecord(publicSession.body) && isRecord(publicSession.body.user)
+        && publicSession.body.user.id === delayed.id,
+      'the ordinary Auth.js session should retain the delayed Admin identity')
+      check(!Object.hasOwn(publicSession.body.user, 'accessToken')
+        && !Object.hasOwn(publicSession.body.user, 'refreshToken'),
+      'the ordinary Auth.js session should omit backend tokens after delayed SSR refresh')
+      assertNoTokens(publicSession.text, fixtures, testSecret, new Set([initialCookie, after.value]), rotatedTokens,
+        'the ordinary Auth.js session response after delayed SSR refresh')
     } finally {
       await context.close()
     }

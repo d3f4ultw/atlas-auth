@@ -392,6 +392,35 @@ test('focus during pending protected navigation does not compete with or abort r
   }
 })
 
+test('client search preserves U+FEFF through Nuxt, BFF and Rust normalization', { timeout: 60_000 }, async () => {
+  const context = await makeContext('admin', 'admin')
+  try {
+    const page = await context.newPage()
+    const diagnostics = attachDiagnostics(page)
+    const responsePromise = page.waitForResponse((response) => {
+      const url = new URL(response.url())
+      return url.pathname === '/api/bff/admin/users' && url.searchParams.get('search') === '\uFEFF'
+    }, { timeout: 20_000 })
+    await page.goto(new URL('/admin/probe-first', origin).href, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+    await page.locator('#admitted[data-mounted="true"]').waitFor({ timeout: 20_000 })
+    const start = countEvents().length
+    await page.locator('#feff-search').click()
+    const response = await responsePromise
+    assert.equal(response.status(), 200, 'the literal FEFF filter should reach the BFF successfully')
+    const body = await response.json()
+    check(isRecord(body) && body.total === 0 && Array.isArray(body.items) && body.items.length === 0,
+      'Rust whitespace normalization should retain U+FEFF as a literal filter and return no fixture matches')
+    await page.waitForFunction(() => document.querySelector('#admin-probe')?.getAttribute('data-settled-search') === '\uFEFF',
+      null, { timeout: 20_000 })
+    await page.locator('#admitted[data-total="0"][data-pending="false"]').waitFor({ timeout: 20_000 })
+    assert.deepEqual(countsAfter(start), { context: 0, users: 1 },
+      'the FEFF search should issue one client-side users read without reauthorizing the current route')
+    assert.deepEqual(diagnostics.pageErrors, [], 'the FEFF search should not produce browser exceptions')
+  } finally {
+    await context.close()
+  }
+})
+
 test('mismatched sealed profile and token identity fails closed on C01-C05', { timeout: 180_000 }, async (t) => {
   const routes = readCases.map(route => ({ ...route, path: routePath(route.name) }))
 
