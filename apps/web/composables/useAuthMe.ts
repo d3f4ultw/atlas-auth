@@ -45,6 +45,7 @@ export function useAuthMe() {
 }
 
 export function clearAuthMe(): void {
+  useNuxtApp().$admin.clear()
   clearNuxtData(AUTH_ME_KEY)
 }
 
