@@ -52,7 +52,7 @@ export async function withTokenRefresh<T>(
     // Access token expired — attempt a silent refresh.
     if (statusMessage === AuthErrorCode.ACCESS_TOKEN_EXPIRED) {
       options.onRefresh?.()
-      return refreshAndRetry(event, session, operation)
+      return refreshAndRetry(event, session, operation, options.onTokensRefreshed)
     }
 
     // Other errors (network, server, validation) — rethrow without clearing.
@@ -62,17 +62,21 @@ export async function withTokenRefresh<T>(
 
 export interface TokenRefreshOptions {
   readonly onRefresh?: () => void
+  readonly onTokensRefreshed?: (tokens: { accessToken: string; refreshToken: string }) => void
 }
 
 async function refreshAndRetry<T>(
   event: H3Event,
   session: AuthSession,
   operation: (token: string) => Promise<T>,
+  onTokensRefreshed?: TokenRefreshOptions['onTokensRefreshed'],
 ): Promise<T> {
   let refreshError: unknown
   try {
     const tokens = await refreshSessionAndFinalize(event, session)
+    onTokensRefreshed?.(tokens)
 
+    // Existing callers own terminal errors from the retried request
     return operation(tokens.accessToken)
   } catch (err) {
     refreshError = err

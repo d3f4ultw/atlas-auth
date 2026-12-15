@@ -963,6 +963,10 @@ pub(crate) fn router() -> Router<AppState> {
             post(email_verification_handler),
         )
         .route("/admin/confirmations", post(confirmation_handler))
+        .route(
+            "/admin/operation-references",
+            post(operation_reference_handler),
+        )
         .route("/admin/users/{user_id}/role", patch(change_role_handler))
         .route("/admin/users/{user_id}/suspend", post(suspend_handler))
         .route("/admin/users/{user_id}/disable", post(disable_handler))
@@ -1576,9 +1580,50 @@ macro_rules! confirmation_input {
             #[schema(write_only = true, min_length = 6, max_length = 6)]
             totp_code: String,
             parameters: $parameters,
+            #[serde(default, deserialize_with = "deserialize_optional_operation_reference")]
+            #[schema(required = false, value_type = OperationReferenceInput)]
+            operation_reference: Option<OperationReferenceInput>,
         }
         object_input!($name);
     };
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct OperationReferenceInput {
+    operation_id: Uuid,
+    expires_at: DateTime<Utc>,
+    #[schema(pattern = "^[0-9a-f]{64}$", min_length = 64, max_length = 64)]
+    tag: String,
+}
+object_input!(OperationReferenceInput);
+
+fn deserialize_optional_operation_reference<'de, D>(
+    deserializer: D,
+) -> Result<Option<OperationReferenceInput>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    OperationReferenceInput::deserialize(deserializer).map(Some)
+}
+
+impl OperationReferenceInput {
+    fn into_reference(self) -> Result<super::confirmation::OperationReference, AdminError> {
+        if self.operation_id.is_nil()
+            || self.tag.len() != 64
+            || !self
+                .tag
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(AdminError::InvalidRequest);
+        }
+        Ok(super::confirmation::OperationReference {
+            operation_id: self.operation_id,
+            expires_at: self.expires_at,
+            tag: self.tag,
+        })
+    }
 }
 confirmation_input!(RoleConfirmationInput, ChangeRoleAction, RoleParameters);
 confirmation_input!(
@@ -1605,12 +1650,48 @@ struct ConfirmationCommon {
     expected_target: ExpectedTargetInput,
     password: String,
     totp_code: String,
+    operation_reference: Option<OperationReferenceInput>,
 }
 
 enum ConfirmationIntent {
     Role(RoleParameters),
     Session(SessionParameters),
     Empty(UnsupportedEmptyAction),
+}
+
+impl ConfirmationIntent {
+    fn operation(
+        self,
+        expected: &super::operation::ExpectedTarget,
+    ) -> Result<super::operation::SensitiveOperation, AdminError> {
+        use super::operation::SensitiveOperation as Op;
+        Ok(match self {
+            Self::Role(parameters) => {
+                if expected.assigned_role != parameters.previous_role.policy_role() {
+                    return Err(AdminError::StateConflict);
+                }
+                Op::ChangeRole {
+                    previous_role: parameters.previous_role.policy_role(),
+                    new_role: parameters.new_role.policy_role(),
+                }
+            }
+            Self::Session(SessionParameters { management_id }) => {
+                if management_id.is_nil() {
+                    return Err(AdminError::InvalidRequest);
+                }
+                Op::RevokeSession {
+                    target_session_id: management_id,
+                }
+            }
+            Self::Empty(action) => match action {
+                UnsupportedEmptyAction::SuspendAccount => Op::SuspendAccount,
+                UnsupportedEmptyAction::DisableAccount => Op::DisableAccount,
+                UnsupportedEmptyAction::ReactivateAccount => Op::ReactivateAccount,
+                UnsupportedEmptyAction::SendPasswordRecoveryEmail => Op::SendPasswordRecoveryEmail,
+                UnsupportedEmptyAction::ResendEmailVerification => Op::ResendEmailVerification,
+            },
+        })
+    }
 }
 
 impl ConfirmationInput {
@@ -1622,6 +1703,7 @@ impl ConfirmationInput {
                     expected_target: $input.expected_target,
                     password: $input.password,
                     totp_code: $input.totp_code,
+                    operation_reference: $input.operation_reference,
                 };
                 (common, $intent)
             }};
@@ -1635,6 +1717,41 @@ impl ConfirmationInput {
             }),
         }
     }
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct RoleReferencePrepareInput {
+    action: ChangeRoleAction,
+    target_user_id: Uuid,
+    expected_target: ExpectedTargetInput,
+    parameters: RoleParameters,
+}
+object_input!(RoleReferencePrepareInput);
+#[derive(Deserialize, ToSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct SessionReferencePrepareInput {
+    action: RevokeSessionAction,
+    target_user_id: Uuid,
+    expected_target: ExpectedTargetInput,
+    parameters: SessionParameters,
+}
+object_input!(SessionReferencePrepareInput);
+#[derive(Deserialize, ToSchema)]
+#[serde(remote = "Self", deny_unknown_fields)]
+pub(crate) struct EmptyReferencePrepareInput {
+    action: UnsupportedEmptyAction,
+    target_user_id: Uuid,
+    expected_target: ExpectedTargetInput,
+    parameters: EmptyParameters,
+}
+object_input!(EmptyReferencePrepareInput);
+#[derive(Deserialize, ToSchema)]
+#[serde(untagged)]
+pub(crate) enum OperationReferenceRequest {
+    Role(RoleReferencePrepareInput),
+    Session(SessionReferencePrepareInput),
+    Empty(EmptyReferencePrepareInput),
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -1670,10 +1787,98 @@ pub(crate) struct ConfirmationResult {
     expires_at: DateTime<Utc>,
 }
 #[derive(Serialize, ToSchema)]
+pub(crate) struct OperationReferenceResult {
+    operation_id: Uuid,
+    expires_at: DateTime<Utc>,
+    #[schema(pattern = "^[0-9a-f]{64}$", min_length = 64, max_length = 64)]
+    tag: String,
+}
+#[derive(ToSchema)]
+pub(crate) struct OperationReferenceResponse {
+    status: AdminSuccessStatus,
+    data: OperationReferenceResult,
+}
+#[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperationOutcome {
     Committed,
     Unknown,
+}
+
+#[utoipa::path(post, path = "/admin/operation-references", tag = "admin", security(("bearer_auth" = [])), request_body = OperationReferenceRequest,
+    responses((status = 200, description = "Short-lived Rust-authenticated reference bound to the exact current session and administrative intent", body = OperationReferenceResponse),
+    (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+    (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
+    (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
+    (status = 404, description = "ADMIN_TARGET_NOT_FOUND", body = AdminErrorResponse),
+    (status = 409, description = "ADMIN_STATE_CONFLICT", body = AdminErrorResponse),
+    (status = 422, description = "ADMIN_TARGET_INELIGIBLE", body = AdminErrorResponse),
+    (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+    (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE, ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN", body = AdminErrorResponse))) ]
+pub(crate) async fn operation_reference_handler(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (token, input): (_, OperationReferenceRequest) = mutation_body(request).await?;
+    let (target_user_id, expected_input, intent) = match input {
+        OperationReferenceRequest::Role(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Role(value.parameters),
+        ),
+        OperationReferenceRequest::Session(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Session(value.parameters),
+        ),
+        OperationReferenceRequest::Empty(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Empty(value.action),
+        ),
+    };
+    if target_user_id.is_nil() {
+        return Err(AdminError::InvalidRequest);
+    }
+    let expected = expected_input.trusted_comparison()?;
+    let operation = intent.operation(&expected)?;
+    if !operation.configured_available(&state) {
+        let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
+        return if authority.status().is_success() {
+            Err(AdminError::OperationUnavailable)
+        } else {
+            Ok(authority)
+        };
+    }
+    let task_state = state.clone();
+    let task_token = token.clone();
+    admitted_mutation(
+        &state,
+        &token,
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        move |connection| {
+            Box::pin(async move {
+                let reference = super::confirmation::prepare_operation_reference(
+                    &task_state,
+                    connection,
+                    &task_token,
+                    target_user_id,
+                    operation,
+                    &expected,
+                )
+                .await
+                .map_err(|error| mutation_error(error, None))?;
+                Ok(ApiResponse::ok(OperationReferenceResult {
+                    operation_id: reference.operation_id,
+                    expires_at: reference.expires_at,
+                    tag: reference.tag,
+                })
+                .into_response())
+            })
+        },
+    )
+    .await
 }
 #[derive(Serialize, ToSchema)]
 pub(crate) struct OperationResult {
@@ -1900,7 +2105,7 @@ where
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
     (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_CONFIRMATION_FAILED", body = AdminErrorResponse),
     (status = 404, description = "ADMIN_TARGET_NOT_FOUND", body = AdminErrorResponse),
-    (status = 409, description = "ADMIN_STATE_CONFLICT", body = AdminErrorResponse),
+    (status = 409, description = "ADMIN_STATE_CONFLICT, ADMIN_OPERATION_CONFLICT", body = AdminErrorResponse),
     (status = 422, description = "ADMIN_TARGET_INELIGIBLE", body = AdminErrorResponse),
     (status = 429, description = "ADMIN_RATE_LIMITED; Retry-After is bounded", body = AdminErrorResponse),
     (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
@@ -1920,33 +2125,11 @@ pub(crate) async fn confirmation_handler(
         return Err(AdminError::InvalidRequest);
     }
     let expected = input.expected_target.trusted_comparison()?;
-    use super::operation::SensitiveOperation as Op;
-    let operation = match intent {
-        ConfirmationIntent::Role(parameters) => {
-            if expected.assigned_role != parameters.previous_role.policy_role() {
-                return Err(AdminError::StateConflict);
-            }
-            Op::ChangeRole {
-                previous_role: parameters.previous_role.policy_role(),
-                new_role: parameters.new_role.policy_role(),
-            }
-        }
-        ConfirmationIntent::Session(SessionParameters { management_id }) => {
-            if management_id.is_nil() {
-                return Err(AdminError::InvalidRequest);
-            }
-            Op::RevokeSession {
-                target_session_id: management_id,
-            }
-        }
-        ConfirmationIntent::Empty(action) => match action {
-            UnsupportedEmptyAction::SuspendAccount => Op::SuspendAccount,
-            UnsupportedEmptyAction::DisableAccount => Op::DisableAccount,
-            UnsupportedEmptyAction::ReactivateAccount => Op::ReactivateAccount,
-            UnsupportedEmptyAction::SendPasswordRecoveryEmail => Op::SendPasswordRecoveryEmail,
-            UnsupportedEmptyAction::ResendEmailVerification => Op::ResendEmailVerification,
-        },
-    };
+    let operation_reference = input
+        .operation_reference
+        .map(OperationReferenceInput::into_reference)
+        .transpose()?;
+    let operation = intent.operation(&expected)?;
     if !operation.configured_available(&state) {
         let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
         return if authority.status().is_success() {
@@ -1973,6 +2156,7 @@ pub(crate) async fn confirmation_handler(
                     &expected,
                     &input.password,
                     &input.totp_code,
+                    operation_reference.as_ref(),
                 )
                 .await
                 .map_err(|e| mutation_error(e, None))?;

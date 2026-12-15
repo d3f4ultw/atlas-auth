@@ -1,4 +1,4 @@
-import { createAdminReader, type AdminContext } from '~/utils/admin-read'
+import { createAdminReader, type AdminContext, type AdminOperationAction } from '~/utils/admin-read'
 
 export default defineNuxtPlugin((app) => {
   const router = useRouter()
@@ -8,9 +8,13 @@ export default defineNuxtPlugin((app) => {
   const read = createAdminReader()
   const generation = ref(0)
   const requests = new Map<string, Promise<unknown>>()
+  type ReadInvalidator = (impact: { action: AdminOperationAction, targetId: string } | undefined,
+    phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined
+  const activeReads = new Set<ReadInvalidator>()
   let controller = new AbortController()
   let actor = context.value?.actor_user_id
   let navigationAuthorization: symbol | undefined
+  let operationContextCheck: Promise<void> = Promise.resolve()
 
   function clear() {
     generation.value++
@@ -20,6 +24,59 @@ export default defineNuxtPlugin((app) => {
     context.value = null
     requests.clear()
     app.runWithContext(() => clearNuxtState(key => key.startsWith('admin-read:')))
+  }
+
+  function invalidateOperation(impact?: { action: AdminOperationAction, targetId: string }) {
+    const admitted = context.value
+    const route = admittedRoute.value
+    const activeController = controller
+    const task = operationContextCheck.then(async () => {
+      if (!admitted || !route || admitted.actor_user_id !== actor || controller !== activeController) return
+      const { signal } = activeController
+      if (signal.aborted || context.value?.actor_user_id !== admitted.actor_user_id || admittedRoute.value !== route) return
+      try {
+        const fresh = await read('context', '', {}, signal)
+        if (signal.aborted || controller !== activeController
+          || context.value?.actor_user_id !== admitted.actor_user_id || admittedRoute.value !== route) return
+        if (!fresh?.capabilities?.includes('access_administrative_panel')) {
+          clear()
+          await app.runWithContext(() => navigateTo('/', { replace: true }))
+          return
+        }
+        const capabilities = (value: AdminContext) => [...value.capabilities].sort()
+        const authorityChanged = fresh.actor_user_id !== admitted.actor_user_id
+          || fresh.assigned_role !== admitted.assigned_role
+          || fresh.effective_role !== admitted.effective_role
+          || fresh.account_eligible !== admitted.account_eligible
+          || fresh.session_assurance !== admitted.session_assurance
+          || JSON.stringify(capabilities(fresh)) !== JSON.stringify(capabilities(admitted))
+        if (authorityChanged) {
+          clear()
+          await app.runWithContext(() => navigateTo('/', { replace: true }))
+          return
+        }
+        context.value = fresh
+      } catch (error) {
+        if (signal.aborted || controller !== activeController) return
+        const status = (error as { statusCode?: number }).statusCode
+        clear()
+        if (status === 401 && isConfirmedSessionLoss(error)) {
+          await app.runWithContext(handleSessionLoss)
+        } else if (import.meta.client) {
+          await app.runWithContext(() => navigateTo(status === 401 ? '/login' : '/', { replace: true }))
+        }
+        return
+      }
+      const selected = [...activeReads].filter(invalidate => invalidate(impact, 'evict') === true)
+      await Promise.all(selected.map(invalidate => invalidate(impact, 'refresh')))
+    })
+    operationContextCheck = task.catch(() => {})
+    return task
+  }
+
+  function registerRead(invalidate: ReadInvalidator) {
+    activeReads.add(invalidate)
+    return () => activeReads.delete(invalidate)
   }
 
   async function authorize(path: string): Promise<0 | 200 | 401 | 403 | 503 | 'guest'> {
@@ -98,5 +155,5 @@ export default defineNuxtPlugin((app) => {
   }
 
   return { provide: { admin: { context, admittedRoute, generation, requests, read, clear, authorize: authorizeNavigation,
-    handleSessionLoss, signal: () => controller.signal } } }
+    handleSessionLoss, signal: () => controller.signal, invalidateOperation, registerRead } } }
 })

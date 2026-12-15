@@ -10,7 +10,12 @@ const compiled = ts.transpileModule(browserSource, {
 }).outputText
 const context = {
   actor_user_id: '00000000-0000-4000-8000-000000000001',
+  assigned_role: 'admin',
+  effective_role: 'admin',
+  account_eligible: true,
+  session_assurance: 'local_password_totp_current_epoch',
   capabilities: ['access_administrative_panel'],
+  available_operations: [],
 }
 
 function harness(hydrating = false) {
@@ -25,18 +30,21 @@ function harness(hydrating = false) {
     runWithContext: (callback: () => unknown) => callback(),
     hook: (name: string, listener: () => unknown) => listeners.set(name, listener),
   }
-  const requests: { signal: AbortSignal, complete: () => void }[] = []
+  const requests: { kind: string, signal: AbortSignal, complete: (value?: unknown) => void }[] = []
   let sessionLosses = 0
+  let clearedState = 0
   const exports: { default?: (app: unknown) => { provide: { admin: {
       authorize: (path: string) => Promise<number>
       context: { value: unknown }
       admittedRoute: { value: string | null }
+      invalidateOperation: (impact?: { action: 'suspend_account', targetId: string }) => Promise<void>
+      registerRead: (callback: (impact: { action: string, targetId: string } | undefined, phase: 'evict' | 'refresh') => unknown) => () => void
     } } } } = {}
   const bindings = {
     exports,
     require: () => ({
       createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
-        new Promise(resolve => requests.push({ signal, complete: () => resolve(context) })),
+        new Promise(resolve => requests.push({ kind: _kind, signal, complete: (value = context) => resolve(value) })),
     }),
     defineNuxtPlugin: (plugin: unknown) => plugin,
     useRouter: () => ({ currentRoute: { value: route }, beforeEach: () => {} }),
@@ -47,13 +55,13 @@ function harness(hydrating = false) {
     ref: (value: unknown) => ({ value }),
     document,
     window: { addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener) },
-    clearNuxtState: () => {},
+    clearNuxtState: () => { clearedState++ },
     navigateTo: () => assert.fail('authorization should not redirect'),
   }
   new Function(...Object.keys(bindings), compiled)(...Object.values(bindings))
   assert.ok(exports.default)
   const { provide: { admin } } = exports.default(app)
-  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses }
+  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses, clearedState: () => clearedState }
 }
 
 test('focus does not replace an in-flight authorization for the navigation destination', async () => {
@@ -88,4 +96,62 @@ test('admission invalidated by visibility during hydration recovers at suspense 
   await Promise.resolve()
   assert.equal(h.admin.admittedRoute.value, '/admin/current')
   assert.deepEqual(h.admin.context.value, context)
+})
+
+test('fresh same-authority context updates without clearing and keeps operation invalidation scoped', async () => {
+  const h = harness()
+  const phases: string[] = []
+  h.admin.registerRead((_impact, phase) => {
+    phases.push(phase)
+    return phase === 'evict' ? true : undefined
+  })
+
+  const invalidation = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'target' })
+  await Promise.resolve()
+  assert.equal(h.requests.length, 1)
+  h.requests[0]?.complete({
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: ['suspend_account'],
+  })
+  await invalidation
+
+  assert.deepEqual(h.admin.context.value, {
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: ['suspend_account'],
+  })
+  assert.deepEqual(phases, ['evict', 'refresh'])
+  assert.equal(h.clearedState(), 0)
+})
+
+test('queued operation checks from a previous route admission do not issue another context read', async () => {
+  const h = harness()
+  const first = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'first' })
+  await Promise.resolve()
+  assert.equal(h.requests.length, 1)
+  const queued = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'queued' })
+
+  const authorization = h.admin.authorize('/admin/next')
+  assert.equal(h.requests.length, 2)
+  h.requests[1]?.complete({
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: [],
+  })
+  assert.equal(await authorization, 200)
+  h.requests[0]?.complete(context)
+  await Promise.all([first, queued])
+
+  assert.equal(h.requests.length, 2)
+  assert.equal(h.admin.admittedRoute.value, '/admin/next')
 })

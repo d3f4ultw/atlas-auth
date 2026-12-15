@@ -62,6 +62,15 @@ export const adminReadChecks = {
       state: choice('active', 'revoked'),
     }), 50),
   }),
+  manageableSessions: exact({
+    ...smallPage,
+    items: list(exact({
+      management_id: isAdminUuid,
+      device_category: choice('desktop', 'mobile', 'tablet', 'unknown'),
+      created_at: timestamp, last_seen_at: nullable(timestamp), expires_at: timestamp,
+      state: choice('active'),
+    }), 50),
+  }),
   audit: exact({
     ...smallPage,
     items: list(exact({
