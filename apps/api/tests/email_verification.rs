@@ -862,6 +862,47 @@ async fn accepted_delivery_finalization_retries_database_only_for_the_exact_gene
             .await
             .expect("read transient failure attempts");
 
+    sqlx::query("UPDATE users SET email_verification_generation = 2 WHERE id = $1")
+        .bind(user.user_id)
+        .execute(&pools.setup)
+        .await
+        .expect("advance fixture generation for expired reservation");
+    let expired_token_id: Uuid = sqlx::query_scalar(
+        "WITH token_time AS (SELECT clock_timestamp() - INTERVAL '15 minutes' AS created_at) \
+         INSERT INTO email_verification_tokens \
+         (user_id, token_hash, generation, expires_at, created_at, used_at) \
+         SELECT $1, $2, 2, token_time.created_at + INTERVAL '14 minutes', \
+                token_time.created_at, token_time.created_at \
+         FROM token_time RETURNING id",
+    )
+    .bind(user.user_id)
+    .bind(sha256_hex("EXPIRED2"))
+    .fetch_one(&pools.setup)
+    .await
+    .expect("insert expired delivery reservation");
+    repository::finalize_token_delivery_for_generation(
+        &pools.runtime,
+        user.user_id,
+        expired_token_id,
+        2,
+    )
+    .await
+    .expect("expired reservation finalization must be an idempotent no-op");
+    let (expired_still_reserved, remains_expired): (bool, bool) = sqlx::query_as(
+        "SELECT used_at = created_at, expires_at <= clock_timestamp() \
+         FROM email_verification_tokens WHERE id = $1",
+    )
+    .bind(expired_token_id)
+    .fetch_one(&pools.runtime)
+    .await
+    .expect("read expired reservation after finalization");
+    let accepted_generation_remains_active: bool =
+        sqlx::query_scalar("SELECT used_at IS NULL FROM email_verification_tokens WHERE id = $1")
+            .bind(token_id)
+            .fetch_one(&pools.runtime)
+            .await
+            .expect("read prior accepted generation after expired no-op");
+
     sqlx::query(&format!(
         "DROP TRIGGER {trigger_name} ON public.email_verification_tokens"
     ))
@@ -887,6 +928,11 @@ async fn accepted_delivery_finalization_retries_database_only_for_the_exact_gene
     );
     assert!(older_used, "accepted generation must retire older tokens");
     assert_eq!(attempts, 2, "one transient DB failure must cause one retry");
+    assert!(expired_still_reserved && remains_expired);
+    assert!(
+        accepted_generation_remains_active,
+        "an expired later reservation must not retire the prior active token"
+    );
 }
 
 #[tokio::test]

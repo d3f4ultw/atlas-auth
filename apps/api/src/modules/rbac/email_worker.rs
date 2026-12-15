@@ -10,6 +10,9 @@ use sqlx::{FromRow, PgConnection};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::operation::{
+    ADMIN_RECOVERY_MINIMUM_TOKEN_REMAINING_SECONDS, ADMIN_RECOVERY_SEND_DEADLINE_SECONDS,
+};
 use crate::common::crypto::outbox as outbox_crypto;
 use crate::common::email::{AdministrativeSubmission, OutgoingEmail};
 use crate::common::errors::{AppError, AppResult};
@@ -17,8 +20,7 @@ use crate::modules::{email_verification, password_reset};
 use crate::AppState;
 
 const MAX_ATTEMPTS: i32 = 3;
-const SEND_DEADLINE_SECONDS: u64 = 30;
-const SEND_DEADLINE: Duration = Duration::from_secs(SEND_DEADLINE_SECONDS);
+const SEND_DEADLINE: Duration = Duration::from_secs(ADMIN_RECOVERY_SEND_DEADLINE_SECONDS);
 const IDLE_DELAY: Duration = Duration::from_millis(500);
 const TERMINAL_RETRY_BASE: Duration = Duration::from_secs(1);
 const TERMINAL_RETRY_MAX: Duration = Duration::from_secs(60);
@@ -29,9 +31,6 @@ const COMPLETION_PERSISTENCE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Bounds retained SMTP outcomes before the worker pauses new submissions
 const PENDING_COMPLETION_LIMIT: usize = 8;
 const SHUTDOWN_COMPLETION_DRAIN_BUDGET: Duration = Duration::from_secs(5);
-const RECIPIENT_USE_INTERVAL_SECONDS: u64 = 120;
-/// Reserves the bounded send duration plus two minutes for the recipient to use the code
-const MINIMUM_TOKEN_REMAINING_SECONDS: u64 = SEND_DEADLINE_SECONDS + RECIPIENT_USE_INTERVAL_SECONDS;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -431,14 +430,24 @@ async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult
     progress.claim_cursor = Some(operation_id);
     let mut tx = state.db.begin().await?;
     constrain_transaction(&mut tx).await?;
-    let account = sqlx::query_as::<_, (String, String, bool, bool, bool)>(
-        "SELECT email, status, password_hash IS NOT NULL, email_verified_at IS NOT NULL, \
-         EXISTS(SELECT 1 FROM owner_assignment WHERE user_id=users.id) \
+    let account = sqlx::query_as::<_, (String, String, bool, bool)>(
+        "SELECT email, status, password_hash IS NOT NULL, email_verified_at IS NOT NULL \
          FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?;
+    // READ COMMITTED gives this separate Owner lookup a fresh snapshot after the user lock wait
+    let is_owner = if account.is_some() {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM owner_assignment WHERE user_id=$1)",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
     let snapshot = sqlx::query_as::<_, Intent>(
         "SELECT operation_id,target_user_id,kind,recovery_token_id,verification_token_id, \
          key_version,nonce,ciphertext,message_id,attempt_count,claim_id \
@@ -449,15 +458,14 @@ async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult
         tx.commit().await?;
         return Ok(None);
     };
-    let target_can_receive =
-        account
-            .as_ref()
-            .is_some_and(|(_, status, has_password, verified, owner)| {
-                !*owner
-                    && status == "active"
-                    && *has_password
-                    && (intent.kind != "email_verification" || !*verified)
-            });
+    let target_can_receive = account
+        .as_ref()
+        .is_some_and(|(_, status, has_password, verified)| {
+            !is_owner
+                && status == "active"
+                && *has_password
+                && (intent.kind != "email_verification" || !*verified)
+        });
     if !target_can_receive {
         lock_token_for_cleanup(&mut tx, &intent).await?;
     }
@@ -468,7 +476,9 @@ async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult
                 Some(payload)
             }
             Err(_) => {
-                if token_can_still_be_used(&mut tx, &intent).await? {
+                if token_can_still_be_used(&mut tx, &intent).await?
+                    && token_has_minimum_lifetime(&mut tx, &intent).await?
+                {
                     tx.rollback().await?;
                     progress.defer_decryption(operation_id);
                     tracing::warn!(
@@ -497,7 +507,7 @@ async fn claim_one(state: &AppState, progress: &mut WorkerProgress) -> AppResult
     let target_email_matches = account
         .as_ref()
         .zip(payload.as_ref())
-        .is_some_and(|((email, _, _, _, _), payload)| email == &payload.to);
+        .is_some_and(|((email, _, _, _), payload)| email == &payload.to);
     let eligible =
         target_can_receive && target_email_matches && token_valid && token_has_useful_lifetime;
     // The final row lock follows the account and owning lifecycle locks
@@ -1112,7 +1122,7 @@ async fn token_has_minimum_lifetime(
     let Some(token_id) = intent.token_id() else {
         return Ok(false);
     };
-    let minimum_seconds = MINIMUM_TOKEN_REMAINING_SECONDS as f64;
+    let minimum_seconds = ADMIN_RECOVERY_MINIMUM_TOKEN_REMAINING_SECONDS as f64;
     let remaining = match intent.kind.as_str() {
         "password_recovery" => sqlx::query_scalar::<_, bool>(
             "SELECT expires_at > clock_timestamp() + (interval '1 second' * $3::double precision) \

@@ -1210,6 +1210,21 @@ fn s04_durable_mail_contract_and_public_dispatch_states() {
             "#/components/schemas/EmailAcceptanceResponse"
         );
         assert!(operation["responses"].get("200").is_none());
+        let forbidden = operation["responses"]["403"]["description"]
+            .as_str()
+            .expect("403 response description");
+        let conflict = operation["responses"]["409"]["description"]
+            .as_str()
+            .expect("409 response description");
+        assert!(forbidden.contains("ADMIN_PROOF_INVALID"), "{path} 403");
+        assert!(
+            !forbidden.contains("ADMIN_PROOF_CONSUMED"),
+            "{path} consumed proofs are conflicts"
+        );
+        assert!(
+            conflict.contains("ADMIN_PROOF_CONSUMED"),
+            "{path} 409 must document consumed proofs"
+        );
         for status in [
             "400", "401", "403", "404", "409", "410", "422", "429", "500", "503",
         ] {

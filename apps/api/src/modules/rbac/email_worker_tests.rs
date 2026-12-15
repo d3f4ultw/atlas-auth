@@ -316,7 +316,7 @@ impl Fixture {
                        WHERE operation_id=NEW.operation_id
                    ) THEN
                        PERFORM nextval('public.s04_worker_submission_ack_pause_attempts'::regclass);
-                       PERFORM pg_catalog.pg_sleep(2);
+                       PERFORM pg_catalog.pg_sleep(0.4);
                        RAISE EXCEPTION 'isolated cancellation persistence pause elapsed';
                    END IF;
                    RETURN NEW;
@@ -1187,7 +1187,9 @@ async fn s04_worker_real_smtp_claims_uncertainty_and_finalization_recovery() {
         receiver.observed_count, 10,
         "only the ten explicitly authorized fixture submissions reach DATA completion"
     );
-    eprintln!("S04 worker receiver: 10 DATA completions; terminal dispatch/finalization assertions passed");
+    eprintln!(
+        "S04 worker receiver: 10 DATA completions; terminal dispatch/finalization assertions passed"
+    );
     receiver.finish().await;
 }
 
@@ -1220,10 +1222,19 @@ async fn s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_se
     fixture
         .install_submission_ack_failure(queued_submission)
         .await;
-    let (stop, shutdown) = watch::channel(false);
-    let worker = tokio::spawn(worker_loop(fixture.state.clone(), shutdown));
+    let mut progress = WorkerProgress::default();
+    let state = fixture.state.clone();
+    let iteration = tokio::spawn(async move {
+        let result = process_one_with_progress(&state, &mut progress).await;
+        (result, progress)
+    });
     receiver.observed().await;
     receiver.reply.send(Some("250 accepted\r\n")).unwrap();
+    let (iteration_result, mut progress) = tokio::time::timeout(Duration::from_secs(3), iteration)
+        .await
+        .expect("one controlled worker iteration completes within its bound")
+        .unwrap();
+    assert!(iteration_result.unwrap());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let attempts: i64 =
@@ -1243,11 +1254,28 @@ async fn s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_se
         fixture.row(queued_submission).await,
         ("dispatching".into(), 1, false, false)
     );
-    stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), worker)
-        .await
-        .expect("shutdown completes its bounded DB-only completion drain")
-        .unwrap();
+    let queued_claim: Uuid = sqlx::query_scalar(
+        "SELECT claim_id FROM administrative_email_intents WHERE operation_id=$1",
+    )
+    .bind(queued_submission)
+    .fetch_one(&fixture.setup)
+    .await
+    .unwrap();
+    let pending = progress
+        .pending_completions
+        .front()
+        .expect("known SMTP result remains queued with its original claim");
+    assert_eq!(progress.pending_completions.len(), 1);
+    assert_eq!(pending.operation_id, queued_submission);
+    assert_eq!(pending.claim_id, queued_claim);
+    assert_eq!(pending.target.state, "submitted");
+    assert_eq!(pending.target.category, None);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        drain_pending_completions_on_shutdown(&fixture.state, &mut progress),
+    )
+    .await
+    .expect("shutdown drain establishes the known outcome and finalizes using database work only");
     fixture.remove_submission_ack_failure().await;
     assert_eq!(
         fixture.row(queued_submission).await,
@@ -1258,6 +1286,7 @@ async fn s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_se
         receiver.received.try_recv().is_err(),
         "shutdown completion does not open another SMTP connection"
     );
+    assert!(progress.pending_completions.is_empty());
 
     let (uncertain, _, _) = fixture.intent().await;
     let mut claim_progress = WorkerProgress::default();
@@ -1294,7 +1323,9 @@ async fn s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_se
     );
     assert_eq!(receiver.observed_count, 2);
     assert!(receiver.received.try_recv().is_err());
-    eprintln!("S04 worker lifecycle: submitted queue drained; restart recovered expired claim to unknown; 2 SMTP DATA completions without resend");
+    eprintln!(
+        "S04 worker lifecycle: submitted queue drained; restart recovered expired claim to unknown; 2 SMTP DATA completions without resend"
+    );
     receiver.finish().await;
 }
 
@@ -1408,14 +1439,16 @@ async fn s04_worker_recovery_finalization_preserves_newer_token_from_older_start
     assert!(!process_one(&fixture.state).await.unwrap());
     assert_eq!(receiver.observed_count, 1);
     assert!(receiver.received.try_recv().is_err());
-    eprintln!("S04 recovery ordering: older-started transaction issued newer token after locked insertion; newer token retained; one confirmed delivery and one newer reservation; 1 DATA completion");
+    eprintln!(
+        "S04 recovery ordering: older-started transaction issued newer token after locked insertion; newer token retained; one confirmed delivery and one newer reservation; 1 DATA completion"
+    );
     receiver.finish().await;
 }
 
 #[tokio::test]
 #[ignore = "requires explicitly authorized isolated PostgreSQL 19 and runtime identities"]
 async fn s04_worker_ineligible_token_retention_observes_user_token_intent_lock_order() {
-    let receiver = Receiver::start().await;
+    let mut receiver = Receiver::start().await;
     let fixture = Fixture::new(receiver.port, S04_WORKER_DATABASE_CASES[3]).await;
     for scenario in ["hash", "expired", "inactive"] {
         let (operation, user, token) = fixture.intent().await;
@@ -1487,8 +1520,66 @@ async fn s04_worker_ineligible_token_retention_observes_user_token_intent_lock_o
             "{scenario}"
         );
     }
+    // Owner provisioning commits while the worker waits on the locked user row
+    let (owner_intent, owner_user, _) = fixture.intent().await;
+    let mut provision = fixture.setup.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *provision)
+        .await
+        .unwrap();
+    let owner_event = Uuid::new_v4();
+    let owner_operation = Uuid::new_v4();
+    sqlx::query("INSERT INTO administrative_audit_events(event_id,actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id,request_id) VALUES($1,'private_provisioner',$2,'owner_provisioned','success','owner_provisioning','user','owner',$3,$3)")
+        .bind(owner_event)
+        .bind(owner_user)
+        .bind(owner_operation)
+        .execute(&mut *provision)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO owner_assignment(singleton,user_id,audit_event_id) VALUES(TRUE,$1,$2)",
+    )
+    .bind(owner_user)
+    .bind(owner_event)
+    .execute(&mut *provision)
+    .await
+    .unwrap();
+    let state = fixture.state.clone();
+    let worker = tokio::spawn(async move { process_one(&state).await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_one(&fixture.setup)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker must wait for the authoritative user row before checking Owner");
+    provision.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture.row(owner_intent).await,
+        ("cancelled".into(), 0, false, false),
+        "Owner assignment committed during the row-lock wait must prevent dispatch"
+    );
     assert_eq!(receiver.observed_count, 0);
-    eprintln!("S04 token retention races: hash/expired/inactive workers waited on token without intent lock; retention FK cleanup committed; all3 cancelled before SMTP");
+    assert!(receiver.received.try_recv().is_err());
+    assert_eq!(receiver.observed_count, 0);
+    eprintln!(
+        "S04 token retention races: hash/expired/inactive token locks and concurrent Owner assignment canceled before SMTP"
+    );
     receiver.finish().await;
 }
 
@@ -1829,6 +1920,49 @@ async fn s04_worker_cancellation_and_decryption_recovery_preserve_eligible_inten
             .unwrap());
     }
     assert_eq!(receiver.observed_count, 0);
+
+    for (operation_id, seconds) in [(Uuid::from_u128(5), 150.0), (Uuid::from_u128(6), 149.0)] {
+        let (near_expiry, _, near_expiry_token) = fixture.intent_with_operation(operation_id).await;
+        sqlx::query(
+            "UPDATE email_verification_tokens \
+             SET expires_at=clock_timestamp()+(interval '1 second' * $2::double precision) \
+             WHERE id=$1",
+        )
+        .bind(near_expiry_token)
+        .bind(seconds)
+        .execute(&fixture.setup)
+        .await
+        .unwrap();
+        let boundary: (bool, bool) = sqlx::query_as(
+            "SELECT expires_at>clock_timestamp(), \
+                    expires_at<=clock_timestamp()+INTERVAL '150 seconds' \
+             FROM email_verification_tokens WHERE id=$1",
+        )
+        .bind(near_expiry_token)
+        .fetch_one(&fixture.setup)
+        .await
+        .unwrap();
+        assert_eq!(
+            boundary,
+            (true, true),
+            "{seconds}s remaining is live but ineligible"
+        );
+        assert!(!process_one_with_progress(&wrong_key_state, &mut progress)
+            .await
+            .unwrap());
+        assert_eq!(
+            fixture.row(near_expiry).await,
+            ("cancelled".into(), 0, false, false),
+            "unreadable payload at {seconds}s remaining must be cancelled"
+        );
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM email_verification_tokens WHERE id=$1)",
+        )
+        .bind(near_expiry_token)
+        .fetch_one(&fixture.setup)
+        .await
+        .unwrap());
+    }
 
     let (unrelated, _, _) = fixture
         .intent_with_operation_and_key(Uuid::from_u128(3), Some(&wrong_key))

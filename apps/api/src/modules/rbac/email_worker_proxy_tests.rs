@@ -278,7 +278,13 @@ async fn s04_worker_database_acknowledgement_uncertainty_never_repeats_smtp() {
             fault_attempts,
             "the proxy faults each configured completion-write attempt"
         );
-        eprintln!("S04 marker wire outcome: before_execution={before_execution}, UPDATE1={}, ReadyForQuery={}, errors={}, state={}",proxy.fault.completed.load(Ordering::SeqCst),proxy.fault.ready.load(Ordering::SeqCst),proxy.fault.errors.load(Ordering::SeqCst),fixture.row(operation).await.0);
+        eprintln!(
+            "S04 marker wire outcome: before_execution={before_execution}, UPDATE1={}, ReadyForQuery={}, errors={}, state={}",
+            proxy.fault.completed.load(Ordering::SeqCst),
+            proxy.fault.ready.load(Ordering::SeqCst),
+            proxy.fault.errors.load(Ordering::SeqCst),
+            fixture.row(operation).await.0
+        );
         if before_execution {
             assert_eq!(proxy.fault.completed.load(Ordering::SeqCst), 0);
             assert_eq!(proxy.fault.ready.load(Ordering::SeqCst), 0);
@@ -366,7 +372,9 @@ async fn s04_worker_database_acknowledgement_uncertainty_never_repeats_smtp() {
     );
     assert_eq!(progress.pending_completions.len(), 1);
     if retry_was_already_due {
-        eprintln!("S04 known DATA 250 retry deadline elapsed before the observer could inspect the queued intent; skip the pre-deadline check");
+        eprintln!(
+            "S04 known DATA 250 retry deadline elapsed before the observer could inspect the queued intent; skip the pre-deadline check"
+        );
     } else {
         assert_eq!(
             fixture.row(queued_behind_acceptance).await.0,
@@ -613,6 +621,8 @@ async fn s04_worker_database_acknowledgement_uncertainty_never_repeats_smtp() {
         .unwrap());
     assert_eq!(receiver.observed_count, completed_boundary_exchanges + 3);
     assert!(receiver.received.try_recv().is_err());
-    eprintln!("S04 DB acknowledgement faults: 2 proxy boundary cases; DATA 250 recovered under its same claim after 3 DB update failures and finalized once; DATA 451 survived 3 DB update failures, allowed unrelated DATA 250 finalization, then became bounded retry_pending under its same claim after lease recovery; 5 SMTP DATA exchanges total");
+    eprintln!(
+        "S04 DB acknowledgement faults: 2 proxy boundary cases; DATA 250 recovered under its same claim after 3 DB update failures and finalized once; DATA 451 survived 3 DB update failures, allowed unrelated DATA 250 finalization, then became bounded retry_pending under its same claim after lease recovery; 5 SMTP DATA exchanges total"
+    );
     receiver.finish().await;
 }
