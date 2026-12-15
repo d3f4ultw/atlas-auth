@@ -7,7 +7,13 @@ import type { H3Event } from 'h3'
 test('admin search trimming matches Rust whitespace and preserves U+FEFF', () => {
   assert.equal(normalizeAdminSearch('\u00a0\taccount\u3000'), 'account')
   assert.equal(normalizeAdminSearch('\uFEFF'), '\uFEFF')
+  assert.equal(normalizeAdminSearch('left\u00a0middle\u3000right'), 'left\u00a0middle\u3000right')
   assert.equal([...normalizeAdminSearch('\uFEFF' + 'a'.repeat(254))].length, 255)
+})
+
+test('admin search normalization handles long interior whitespace without altering it', () => {
+  const value = 'a' + ' '.repeat(8000) + 'b'
+  assert.equal(normalizeAdminSearch(value), value)
 })
 
 test('rotated SSR cookies update both Node request headers and Nuxt request headers', () => {
