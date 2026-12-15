@@ -15,9 +15,10 @@ agent configuration, generated files, or container runtime are needed.
 
 Use the PostgreSQL distribution's native package instructions for your OS. A
 server alone is insufficient when local administration or dumps require matching
-clients. The application keeps Auth and Web in separate databases. Redis is
-optional and disabled by the development template. Vite+ is not declared by this
-workspace; use the existing Nuxt scripts.
+clients. The application keeps Auth and Web in separate databases. S04 uses
+PostgreSQL-only operation and requires `REDIS_ENABLED=false`; Redis settings are
+outside the S04 setup path. Vite+ is not declared by this workspace; use the
+existing Nuxt scripts.
 
 The JavaScript workspace requires Node.js `^22.22.3 || ^24.15.0 || >=26.0.0`.
 Use a release in that range; Node.js 20 is insufficient for this lockfile.
@@ -173,8 +174,8 @@ dotenv automatically; the subshells below export its configuration explicitly.
 )
 ```
 
-The fresh API database must record 29 successful `_sqlx_migrations` entries,
-ending at `20261211000001`. Web records six versions, `000` through `005`, in
+The fresh API database must record 30 successful `_sqlx_migrations` entries,
+ending at `20261214000001`. Web records six versions, `000` through `005`, in
 `web_schema_migrations`. Verify those counts through the corresponding
 migration connections before starting the services. Application tables start
 empty, including `owner_assignment`.
@@ -183,7 +184,14 @@ empty, including `owner_assignment`.
 
 Reconnect as the new cluster administrator with the earlier `psql` command and
 run these grants after the migrations. They preserve the migration-defined
-restricted administrative proof/function privileges.
+restricted administrative proof/function privileges. The S04 migration grants
+`administrative_email_intents` SELECT/INSERT and only the required UPDATE
+columns; keep it outside the ordinary table grant list below. Administrative
+mail operations require the configured SMTP sender; the log provider does not
+submit administrative mail. C14 administrative recovery also requires
+`PASSWORD_RESET_TOKEN_TTL_MINUTES` to be at least 3; the public reset flow keeps
+its configured TTL, and C15 email verification does not use this setting. The
+worker cancels any token with 150 seconds or less remaining before SMTP.
 
 ```sql
 \connect atlas_auth_local
@@ -210,7 +218,7 @@ unconfigured; ordinary installation does not provision a privileged account.
 ## Preflight the private provisioner
 
 Keep the provisioner offline during ordinary development setup. Before any
-authorized provisioning use, after the 29 canonical API migrations and runtime
+authorized provisioning use, after the 30 canonical API migrations and runtime
 grants are complete, run the read-only checks below as the authorized API
 migrator selecting `atlas_auth_owner`. Repeat them after role or ACL
 maintenance. Keep trusted role and privilege administration quiescent while
@@ -552,6 +560,232 @@ FROM inputs;
 Do not treat `pg_default_acl` as an existing `sessions` grant. Its separate
 result concerns functions created in the future by the Owner role.
 
+## Focused S04 worker tests
+
+The S04 worker selectors are ignored integration tests inside the API library.
+Give each selector its own fresh disposable PostgreSQL 19 database. Each
+database must use the case prefix in the table, the restricted setup/runtime
+roles from the native S04 test preparation, the same loopback PostgreSQL
+endpoint for both URLs, and the migrated S04 schema. The setup URL must select
+the setup login role; the runtime URL must select the restricted runtime login
+role. `auth_closure::pools_for_case` verifies the database name, role identities,
+loopback host, endpoint, runtime privileges, and PostgreSQL version. The fixture
+also rejects a database that already contains administrative email intents.
+
+| Environment-key prefix | Required database prefix | Ignored test selector |
+| --- | --- | --- |
+| `S04_WORKER_SMTP` | `aa_rbac_closure_s04_worker_smtp_` | `s04_worker_real_smtp_claims_uncertainty_and_finalization_recovery` |
+| `S04_WORKER_SHUTDOWN` | `aa_rbac_closure_s04_worker_shutdown_` | `s04_worker_loop_shutdown_drains_and_restart_never_reclaims_uncertain_send` |
+| `S04_RECOVERY_FINALIZATION` | `aa_rbac_closure_s04_recovery_finalization_` | `s04_worker_recovery_finalization_preserves_newer_token_from_older_started_transaction` |
+| `S04_WORKER_INELIGIBLE` | `aa_rbac_closure_s04_worker_ineligible_` | `s04_worker_ineligible_token_retention_observes_user_token_intent_lock_order` |
+| `S04_WORKER_DATABASE_ACK` | `aa_rbac_closure_s04_worker_database_ack_` | `s04_worker_database_acknowledgement_uncertainty_never_repeats_smtp` |
+| `S04_WORKER_QUEUE_PROGRESS` | `aa_rbac_closure_s04_worker_queue_progress_` | `s04_worker_queue_progress_survives_finalization_failures` |
+| `S04_WORKER_DECRYPTION_RECOVERY` | `aa_rbac_closure_s04_worker_decryption_recovery_` | `s04_worker_cancellation_and_decryption_recovery_preserve_eligible_intents` |
+| `S04_WORKER_NEAR_EXPIRY` | `aa_rbac_closure_s04_worker_near_expiry_` | `s04_worker_cancels_insufficient_remaining_lifetime_before_smtp` |
+
+For every row, export `<prefix>_DATABASE_NAME`,
+`<prefix>_SETUP_DATABASE_URL`, and `<prefix>_RUNTIME_DATABASE_URL`; for example,
+the first row uses `S04_WORKER_SMTP_DATABASE_NAME`,
+`S04_WORKER_SMTP_SETUP_DATABASE_URL`, and
+`S04_WORKER_SMTP_RUNTIME_DATABASE_URL`. Choose a fresh unique suffix for each
+database name. Verify that none of the eight exact names already exists before
+creating the disposable test databases; never reuse a database from another
+test or task.
+
+Keep the URLs and passwords in a private, mode-0600 environment file outside
+the repository. Keep the cleanup password in a separate mode-0600 `PGPASSFILE`,
+also outside the repository. Set `S04_WORKER_TEST_ENV_FILE` to the absolute
+environment-file path before opening a new subshell. Also set
+`AUTH_CLOSURE_ISOLATED=1`, `RBAC_TEST_ISOLATED=1`, and the three existing
+`AUTH_CLOSURE_*_ROLE` values. Set `S04_WORKER_DATABASE_ADMIN_ROLE` to the
+same value as `AUTH_CLOSURE_SETUP_ROLE`. For this canonical setup, set both to
+`atlas_auth_migrator` and set `AUTH_CLOSURE_OWNER_ROLE` to `atlas_auth_owner`.
+The owner role is `NOLOGIN`; each cleanup command uses a command-scoped
+`PGOPTIONS=-c role=atlas_auth_owner` to drop only databases owned by that role.
+Do not grant `CREATEDB` or superuser privileges for cleanup. Keep `PGOPTIONS`
+unset for Cargo; the command-scoped role switch applies only to `dropdb`.
+
+Set `S04_WORKER_PGHOST` to the literal loopback address `127.0.0.1` or `::1`
+and `S04_WORKER_PGPORT` to the selected PostgreSQL port. Use that same endpoint
+in both database URLs. Bracket IPv6 in the URLs as `[::1]`; pass `::1` without
+brackets to the cleanup command. The setup and runtime URLs must select their
+corresponding role and the case database name. The Rust fixture verifies the
+URL identity before connecting and confirms the server-reported database,
+role, and endpoint after acquisition.
+
+Run the following from the repository root. Its static preflight checks the
+private-file permissions, PostgreSQL-only setting, isolated database names,
+URL roles, database paths, and literal loopback endpoint before Cargo starts.
+It does not connect to PostgreSQL. The subshell keeps sourced credentials and
+traps out of the caller's shell, and shell tracing stays disabled while the
+private environment is sourced.
+
+Create and review the environment file yourself; do not source a file supplied
+by an untrusted party.
+
+```bash
+(
+  set +x
+  set -euo pipefail
+
+  : "${S04_WORKER_TEST_ENV_FILE:?Set the private S04 worker environment-file path}"
+  [[ "$S04_WORKER_TEST_ENV_FILE" == /* && -f "$S04_WORKER_TEST_ENV_FILE" && ! -L "$S04_WORKER_TEST_ENV_FILE" ]] || {
+    printf '%s\n' 'Refusing a missing, relative, or linked S04 environment file' >&2
+    exit 1
+  }
+  repo_root=$(realpath -e -- "$(git rev-parse --show-toplevel)")
+  [[ "$(realpath -e -- "$PWD")" == "$repo_root" ]] || {
+    printf '%s\n' 'Run the S04 worker procedure from the repository root' >&2
+    exit 1
+  }
+  env_file=$(realpath -e -- "$S04_WORKER_TEST_ENV_FILE")
+  case "$env_file" in "$repo_root"/*) printf '%s\n' 'Keep the S04 environment file outside the repository' >&2; exit 1 ;; esac
+  [[ "$(stat -c '%a' -- "$env_file")" == 600 ]] || {
+    printf '%s\n' 'The S04 environment file must have mode 0600' >&2
+    exit 1
+  }
+
+  set -a
+  . "$env_file"
+  set +a
+  unset PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGOPTIONS PGSERVICE PGSERVICEFILE PGPASSFILE PGSSLMODE PGSSLROOTCERT PGSSLCERT PGSSLKEY
+
+  python3 - <<'PY'
+import ipaddress
+import os
+import re
+import stat
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+required = [
+    "REDIS_ENABLED", "S04_WORKER_PGHOST", "S04_WORKER_PGPORT",
+    "S04_WORKER_CLEANUP_PGPASSFILE", "S04_WORKER_DATABASE_ADMIN_ROLE",
+    "AUTH_CLOSURE_SETUP_ROLE", "AUTH_CLOSURE_OWNER_ROLE",
+    "AUTH_CLOSURE_RUNTIME_ROLE", "AUTH_CLOSURE_ISOLATED", "RBAC_TEST_ISOLATED",
+]
+for key in required:
+    if not os.environ.get(key):
+        raise SystemExit(f"Missing required S04 setting: {key}")
+if os.environ["REDIS_ENABLED"] != "false":
+    raise SystemExit("S04 requires REDIS_ENABLED=false")
+if os.environ["AUTH_CLOSURE_ISOLATED"] != "1" or os.environ["RBAC_TEST_ISOLATED"] != "1":
+    raise SystemExit("S04 isolated-test consent is required")
+if os.environ["AUTH_CLOSURE_OWNER_ROLE"] != "atlas_auth_owner":
+    raise SystemExit("S04 tests require the canonical atlas_auth_owner role")
+if os.environ["AUTH_CLOSURE_SETUP_ROLE"] != "atlas_auth_migrator":
+    raise SystemExit("S04 worker cleanup requires the canonical atlas_auth_migrator setup role")
+if os.environ["S04_WORKER_DATABASE_ADMIN_ROLE"] != os.environ["AUTH_CLOSURE_SETUP_ROLE"]:
+    raise SystemExit("S04 cleanup role must equal AUTH_CLOSURE_SETUP_ROLE")
+if len({os.environ[key] for key in ("AUTH_CLOSURE_SETUP_ROLE", "AUTH_CLOSURE_OWNER_ROLE", "AUTH_CLOSURE_RUNTIME_ROLE")}) != 3:
+    raise SystemExit("S04 setup, owner, and runtime roles must be distinct")
+
+repo = Path.cwd().resolve()
+passfile = Path(os.environ["S04_WORKER_CLEANUP_PGPASSFILE"])
+if not passfile.is_absolute() or passfile.is_symlink() or not passfile.is_file():
+    raise SystemExit("The cleanup PGPASSFILE must be a regular private file")
+passfile = passfile.resolve(strict=True)
+if passfile == repo or repo in passfile.parents or stat.S_IMODE(passfile.stat().st_mode) != 0o600:
+    raise SystemExit("Keep the cleanup PGPASSFILE outside the repository with mode 0600")
+
+cleanup_host = os.environ["S04_WORKER_PGHOST"]
+if cleanup_host not in {"127.0.0.1", "::1"}:
+    raise SystemExit("S04 cleanup accepts only the literal loopback hosts 127.0.0.1 and ::1")
+host_address = ipaddress.ip_address(cleanup_host)
+try:
+    port = int(os.environ["S04_WORKER_PGPORT"])
+except ValueError as error:
+    raise SystemExit("S04_WORKER_PGPORT must be an integer") from error
+if not 1 <= port <= 65535:
+    raise SystemExit("S04_WORKER_PGPORT is outside the valid TCP port range")
+
+cases = [
+    ("S04_WORKER_SMTP", "aa_rbac_closure_s04_worker_smtp_"),
+    ("S04_WORKER_SHUTDOWN", "aa_rbac_closure_s04_worker_shutdown_"),
+    ("S04_RECOVERY_FINALIZATION", "aa_rbac_closure_s04_recovery_finalization_"),
+    ("S04_WORKER_INELIGIBLE", "aa_rbac_closure_s04_worker_ineligible_"),
+    ("S04_WORKER_DATABASE_ACK", "aa_rbac_closure_s04_worker_database_ack_"),
+    ("S04_WORKER_QUEUE_PROGRESS", "aa_rbac_closure_s04_worker_queue_progress_"),
+    ("S04_WORKER_DECRYPTION_RECOVERY", "aa_rbac_closure_s04_worker_decryption_recovery_"),
+    ("S04_WORKER_NEAR_EXPIRY", "aa_rbac_closure_s04_worker_near_expiry_"),
+]
+names = []
+for prefix, name_prefix in cases:
+    name_key = f"{prefix}_DATABASE_NAME"
+    database = os.environ.get(name_key, "")
+    if not re.fullmatch(re.escape(name_prefix) + r"[A-Za-z0-9_]+", database):
+        raise SystemExit(f"Invalid disposable database identity: {name_key}")
+    if len(database) > 63:
+        raise SystemExit(f"Disposable database identifier exceeds PostgreSQL's 63-byte limit: {name_key}")
+    if database in names:
+        raise SystemExit("S04 worker database names must be distinct")
+    names.append(database)
+    for suffix, role_key in (("SETUP_DATABASE_URL", "AUTH_CLOSURE_SETUP_ROLE"),
+                             ("RUNTIME_DATABASE_URL", "AUTH_CLOSURE_RUNTIME_ROLE")):
+        url_key = f"{prefix}_{suffix}"
+        try:
+            parsed = urlsplit(os.environ[url_key])
+            url_host = ipaddress.ip_address(parsed.hostname or "")
+            url_port = parsed.port
+        except (KeyError, ValueError):
+            raise SystemExit(f"Invalid isolated PostgreSQL URL: {url_key}")
+        if parsed.scheme not in {"postgres", "postgresql"} or url_host != host_address or url_port != port:
+            raise SystemExit(f"PostgreSQL URL endpoint does not match the loopback cleanup identity: {url_key}")
+        if unquote(parsed.path.lstrip("/")) != database:
+            raise SystemExit(f"PostgreSQL URL selects a different disposable database: {url_key}")
+        if unquote(parsed.username or "") != os.environ[role_key]:
+            raise SystemExit(f"PostgreSQL URL selects a different isolated role: {url_key}")
+PY
+
+  cleanup_s04_worker_databases() {
+    local test_status=$?
+    local cleanup_status=0
+    trap - EXIT
+    set +e
+    while IFS=' ' read -r database prefix; do
+      if [[ "$database" == "$prefix"* && "${#database}" -gt "${#prefix}" ]]; then
+        PGOPTIONS="-c role=$AUTH_CLOSURE_OWNER_ROLE" \
+          PGPASSFILE="$S04_WORKER_CLEANUP_PGPASSFILE" dropdb \
+          --if-exists --host "$S04_WORKER_PGHOST" --port "$S04_WORKER_PGPORT" \
+          --username "$S04_WORKER_DATABASE_ADMIN_ROLE" "$database" || cleanup_status=1
+      else
+        printf '%s\n' 'Refusing to drop an unrecognized S04 test database name' >&2
+        cleanup_status=1
+      fi
+    done <<EOF
+$S04_WORKER_SMTP_DATABASE_NAME aa_rbac_closure_s04_worker_smtp_
+$S04_WORKER_SHUTDOWN_DATABASE_NAME aa_rbac_closure_s04_worker_shutdown_
+$S04_RECOVERY_FINALIZATION_DATABASE_NAME aa_rbac_closure_s04_recovery_finalization_
+$S04_WORKER_INELIGIBLE_DATABASE_NAME aa_rbac_closure_s04_worker_ineligible_
+$S04_WORKER_DATABASE_ACK_DATABASE_NAME aa_rbac_closure_s04_worker_database_ack_
+$S04_WORKER_QUEUE_PROGRESS_DATABASE_NAME aa_rbac_closure_s04_worker_queue_progress_
+$S04_WORKER_DECRYPTION_RECOVERY_DATABASE_NAME aa_rbac_closure_s04_worker_decryption_recovery_
+$S04_WORKER_NEAR_EXPIRY_DATABASE_NAME aa_rbac_closure_s04_worker_near_expiry_
+EOF
+    if (( cleanup_status != 0 )); then
+      printf '%s\n' 'One or more S04 disposable databases could not be removed' >&2
+    fi
+    if (( test_status != 0 )); then exit "$test_status"; fi
+    if (( cleanup_status != 0 )); then exit "$cleanup_status"; fi
+  }
+  trap cleanup_s04_worker_databases EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  cargo test --locked --manifest-path apps/api/Cargo.toml --lib 's04_worker_' -- \
+    --ignored --test-threads=8 --nocapture
+)
+```
+
+The exit trap drops only the eight validated case databases whether Cargo
+succeeds, fails, or is interrupted. It uses the same literal loopback host and
+port as the URLs and the private cleanup password file only for `dropdb`; no
+cleanup credential is passed to tests. If static identity preflight fails,
+Cargo and cleanup do not run; correct the private configuration and review the
+exact disposable database names before retrying. Confirm the trap reports no
+cleanup error and that no `aa_rbac_closure_s04_*` database remains before
+reusing the native cluster.
+
 ## Validate and start
 
 From the root, check the Web and API with the locked dependencies:
@@ -581,12 +815,16 @@ Stop only these foreground processes with Ctrl-C when finished.
 
 Email delivery starts disabled. To exercise verification/recovery, configure
 `EMAIL_PROVIDER=smtp` and your SMTP settings from the template; loopback-only
-Mailpit may use development plaintext SMTP without authentication. Google
+Mailpit may use development plaintext SMTP without authentication. C14
+administrative recovery is available when `PASSWORD_RESET_TOKEN_TTL_MINUTES` is
+at least 3; public recovery keeps the selected TTL and C15 email verification
+is unaffected. The worker still cancels a queued token if 150 seconds or less
+remain before SMTP. Google
 OAuth and Turnstile start disabled and require your own provider setup and
-matching callback/site settings before real provider flows work. Redis requires
-its own native service and `REDIS_ENABLED=true` only when intentionally enabled.
-Production secret-file, trusted proxy, audit retention, and deployment setup
-are separate from this development guide.
+matching callback/site settings before real provider flows work. S04 supports
+PostgreSQL-only operation: keep `REDIS_ENABLED=false`; no Redis service is used
+by S04. Production secret-file, trusted proxy, audit retention, and deployment
+setup are separate from this development guide.
 
 PostgreSQL references: [role membership](https://www.postgresql.org/docs/19/sql-grant.html)
 and [default privileges](https://www.postgresql.org/docs/19/sql-alterdefaultprivileges.html).

@@ -5,6 +5,7 @@
 //! per-IP rate limited in `lib.rs`: send/resend at 5 req / 60 s and
 //! verify at 10 req / 60 s.
 
+pub(crate) mod administrative;
 pub mod dto;
 pub mod repository;
 pub mod service;
