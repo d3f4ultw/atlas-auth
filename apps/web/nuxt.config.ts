@@ -206,6 +206,11 @@ export default defineNuxtConfig({
   },
 
   routeRules: {
+    ...Object.fromEntries(['/admin', '/admin/**', '/api/bff/admin/**'].map(path => [path, {
+      prerender: false,
+      cache: false,
+      headers: { 'Cache-Control': 'private, no-store' },
+    }])),
     '/**': {
       headers: {
         'Content-Security-Policy': "base-uri 'none'; default-src 'self'; frame-ancestors 'none'; frame-src 'self' https://challenges.cloudflare.com; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; img-src 'self' data: blob: https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; font-src 'self' data:; object-src 'none'",
