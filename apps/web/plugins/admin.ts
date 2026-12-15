@@ -10,6 +10,7 @@ export default defineNuxtPlugin((app) => {
   const requests = new Map<string, Promise<unknown>>()
   let controller = new AbortController()
   let actor = context.value?.actor_user_id
+  let navigationAuthorization: symbol | undefined
 
   function clear() {
     generation.value++
@@ -45,15 +46,32 @@ export default defineNuxtPlugin((app) => {
     }
   }
 
+  async function authorizeNavigation(path: string) {
+    const attempt = Symbol()
+    navigationAuthorization = attempt
+    try {
+      return await authorize(path)
+    } finally {
+      if (navigationAuthorization === attempt) navigationAuthorization = undefined
+    }
+  }
+
   if (import.meta.client) {
     const isAdmin = () => [router.currentRoute.value.meta.middleware].flat().includes('admin')
+    let recoveryPending = false
     router.beforeEach(to => {
       if (![to.meta.middleware].flat().includes('admin')) clear()
     })
     let verifying: AbortSignal | undefined
     async function verify() {
-      if ((verifying && !verifying.aborted) || !isAdmin() || app.isHydrating || document.hidden) return
-      const result = authorize(router.currentRoute.value.path)
+      if (navigationAuthorization || (verifying && !verifying.aborted) || !isAdmin() || document.hidden) return
+      if (app.isHydrating) {
+        recoveryPending = true
+        return
+      }
+      const path = router.currentRoute.value.path
+      if (admittedRoute.value && admittedRoute.value !== path) return
+      const result = authorize(path)
       const active = controller.signal
       verifying = active
       const status = await result
@@ -71,8 +89,14 @@ export default defineNuxtPlugin((app) => {
       if (document.hidden && isAdmin()) clear()
       else void verify()
     })
+    app.hook('app:suspense:resolve', () => {
+      if (recoveryPending) {
+        recoveryPending = false
+        void verify()
+      }
+    })
   }
 
-  return { provide: { admin: { context, admittedRoute, generation, requests, read, clear, authorize,
+  return { provide: { admin: { context, admittedRoute, generation, requests, read, clear, authorize: authorizeNavigation,
     handleSessionLoss, signal: () => controller.signal } } }
 })

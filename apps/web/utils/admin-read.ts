@@ -1,4 +1,5 @@
 import { getResponseHeader, setResponseHeader, splitCookiesString } from 'h3'
+import { synchronizeRequestCookies } from './admin-cookie-propagation'
 
 type AssignedRole = 'user' | 'support' | 'admin'
 type Role = AssignedRole | 'owner'
@@ -108,7 +109,7 @@ export function createAdminReader() {
         const retained = splitCookiesString(existing == null ? [] : [existing].flat().map(String))
           .filter(cookie => !updates.has(cookie.split('=', 1)[0]!))
         setResponseHeader(event, 'set-cookie', [...retained, ...updates.values()])
-        event.node.req.headers.cookie = [...jar.values()].join('; ')
+        synchronizeRequestCookies(event, [...jar.values()].join('; '))
       },
     }) as Promise<AdminReads[K]>
   }

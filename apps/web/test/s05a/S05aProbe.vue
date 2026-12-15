@@ -2,20 +2,28 @@
 definePageMeta({ middleware: 'admin', layout: 'authenticated' })
 const route = useRoute()
 const { context } = useAdminContext()
+const probeSearch = ref<string>()
+const settledSearch = ref<string>()
+const search = computed(() => probeSearch.value ?? (typeof route.query.search === 'string' ? route.query.search : undefined))
 const query = computed(() => ({
   limit: 10,
-  ...(typeof route.query.search === 'string' ? { search: route.query.search } : {}),
+  ...(search.value === undefined ? {} : { search: search.value }),
 }))
-const { data, ready, pending, error } = useAdminUsers(query)
+const { data, ready, pending, error, refresh } = useAdminUsers(query)
 await ready
+async function searchAndObserveSettlement(value: string) {
+  probeSearch.value = value
+  await refresh()
+  settledSearch.value = value
+}
 const mounted = ref(false)
 onMounted(() => { mounted.value = true })
 </script>
 
 <template>
-  <main v-if="context" id="admin-probe" :data-actor="context.actor_user_id">
-    <NuxtLink id="slow-search" :to="{ path: route.path, query: { search: '__s05a_slow__' } }" no-prefetch>Slow search</NuxtLink>
-    <NuxtLink id="empty-search" :to="{ path: route.path, query: { search: '__s05a_no_match__' } }" no-prefetch>Search empty result</NuxtLink>
+  <main v-if="context" id="admin-probe" :data-actor="context.actor_user_id" :data-settled-search="settledSearch">
+    <button id="slow-search" type="button" @click="searchAndObserveSettlement('__s05a_slow__')">Slow search</button>
+    <button id="empty-search" type="button" @click="searchAndObserveSettlement('__s05a_no_match__')">Search empty result</button>
     <NuxtLink id="next" to="/admin/probe-second" no-prefetch>Next page</NuxtLink>
     <section
       v-if="data"

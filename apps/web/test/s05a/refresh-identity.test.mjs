@@ -44,6 +44,7 @@ let fixtures
 let testSecret
 let browser
 const issuedCookieValues = new Set()
+const renewedTokens = new Set()
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -83,6 +84,9 @@ function countsAfter(start) {
 }
 
 function assertNoTokens(text, message) {
+  for (const value of renewedTokens) {
+    check(!text.includes(value), `${message} must not contain a renewed backend token`)
+  }
   check(!text.includes(testSecret), `${message} must not contain the server secret`)
   for (const value of issuedCookieValues) {
     check(!text.includes(value), `${message} must not contain a sealed Auth.js session cookie`)
@@ -326,6 +330,9 @@ test('expired Admin refresh binds every C01-C05 read to the server token identit
             `${route.name} should rotate its expired access token`)
           check(typeof payload.tokens.refreshToken === 'string' && payload.tokens.refreshToken !== current.refresh,
             `${route.name} should rotate its one-use refresh token`)
+          renewedTokens.add(payload.tokens.accessToken)
+          renewedTokens.add(payload.tokens.refreshToken)
+          assertNoTokens(result.text, `${route.name} first DTO`)
           await expectPublicSession(context, current.id)
 
           const repeated = await readJson(context, routePath(route))
@@ -345,6 +352,9 @@ test('expired Admin refresh binds every C01-C05 read to the server token identit
       await t.test(route.name, async () => {
         const current = fixture(route.mismatchFixture)
         check(current.id !== fixture('user').id, `${route.name} mismatch should use distinct server and sealed identities`)
+        const expiry = JSON.parse(Buffer.from(current.access.split('.')[1], 'base64url').toString()).exp
+        check(Number.isFinite(expiry) && expiry < Date.now() / 1000 - 60,
+          `${route.name} mismatch access must be expired beyond validation leeway`)
         const context = await makeContext(route.mismatchFixture, 'user')
         try {
           const result = await readJson(context, routePath(route))

@@ -371,6 +371,9 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
     check(spoofedBearer.body.statusMessage === 'ADMIN_INVALID_REQUEST', 'a client-supplied bearer header must be rejected')
     const duplicateQuery = await expectStatus(admin, '/api/bff/admin/users?limit=10&limit=20', 400)
     check(duplicateQuery.body.statusMessage === 'ADMIN_INVALID_REQUEST', 'duplicate read query keys must be rejected')
+    const literal = await expectStatus(admin, '/api/bff/admin/users?search=%EF%BB%BF', 200)
+    check(adminUsers.body.total > 0 && literal.body.total === 0,
+      'U+FEFF must remain a literal filter against the synthetic accounts')
   })
 
   await t.test('expired access token refresh survives SSR and rotates the sealed cookie with multiple Auth.js cookies', async (t) => {
@@ -428,6 +431,8 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
       const tokens = isRecord(payload) && isRecord(payload.tokens) ? payload.tokens : null
       check(user?.id === fixture('expired').id, 'every repeated session cookie must preserve the refreshed actor')
       check(typeof tokens?.accessToken === 'string' && typeof tokens.refreshToken === 'string', 'every repeated session cookie must carry a complete token pair')
+      check(!html.includes(tokens.accessToken) && !html.includes(tokens.refreshToken),
+        'the refreshed backend tokens must not appear in SSR HTML or payload')
       tokenPairs.add(JSON.stringify([tokens.accessToken, tokens.refreshToken]))
     }
     const distinctCookieNames = new Set(setCookieEntries.map(entry => entry.name))
@@ -524,19 +529,28 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
         let resolveIntercepted
         const gate = new Promise(resolveGate => { release = resolveGate })
         const intercepted = new Promise(resolveSignal => { resolveIntercepted = resolveSignal })
-        let resolveDelivered
-        const delivered = new Promise(resolveSignal => { resolveDelivered = resolveSignal })
         let held = false
 
         await page.route('**/api/bff/admin/users*', async (route) => {
           const requestUrl = new URL(route.request().url())
           if (requestUrl.searchParams.get('search') === '__s05a_slow__' && !held) {
             held = true
-            const response = await route.fetch()
             resolveIntercepted()
             await gate
             if (outcome === 'success') {
-              await route.fulfill({ response })
+              await route.fulfill({
+                status: 200,
+                json: {
+                  items: [{
+                    user_id: fixture('user').id,
+                    email: 'obsolete@example.test',
+                    assigned_role: 'user',
+                    status: 'active',
+                    email_verified: true,
+                  }],
+                  total: 1, limit: 10, offset: 0,
+                },
+              })
             } else {
               await route.fulfill({
                 status: 503,
@@ -544,7 +558,6 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
                 body: JSON.stringify({ statusCode: 503, statusMessage: 'ADMIN_SERVICE_UNAVAILABLE' }),
               })
             }
-            resolveDelivered()
             return
           }
           await route.continue()
@@ -554,15 +567,16 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
           await page.goto(new URL('/admin/probe-first', origin).href, { waitUntil: 'domcontentloaded', timeout: 20_000 })
           await page.locator('#admitted[data-mounted="true"]').waitFor({ timeout: 10_000 })
           await page.locator('#slow-search').click()
-          await page.waitForURL(url => url.pathname === '/admin/probe-first' && url.searchParams.get('search') === '__s05a_slow__')
           await waitWithTimeout(intercepted, 15_000, 'the initial client-side users request was not intercepted')
           await page.locator('#empty-search').click()
-          await page.waitForURL(url => url.pathname === '/admin/probe-first' && url.searchParams.get('search') === '__s05a_no_match__')
+          await page.locator('#admin-probe[data-settled-search="__s05a_no_match__"]').waitFor({ timeout: 10_000 })
           await page.locator('#admitted[data-total="0"]').waitFor({ timeout: 10_000 })
           check(await page.locator('#admitted').getAttribute('data-id') === fixture('admin').id, 'the newer query should belong to the current admin identity')
           release()
-          await waitWithTimeout(delivered, 10_000, 'the obsolete users response was not delivered')
+          await page.locator('#admin-probe[data-settled-search="__s05a_slow__"]').waitFor({ timeout: 10_000 })
           check(await page.locator('#admitted').getAttribute('data-total') === '0', 'the obsolete response must not replace the current empty result')
+          check(await page.locator('#admitted').getAttribute('data-error') === null, 'the obsolete response must not publish an error')
+          check(await page.locator('#admitted').getAttribute('data-pending') === 'false', 'the obsolete response must leave the current result settled')
           assertNoPageErrors(diagnostics, 'obsolete responses should not produce uncaught browser errors')
           assertNoHydrationConsoleErrors(diagnostics, 'obsolete responses should not cause hydration diagnostics')
         } finally {
@@ -587,23 +601,29 @@ test('S05a real Nuxt and AuthServer acceptance', { timeout: 180_000 }, async (t)
 
     const revoker = await makeContext('admin')
     const admin = await makeContext('admin')
-    t.after(async () => Promise.all([revoker.close(), admin.close()]))
+    const direct = await makeContext('admin')
+    t.after(async () => Promise.all([revoker.close(), admin.close(), direct.close()]))
+    const page = await admin.newPage()
+    const diagnostics = attachBrowserDiagnostics(page)
+    await page.goto(new URL('/admin/probe-first', origin).href, { waitUntil: 'domcontentloaded', timeout: 20_000 })
+    await page.locator('#admitted[data-mounted="true"]').waitFor({ timeout: 10_000 })
     const logout = await expectStatus(revoker, '/api/bff/auth/logout', 200, {
       method: 'POST',
       headers: { Origin: origin },
     })
     check(logout.body.status === 'ok', 'the real logout endpoint should revoke the isolated admin fixture')
-    const revokedContext = await expectStatus(admin, '/api/bff/admin/context', 401)
+    const revokedContext = await expectStatus(direct, '/api/bff/admin/context', 401)
+    assert.equal(revokedContext.response.statusText(), 'SESSION_REVOKED')
     check(revokedContext.body.statusMessage === 'SESSION_REVOKED', 'the revoked fixture should be recognized as confirmed session loss')
     check(hasSessionCookie(revokedContext.response), 'confirmed session loss should emit a session-cookie deletion')
-    check(!(await admin.cookies(origin)).some(cookie => cookie.name === cookieName), 'the browser cookie jar should remove the revoked session')
-    const page = await admin.newPage()
-    const diagnostics = attachBrowserDiagnostics(page)
-    const response = await page.goto(new URL('/admin/probe-first', origin).href, { waitUntil: 'domcontentloaded', timeout: 20_000 })
-    check(response !== null, 'the browser should receive an HTTP response for the revoked session')
-    check(response.status() < 500, 'the revoked session should fail closed without a server exception')
-    check(await page.locator('#admitted').count() === 0, 'confirmed backend revocation must not leave administrative content visible')
+    check(!(await direct.cookies(origin)).some(cookie => cookie.name === cookieName), 'the direct cookie jar should remove the revoked session')
+    const browserLoss = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/bff/admin/context' && response.status() === 401)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    assert.equal((await browserLoss).statusText(), 'SESSION_REVOKED')
     await page.waitForURL(url => url.pathname === '/login', { timeout: 10_000 })
+    check(await page.locator('#admitted').count() === 0, 'confirmed backend revocation must not leave administrative content visible')
+    check(!(await admin.cookies(origin)).some(cookie => cookie.name === cookieName), 'the active tab should clear the revoked session')
     const ordinarySession = await readJson(admin, '/api/auth/session')
     check(isRecord(ordinarySession.body) && !Object.hasOwn(ordinarySession.body, 'user'), 'confirmed backend revocation should clear the ordinary session')
     assertNoTokens(ordinarySession.text, 'the cleared ordinary session response')

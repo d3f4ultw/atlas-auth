@@ -281,3 +281,54 @@ test('expired Admin SSR refresh rotates one coherent sealed cookie and hydrates 
     await browser.close()
   }
 })
+
+test('a delayed SSR resource succeeds after refresh coordination grace has elapsed', { timeout: 90_000 }, async () => {
+  const fixtures = JSON.parse(readFileSync(fixturesPath, 'utf8'))
+  const delayed = fixture(fixtures, 'expired_delayed')
+  const testSecret = readFileSync(secretPath, 'utf8').trim()
+  check(readFileSync(readyPath, 'utf8').trim() === 'ready', 'the Nuxt harness should be fully ready before delayed SSR')
+  const browser = await chromium.launch({ executablePath: '/usr/bin/chromium', headless: true })
+  try {
+    const context = await browser.newContext()
+    try {
+      const initialCookie = await encode({
+        secret: testSecret,
+        token: {
+          user: { id: delayed.id, email: 'delayed@s05a.test' },
+          tokens: { accessToken: delayed.access, refreshToken: delayed.refresh },
+        },
+        maxAge: 3600,
+      })
+      await context.addCookies([{
+        name: cookieName,
+        value: initialCookie,
+        url: origin,
+        httpOnly: true,
+        sameSite: 'Lax',
+      }])
+      const before = (await context.cookies(origin)).find(cookie => cookie.name === cookieName)
+      const start = countEvents().length
+      const startedAt = Date.now()
+      const response = await context.request.get(new URL('/admin/probe-delayed', origin).href, {
+        timeout: 60_000,
+      })
+      const elapsed = Date.now() - startedAt
+      assert.equal(response.status(), 200, 'the expired Admin should be admitted and render the delayed SSR resource')
+      assert.ok(elapsed >= 2_000, 'the later SSR resource must begin after the two-second refresh grace')
+      assertPrivateNoStore(response, 'the delayed refreshed SSR document')
+      const html = await response.text()
+      check(html.includes(`data-id="${delayed.id}"`), 'delayed SSR should retain the refreshed Admin identity')
+      assertNoTokens(html, fixtures, testSecret, new Set([initialCookie]), new Set(),
+        'the delayed SSR document and payload')
+      assert.deepEqual(countsAfter(start), { context: 1, users: 1 },
+        'delayed SSR should authorize once and load its resource once after grace')
+      const after = (await context.cookies(origin)).find(cookie => cookie.name === cookieName)
+      check(Boolean(before && after) && before.value !== after.value,
+        'the delayed SSR response should preserve the refreshed sealed session cookie')
+    } finally {
+      await context.close()
+    }
+  } finally {
+    await browser.close()
+  }
+})

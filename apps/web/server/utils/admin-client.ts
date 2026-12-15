@@ -8,6 +8,7 @@ import { buildAuthServerHeaders } from './auth-client-headers'
 import { buildAuthServerUrl, clearBffSession, requireSession } from './authserver'
 import { getCanonicalClientIp } from './client-ip-request'
 import { getH3ErrorMessage } from './errors'
+import { normalizeAdminSearch } from '../../utils/admin-search'
 import { withTokenRefresh } from './withTokenRefresh'
 import { isUserObject } from './auth-validators'
 
@@ -44,9 +45,12 @@ function readPath(event: H3Event, read: Read) {
       const number = Number(value)
       if (key === 'limit' ? number < 1 || number > (read === 'users' ? 100 : 50) : number > 100000) invalid()
     } else if (key === 'search' && read === 'users') {
-      if ([...value.trim()].length > 254 || value.includes('\0')) invalid()
+      const normalized = normalizeAdminSearch(value)
+      if ([...normalized].length > 254 || value.includes('\0')) invalid()
+      query.set(key, normalized)
+      continue
     } else if (key !== 'target_user_id' || read !== 'audit' || !isAdminUuid(value)) invalid()
-    query.set(key, key === 'search' ? value.trim() : value)
+    query.set(key, value)
   }
   return query.size ? path + '?' + query.toString() : path
 }
@@ -107,7 +111,7 @@ export function adminReadHandler(read: Read) {
   return defineEventHandler(async (event) => {
     setResponseHeader(event, 'Cache-Control', 'private, no-store')
     function fail(statusCode: number, statusMessage: string) {
-      setResponseStatus(event, statusCode)
+      setResponseStatus(event, statusCode, statusMessage)
       return { statusCode, statusMessage }
     }
     let retrying = false
