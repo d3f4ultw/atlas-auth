@@ -5,6 +5,10 @@ import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
 
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
+const router = useRouter()
+const { context: adminContext, admittedRoute } = useNuxtApp().$admin
+const showPage = computed(() => ![router.currentRoute.value.meta.middleware].flat().includes('admin')
+  || (!!adminContext.value && admittedRoute.value === router.currentRoute.value.path))
 const { refresh } = useAuth()
 const colorMode = useColorMode()
 const { handleSessionLoss } = useAuthSessionLoss()
@@ -406,7 +410,7 @@ function openMobileSidebar(): void {
 
       <template #body>
         <div class="mx-auto w-full max-w-6xl px-4 py-6 desktop:px-8 desktop:py-8">
-          <slot />
+          <slot v-if="showPage" />
         </div>
       </template>
     </UDashboardPanel>

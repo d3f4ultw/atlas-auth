@@ -12,7 +12,7 @@ test('normalizes only the safe identity projection', () => {
     name: 'Juan Pérez',
     status: 'active',
     password_hash: 'must-not-cross-boundary',
-  } as AuthIdentitySource & Record<string, unknown>
+  } satisfies AuthIdentitySource & Record<string, unknown>
   const normalized = normalizeAuthUser(upstream)
 
   assert.deepEqual(normalized, {
