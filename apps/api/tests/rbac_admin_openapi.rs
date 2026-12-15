@@ -106,6 +106,7 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
             .map(|(path, _, _)| *path)
             .chain([
                 "/admin/confirmations",
+                "/admin/operation-references",
                 "/admin/users/{user_id}/password-recovery",
                 "/admin/users/{user_id}/email-verification",
                 "/admin/users/{user_id}/role",
@@ -270,6 +271,111 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
         schema(&doc, "AuditRoleSnapshot")["enum"],
         serde_json::json!(["user", "admin", "support", "owner"])
     );
+}
+
+#[test]
+fn b01_operation_reference_openapi_contract_is_additive_and_typed() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let operation = &doc["paths"]["/admin/operation-references"]["post"];
+    assert!(operation["security"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.get("bearer_auth").is_some()));
+    let body_schema = &operation["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        body_schema["$ref"],
+        "#/components/schemas/OperationReferenceRequest"
+    );
+    let request_schema = schema(&doc, "OperationReferenceRequest");
+    let variants = request_schema["oneOf"]
+        .as_array()
+        .expect("action alternatives");
+    assert_eq!(
+        variants.len(),
+        3,
+        "role, session and empty-action request alternatives"
+    );
+    let mut variant_names = BTreeSet::new();
+    for variant in variants {
+        let reference = variant["$ref"].as_str().expect("action alternative schema");
+        let name = reference.rsplit('/').next().unwrap();
+        variant_names.insert(name);
+        let variant_schema = schema(&doc, name);
+        for field in ["action", "target_user_id", "expected_target"] {
+            assert!(
+                requires(variant_schema, field),
+                "request field {field} required"
+            );
+        }
+        assert!(
+            requires(variant_schema, "parameters"),
+            "parameters is required for each action alternative"
+        );
+    }
+    assert_eq!(
+        variant_names,
+        [
+            "EmptyReferencePrepareInput",
+            "RoleReferencePrepareInput",
+            "SessionReferencePrepareInput"
+        ]
+        .into_iter()
+        .collect()
+    );
+    for name in [
+        "RoleConfirmationInput",
+        "SessionConfirmationInput",
+        "EmptyConfirmationInput",
+    ] {
+        let confirmation = schema(&doc, name);
+        assert!(!requires(confirmation, "operation_reference"));
+        assert_eq!(
+            confirmation["properties"]["operation_reference"]["$ref"],
+            "#/components/schemas/OperationReferenceInput"
+        );
+    }
+    let reference = schema(&doc, "OperationReferenceInput");
+    assert_keys(
+        &reference["properties"],
+        &["operation_id", "expires_at", "tag"],
+    );
+    for field in ["operation_id", "expires_at", "tag"] {
+        assert!(
+            requires(reference, field),
+            "reference field {field} required"
+        );
+    }
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/OperationReferenceResponse"
+    );
+    let response_schema = schema(&doc, "OperationReferenceResponse");
+    assert_eq!(
+        response_schema["properties"]["data"]["$ref"],
+        "#/components/schemas/OperationReferenceResult"
+    );
+    let response_schema = schema(&doc, "OperationReferenceResult");
+    for field in ["operation_id", "expires_at", "tag"] {
+        assert!(
+            requires(response_schema, field),
+            "response field {field} required"
+        );
+    }
+    assert_eq!(
+        fields(response_schema, "operation_id").unwrap()["format"],
+        "uuid"
+    );
+    assert_eq!(
+        fields(response_schema, "expires_at").unwrap()["format"],
+        "date-time"
+    );
+    for definition in [reference, response_schema] {
+        let tag = fields(definition, "tag").unwrap();
+        assert_eq!(tag["pattern"], "^[0-9a-f]{64}$");
+        assert_eq!(tag["minLength"], 64);
+        assert_eq!(tag["maxLength"], 64);
+    }
 }
 
 #[test]
@@ -960,6 +1066,12 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
             "ConfirmationResponse",
         ),
         (
+            "/admin/operation-references",
+            "post",
+            Some("OperationReferenceRequest"),
+            "OperationReferenceResponse",
+        ),
+        (
             "/admin/users/{user_id}/role",
             "patch",
             Some("RoleChangeInput"),
@@ -1008,6 +1120,7 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
                 "password",
                 "totp_code",
                 "parameters",
+                "operation_reference",
             ],
         ),
         (
@@ -1033,7 +1146,9 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
         let value = schema(&doc, name);
         assert_keys(&value["properties"], &fields_expected);
         for field in fields_expected {
-            if name == "OperationResult" && field == "dispatch_state" {
+            if name == "OperationResult" && field == "dispatch_state"
+                || name == "RoleConfirmationInput" && field == "operation_reference"
+            {
                 assert!(!requires(value, field));
             } else {
                 assert!(requires(value, field), "{name}.{field} required");

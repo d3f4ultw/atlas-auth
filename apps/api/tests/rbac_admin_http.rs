@@ -3968,6 +3968,13 @@ async fn s02_raw_request(
     request.extensions_mut().insert(ConnectInfo(test_addr()));
     let response = app.clone().oneshot(request).await.expect("router request");
     let status = response.status();
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("private, no-store")
+    );
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     (
         status,
@@ -5257,27 +5264,44 @@ async fn s02_http_confirmation_roles_proof_and_status() {
     assert_eq!(persisted, 0, "expired session cannot leave an issued proof");
     sqlx::raw_sql("DROP TRIGGER s02_confirmation_wait ON public.administrative_action_proofs; DROP FUNCTION public.s02_confirmation_wait(); DROP SEQUENCE public.s02_confirmation_wait_marker;").execute(&pools.setup).await.unwrap();
 
-    // Later-stage mutation routes remain absent in the real production router
-    for suffix in ["password-recovery", "email-verification"] {
-        let mut absent = Request::builder()
-            .method("POST")
-            .uri(format!("/admin/users/{}/{suffix}", target.id))
-            .header("authorization", format!("Bearer {}", owner.token))
-            .header("content-type", "application/json")
-            .body(Body::from("{}"))
+    // Configured-mail intents use the implemented confirmation route, which
+    // reports unavailable until an administrative delivery sender is configured.
+    let proofs_before_unavailable: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
             .unwrap();
-        absent.extensions_mut().insert(ConnectInfo(test_addr()));
-        let response = app.clone().oneshot(absent).await.unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "later-stage mutation route remains absent"
-        );
-        assert_eq!(
-            response.headers().get("cache-control").unwrap(),
-            "private, no-store"
-        );
+    for action in ["send_password_recovery_email", "resend_email_verification"] {
+        let mut unavailable = s02_confirmation(target.id, "user", "admin", &code);
+        unavailable["action"] = serde_json::json!(action);
+        unavailable["parameters"] = serde_json::json!({});
+        let (status, failure) = s02_request(
+            &app,
+            "POST",
+            "/admin/confirmations",
+            &owner.token,
+            Some(unavailable),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failure["error"]["code"], "ADMIN_OPERATION_UNAVAILABLE");
     }
+    let proofs_after_unavailable: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(proofs_after_unavailable, proofs_before_unavailable);
+    let (status, unavailable_status) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{}", Uuid::new_v4()),
+        &owner.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unavailable_status["data"]["outcome"], "unknown");
     let epoch_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
     let code = api::modules::two_factor::service::build_totp(&secret, "S02", "fixture")
         .unwrap()
@@ -5317,6 +5341,717 @@ async fn s02_http_confirmation_roles_proof_and_status() {
     let protected: (String, bool, i64) = sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3) FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2")
         .bind(epoch_target.id).bind(Uuid::parse_str(epoch_proof["proof_id"].as_str().unwrap()).unwrap()).bind(epoch_op).fetch_one(&pools.setup).await.unwrap();
     assert_eq!(protected, ("user".into(), false, 0));
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
+async fn b01_http_prepared_reference_binds_confirmation_to_the_reserved_id() {
+    let pools = auth_closure::try_pools(8)
+        .await
+        .expect("isolated setup and runtime required");
+    let major: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::integer / 10000")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(major, 19);
+    let existing: i64 = sqlx::query_scalar("SELECT count(*) FROM public.owner_assignment")
+        .fetch_one(&pools.setup)
+        .await
+        .unwrap();
+    assert_eq!(existing, 0, "test requires a fresh disposable database");
+
+    let secret = totp_rs::Secret::default().to_bytes().unwrap();
+    let key = crypto::totp::parse_totp_key_hex(KEY).unwrap();
+    let encrypted = crypto::totp::encrypt_totp_secret(&key, &secret).unwrap();
+    let password_hash = crypto::hash_password(PASSWORD).unwrap();
+    let owner = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let event: Uuid = sqlx::query_scalar("INSERT INTO public.administrative_audit_events (actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id) VALUES ('private_provisioner',$1,'owner_provisioned','success','owner_provisioning','user','owner',$2) RETURNING event_id")
+        .bind(owner.id).bind(Uuid::new_v4()).fetch_one(&pools.setup).await.unwrap();
+    sqlx::query("INSERT INTO public.owner_assignment (user_id,audit_event_id) VALUES ($1,$2)")
+        .bind(owner.id)
+        .bind(event)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let owner_actor = owner;
+    let target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let code = api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let app = s02_app(&pools.runtime);
+
+    let initial_proofs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    let initial_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_audit_events")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    let intent = serde_json::json!({
+        "action": "change_role",
+        "target_user_id": target.id,
+        "expected_target": s02_expected(target.id, "user"),
+        "parameters": {"previous_role": "user", "new_role": "support"}
+    });
+    let oversized = format!("{}{}", " ".repeat(8192), intent);
+    let (status, denied) = s02_raw_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        oversized,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let (status, prepared) = s02_raw_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        intent.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare status");
+    let reference = &prepared["data"];
+    let operation_id = Uuid::parse_str(reference["operation_id"].as_str().unwrap())
+        .expect("reference operation UUID");
+    assert!(!operation_id.is_nil());
+    let tag = reference["tag"].as_str().expect("reference authenticator");
+    assert_eq!(tag.len(), 64);
+    assert!(tag
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    let expires_at =
+        chrono::DateTime::parse_from_rfc3339(reference["expires_at"].as_str().unwrap())
+            .expect("reference RFC3339 expiry");
+    let database_now: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert!(expires_at > database_now);
+    assert!(expires_at <= database_now + chrono::Duration::minutes(5));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap(),
+        initial_proofs,
+        "preparation must not issue a proof"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM public.administrative_audit_events")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap(),
+        initial_audits,
+        "preparation must not write an audit"
+    );
+
+    let (status, pending) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{operation_id}"),
+        &owner_actor.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pending["data"]["outcome"], "unknown");
+
+    let second_session = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at,primary_authentication_method,primary_authentication_verified_at,second_factor_type,second_factor_verified_at,administrative_security_epoch) SELECT $1,id,clock_timestamp()+interval '1 hour','password',clock_timestamp()-interval '2 seconds','totp',clock_timestamp()-interval '1 second',administrative_security_epoch FROM public.users WHERE id=$2")
+        .bind(second_session)
+        .bind(owner_actor.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let second_token =
+        encode_access_token(JWT_SECRET, owner_actor.id, second_session, 3600).unwrap();
+
+    let mut other_session_confirmation = s02_confirmation(target.id, "user", "support", &code);
+    other_session_confirmation["operation_reference"] = reference.clone();
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &second_token,
+        Some(other_session_confirmation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut changed_parameters = s02_confirmation(target.id, "user", "support", &code);
+    changed_parameters["operation_reference"] = reference.clone();
+    changed_parameters["parameters"]["new_role"] = Value::String("admin".into());
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(changed_parameters),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut changed_action = s02_confirmation(target.id, "user", "support", &code);
+    changed_action["operation_reference"] = reference.clone();
+    changed_action["action"] = Value::String("suspend_account".into());
+    changed_action["parameters"] = serde_json::json!({});
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(changed_action),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut valid_envelope = s02_confirmation(target.id, "user", "support", &code);
+    valid_envelope["operation_reference"] = reference.clone();
+    let mut stale_snapshot = valid_envelope.clone();
+    stale_snapshot["expected_target"]["email_verified"] = Value::Bool(false);
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(stale_snapshot),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(denied["error"]["code"], "ADMIN_STATE_CONFLICT");
+
+    let mut elapsed_reference = valid_envelope.clone();
+    elapsed_reference["operation_reference"]["expires_at"] =
+        serde_json::json!((database_now - chrono::Duration::seconds(1)).to_rfc3339());
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(elapsed_reference),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut null_reference = valid_envelope.clone();
+    null_reference["operation_reference"] = Value::Null;
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(null_reference),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut unknown_reference_field = valid_envelope.clone();
+    unknown_reference_field["operation_reference"]["unexpected"] = Value::Bool(true);
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(unknown_reference_field),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let mut unknown_confirmation_field = valid_envelope.clone();
+    unknown_confirmation_field["unexpected"] = Value::Bool(true);
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(unknown_confirmation_field),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let encoded_envelope = serde_json::to_string(&valid_envelope).unwrap();
+    let duplicate_reference = encoded_envelope.replacen("{", "{\"operation_reference\":null,", 1);
+    let (status, denied) = s02_raw_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        duplicate_reference,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let different_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let mut changed_target = valid_envelope;
+    changed_target["target_user_id"] = serde_json::json!(different_target.id);
+    changed_target["expected_target"] = s02_expected(different_target.id, "user");
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(changed_target),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let rejected_proofs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs WHERE id=$1")
+            .bind(operation_id)
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(
+        rejected_proofs, 0,
+        "invalid references must not issue proofs"
+    );
+
+    let mut confirmation = intent;
+    confirmation["password"] = Value::String(PASSWORD.into());
+    confirmation["totp_code"] = Value::String(code);
+    confirmation["operation_reference"] = reference.clone();
+    let confirmation_copy = confirmation.clone();
+    let app_left = app.clone();
+    let app_right = app.clone();
+    let token_left = owner_actor.token.clone();
+    let token_right = owner_actor.token.clone();
+    let left = tokio::spawn(async move {
+        s02_request(
+            &app_left,
+            "POST",
+            "/admin/confirmations",
+            &token_left,
+            Some(confirmation_copy),
+        )
+        .await
+    });
+    let right = tokio::spawn(async move {
+        s02_request(
+            &app_right,
+            "POST",
+            "/admin/confirmations",
+            &token_right,
+            Some(confirmation),
+        )
+        .await
+    });
+    let left = left.await.unwrap();
+    let right = right.await.unwrap();
+    let outcomes = [left, right];
+    let successes: Vec<_> = outcomes
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .collect();
+    let conflicts: Vec<_> = outcomes
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::CONFLICT)
+        .collect();
+    assert_eq!(successes.len(), 1, "one concurrent confirmation must win");
+    assert_eq!(conflicts.len(), 1, "the losing confirmation must conflict");
+    assert_eq!(conflicts[0].1["error"]["code"], "ADMIN_OPERATION_CONFLICT");
+    let result = &successes[0].1;
+    let proof_id = Uuid::parse_str(result["data"]["proof_id"].as_str().unwrap()).unwrap();
+    assert_eq!(proof_id, operation_id, "proof must use the prepared UUID");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_action_proofs WHERE id=$1 AND actor_user_id=$2 AND actor_session_id=$3 AND target_user_id=$4",
+    )
+    .bind(operation_id)
+    .bind(owner_actor.id)
+    .bind(owner_actor.session)
+    .bind(target.id)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored, 1,
+        "prepared proof must preserve owner, session and target binding"
+    );
+
+    let proof = &result["data"];
+    let mutation = s02_mutation(target.id, "user", "support", proof, operation_id);
+    let (status, effect) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", target.id),
+        &owner_actor.token,
+        Some(mutation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepared guarded effect status");
+    assert_eq!(effect["data"]["operation_id"], operation_id.to_string());
+    assert_eq!(effect["data"]["outcome"], "committed");
+    let committed: (String, bool, i64) = sqlx::query_as("SELECT u.role,p.consumed_at IS NOT NULL,(SELECT count(*) FROM public.administrative_audit_events WHERE event_id=$3 AND actor_user_id=$4 AND actor_session_id=$5 AND target_user_id=$6 AND before_role='user' AND after_role='support') FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2")
+        .bind(target.id).bind(operation_id).bind(operation_id).bind(owner_actor.id).bind(owner_actor.session).bind(target.id)
+        .fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(committed, ("support".into(), true, 1));
+
+    let foreign = actor(&pools.setup, "admin", &encrypted, &password_hash).await;
+    for token in [&second_token, &foreign.token] {
+        let (status, receipt) = s02_request(
+            &app,
+            "GET",
+            &format!("/admin/operations/{operation_id}"),
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["data"]["outcome"], "unknown");
+    }
+    let (status, receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{operation_id}"),
+        &owner_actor.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"]["outcome"], "committed");
+
+    let managed = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let sibling = Uuid::new_v4();
+    sqlx::query("INSERT INTO public.sessions (id,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '1 hour')")
+        .bind(sibling).bind(managed.id).execute(&pools.setup).await.unwrap();
+    let session_intent = serde_json::json!({
+        "action": "revoke_session",
+        "target_user_id": managed.id,
+        "expected_target": s02_expected(managed.id, "user"),
+        "parameters": {"management_id": managed.session}
+    });
+    let (status, prepared_session) = s02_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        Some(session_intent.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session_ref = &prepared_session["data"];
+    let revoke_id = Uuid::parse_str(session_ref["operation_id"].as_str().unwrap()).unwrap();
+    let mut session_confirmation = session_intent;
+    session_confirmation["operation_reference"] = session_ref.clone();
+    session_confirmation["password"] = serde_json::json!(PASSWORD);
+    session_confirmation["totp_code"] = serde_json::json!(
+        api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap()
+    );
+    let mut wrong_selector = session_confirmation.clone();
+    wrong_selector["parameters"]["management_id"] = serde_json::json!(sibling);
+    for (token, request) in [
+        (&owner_actor.token, wrong_selector),
+        (&foreign.token, session_confirmation.clone()),
+    ] {
+        let (status, denied) =
+            s02_request(&app, "POST", "/admin/confirmations", token, Some(request)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+    }
+    let (status, session_proof) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(session_confirmation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let proof = &session_proof["data"];
+    assert_eq!(proof["proof_id"], revoke_id.to_string());
+    let (status, revoked) = s02_request(
+        &app,
+        "POST",
+        &format!(
+            "/admin/users/{}/sessions/{}/revoke",
+            managed.id, managed.session
+        ),
+        &owner_actor.token,
+        Some(serde_json::json!({
+            "operation_id": revoke_id,
+            "expected_target": s02_expected(managed.id, "user"),
+            "proof": {"proof_id": proof["proof_id"], "proof_secret": proof["proof_secret"]}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["data"]["operation_id"], revoke_id.to_string());
+    assert_eq!(revoked["data"]["outcome"], "committed");
+    let sessions: (bool, bool) = sqlx::query_as("SELECT (SELECT revoked_at IS NOT NULL FROM public.sessions WHERE id=$1), (SELECT revoked_at IS NULL FROM public.sessions WHERE id=$2)")
+        .bind(managed.session).bind(sibling).fetch_one(&pools.setup).await.unwrap();
+    assert_eq!(sessions, (true, true));
+    let (status, receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{revoke_id}"),
+        &owner_actor.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"]["outcome"], "committed");
+
+    let collision_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let collision_intent = serde_json::json!({
+        "action": "change_role",
+        "target_user_id": collision_target.id,
+        "expected_target": s02_expected(collision_target.id, "user"),
+        "parameters": {"previous_role": "user", "new_role": "support"}
+    });
+    let (status, collision_reference) = s02_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        Some(collision_intent.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let collision_id = Uuid::parse_str(
+        collision_reference["data"]["operation_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO public.administrative_audit_events (event_id,actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id) VALUES ($1,'private_provisioner',$2,'owner_provisioned','success','owner_provisioning','user','owner',$1)")
+        .bind(collision_id)
+        .bind(collision_target.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let mut occupied_confirmation = collision_intent;
+    occupied_confirmation["password"] = Value::String(PASSWORD.into());
+    occupied_confirmation["totp_code"] = Value::String(
+        api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap(),
+    );
+    occupied_confirmation["operation_reference"] = collision_reference["data"].clone();
+    let (status, conflict) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(occupied_confirmation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "ADMIN_OPERATION_CONFLICT");
+    let proof_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs WHERE id=$1")
+            .bind(collision_id)
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(proof_count, 0, "audit collision must not create a proof");
+
+    let rollback_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let rollback_intent = serde_json::json!({
+        "action": "change_role",
+        "target_user_id": rollback_target.id,
+        "expected_target": s02_expected(rollback_target.id, "user"),
+        "parameters": {"previous_role": "user", "new_role": "support"}
+    });
+    let (status, rollback_reference) = s02_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        Some(rollback_intent.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rollback_id =
+        Uuid::parse_str(rollback_reference["data"]["operation_id"].as_str().unwrap()).unwrap();
+    let mut rollback_confirmation = rollback_intent;
+    rollback_confirmation["password"] = Value::String(PASSWORD.into());
+    rollback_confirmation["totp_code"] = Value::String(
+        api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap(),
+    );
+    rollback_confirmation["operation_reference"] = rollback_reference["data"].clone();
+    let (status, rollback_proof) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &owner_actor.token,
+        Some(rollback_confirmation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rollback_proof["data"]["proof_id"], rollback_id.to_string());
+    sqlx::query("INSERT INTO public.administrative_audit_events (event_id,actor_kind,target_user_id,action,outcome,reason,before_role,after_role,correlation_id) VALUES ($1,'private_provisioner',$2,'owner_provisioned','success','owner_provisioning','user','owner',$1)")
+        .bind(rollback_id)
+        .bind(rollback_target.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let (status, conflict) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", rollback_target.id),
+        &owner_actor.token,
+        Some(s02_mutation(
+            rollback_target.id,
+            "user",
+            "support",
+            &rollback_proof["data"],
+            rollback_id,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["code"], "ADMIN_OPERATION_CONFLICT");
+    let rollback_state: (String, bool) = sqlx::query_as(
+        "SELECT u.role,p.consumed_at IS NOT NULL FROM public.users u CROSS JOIN public.administrative_action_proofs p WHERE u.id=$1 AND p.id=$2",
+    )
+    .bind(rollback_target.id)
+    .bind(rollback_id)
+    .fetch_one(&pools.setup)
+    .await
+    .unwrap();
+    assert_eq!(rollback_state, ("user".into(), false));
+    let (status, receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{rollback_id}"),
+        &owner_actor.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["data"]["outcome"], "unknown");
+
+    let legacy_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let legacy_proof = s02_confirm(
+        &app,
+        &owner_actor,
+        legacy_target.id,
+        "user",
+        "support",
+        &api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap(),
+    )
+    .await;
+    let legacy_id = Uuid::parse_str(legacy_proof["proof_id"].as_str().unwrap()).unwrap();
+    let (status, legacy_effect) = s02_request(
+        &app,
+        "PATCH",
+        &format!("/admin/users/{}/role", legacy_target.id),
+        &owner_actor.token,
+        Some(s02_mutation(
+            legacy_target.id,
+            "user",
+            "support",
+            &legacy_proof,
+            legacy_id,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy_effect["data"]["operation_id"], legacy_id.to_string());
+    let (status, legacy_receipt) = s02_request(
+        &app,
+        "GET",
+        &format!("/admin/operations/{legacy_id}"),
+        &owner_actor.token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy_receipt["data"]["outcome"], "committed");
+
+    let epoch_target = actor(&pools.setup, "user", &encrypted, &password_hash).await;
+    let epoch_intent = serde_json::json!({
+        "action": "change_role",
+        "target_user_id": epoch_target.id,
+        "expected_target": s02_expected(epoch_target.id, "user"),
+        "parameters": {"previous_role": "user", "new_role": "support"}
+    });
+    let (status, epoch_reference) = s02_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &owner_actor.token,
+        Some(epoch_intent.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("UPDATE public.users SET administrative_security_epoch=administrative_security_epoch+1 WHERE id=$1")
+        .bind(owner_actor.id)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE public.sessions SET administrative_security_epoch=(SELECT administrative_security_epoch FROM public.users WHERE id=$1) WHERE id=$2")
+        .bind(owner_actor.id)
+        .bind(owner_actor.session)
+        .execute(&pools.setup)
+        .await
+        .unwrap();
+    let refreshed_same_session =
+        encode_access_token(JWT_SECRET, owner_actor.id, owner_actor.session, 3600).unwrap();
+    let mut stale_epoch_confirmation = epoch_intent;
+    stale_epoch_confirmation["password"] = Value::String(PASSWORD.into());
+    stale_epoch_confirmation["totp_code"] = Value::String(
+        api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+            .unwrap()
+            .generate_current()
+            .unwrap(),
+    );
+    stale_epoch_confirmation["operation_reference"] = epoch_reference["data"].clone();
+    let (status, denied) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &refreshed_same_session,
+        Some(stale_epoch_confirmation),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
+
+    let disabled_mail_intent = serde_json::json!({
+        "action": "send_password_recovery_email",
+        "target_user_id": epoch_target.id,
+        "expected_target": s02_expected(epoch_target.id, "user"),
+        "parameters": {}
+    });
+    let (status, unavailable) = s02_request(
+        &app,
+        "POST",
+        "/admin/operation-references",
+        &refreshed_same_session,
+        Some(disabled_mail_intent),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable["error"]["code"], "ADMIN_OPERATION_UNAVAILABLE");
 }
 
 fn s03_expected(target: &Actor, role: &str, status: &str) -> Value {
@@ -6154,18 +6889,37 @@ async fn s03_http_accounts_sessions_authority_binding_and_atomicity() {
     let (status, page) = s02_request(&app, "GET", &path, &admin.token, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["data"]["items"].as_array().unwrap().len(), 1);
-    // S04 routes remain absent
-    for suffix in ["password-recovery", "email-verification"] {
-        let (status, _) = s03_raw_auth(
+    // Configured-mail intents are implemented through confirmation and remain
+    // unavailable with this disabled test sender, without issuing a proof.
+    let proof_count_before_unavailable: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    for action in ["send_password_recovery_email", "resend_email_verification"] {
+        let mut unavailable = s02_confirmation(target.id, "user", "admin", &code);
+        unavailable["action"] = serde_json::json!(action);
+        unavailable["parameters"] = serde_json::json!({});
+        let (status, failure) = s02_request(
             &app,
             "POST",
-            &format!("/admin/users/{}/{suffix}", target.id),
+            "/admin/confirmations",
             &owner.token,
-            Some(serde_json::json!({})),
+            Some(unavailable),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(failure["error"]["code"], "ADMIN_OPERATION_UNAVAILABLE");
     }
+    let proof_count_after_unavailable: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.administrative_action_proofs")
+            .fetch_one(&pools.setup)
+            .await
+            .unwrap();
+    assert_eq!(
+        proof_count_after_unavailable,
+        proof_count_before_unavailable
+    );
     s03_transaction_checks(&pools, &owner, &secret, &encrypted, &hash).await;
     pools.runtime.close().await;
     pools.setup.close().await;

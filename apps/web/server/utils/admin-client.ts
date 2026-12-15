@@ -11,8 +11,9 @@ import { getH3ErrorMessage } from './errors'
 import { normalizeAdminSearch } from '../../utils/admin-search'
 import { withTokenRefresh } from './withTokenRefresh'
 import { isUserObject } from './auth-validators'
+import { isAdminOperationId, parseAdminOperationStatus } from '../../shared/utils/admin-operation-status'
 
-type Read = keyof typeof adminReadChecks
+type Read = keyof typeof adminReadChecks | 'operation'
 class ReadFailure extends Error {
   constructor(readonly status: number, readonly code: string) {
     super(code)
@@ -30,9 +31,15 @@ function readPath(event: H3Event, read: Read) {
 
   const id = getRouterParam(event, 'id')
   let path = '/admin/' + read
-  if (read === 'user' || read === 'sessions') {
+  if (read === 'operation') {
+    const operationId = getRouterParam(event, 'operationId')
+    if (!isAdminOperationId(operationId) || event.path.includes('?')) invalid()
+    return '/admin/operations/' + operationId
+  }
+  if (read === 'user' || read === 'sessions' || read === 'manageableSessions') {
     if (!isAdminUuid(id)) invalid()
-    path = '/admin/users/' + id + (read === 'sessions' ? '/sessions' : '')
+    path = '/admin/users/' + id + (read === 'sessions' ? '/sessions'
+      : read === 'manageableSessions' ? '/manageable-sessions' : '')
   }
 
   const query = new URLSearchParams()
@@ -99,7 +106,13 @@ async function requestRead(event: H3Event, path: string, read: Read, token: stri
 
   const data = envelope.data
   if (response.status !== 200 || envelope.status !== 'ok' || Object.keys(envelope).length !== 2
-    || !record(data) || !adminReadChecks[read](data)) throw malformed
+    || !record(data)) throw malformed
+  if (read === 'operation') {
+    const status = parseAdminOperationStatus(data, path.slice('/admin/operations/'.length))
+    if (!status) throw malformed
+    return status
+  }
+  if (!adminReadChecks[read](data)) throw malformed
   if (read === 'context' && data.actor_user_id !== actor) {
     throw createError({ statusCode: 401, statusMessage: AuthErrorCode.SESSION_REVOKED })
   }

@@ -1,5 +1,5 @@
 import type { MaybeRefOrGetter } from 'vue'
-import type { AdminReads, PageQuery } from '~/utils/admin-read'
+import type { AdminOperationAction, AdminReads, PageQuery } from '~/utils/admin-read'
 
 export function useAdminContext() {
   const admin = useNuxtApp().$admin
@@ -20,6 +20,7 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
   const snapshot = useState<Snapshot<AdminReads[K]> | null>(key, () => null)
   const pending = ref(false)
   let sequence = 0
+  let requestKey: string | undefined
   function invalidate() {
     sequence++
     snapshot.value = null
@@ -38,15 +39,16 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
     const current = sequence
     const signal = admin.signal()
     const [id, query] = args.value
-    const requestKey = JSON.stringify([context.actor_user_id, kind, id, query])
+    const currentRequestKey = JSON.stringify([context.actor_user_id, kind, id, query])
+    requestKey = currentRequestKey
     pending.value = true
     try {
-      let request = admin.requests.get(requestKey)
+      let request = admin.requests.get(currentRequestKey)
       if (!request) {
         request = admin.read(kind, id, query, signal)
-        admin.requests.set(requestKey, request)
+        admin.requests.set(currentRequestKey, request)
         const release = () => {
-          if (admin.requests.get(requestKey) === request) admin.requests.delete(requestKey)
+          if (admin.requests.get(currentRequestKey) === request) admin.requests.delete(currentRequestKey)
         }
         void request.then(release, release)
       }
@@ -74,9 +76,33 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
   }
 
   watch(args, refresh, { flush: 'sync' })
-  watch(admin.context, next => {
-    if (next && ownerRoute === admin.admittedRoute.value) void refresh()
+  watch(admin.context, (next, previous) => {
+    if (next && (!previous || previous.actor_user_id !== next.actor_user_id)
+      && ownerRoute === admin.admittedRoute.value) void refresh()
   })
+  const unregisterRead = admin.registerRead((impact?: { action: AdminOperationAction, targetId: string }, phase?: 'evict' | 'refresh') => {
+    const [id, query] = args.value
+    const targetMatches = Boolean(impact && id === impact.targetId)
+    const accountChange = impact && ['change_role', 'suspend_account', 'disable_account', 'reactivate_account'].includes(impact.action)
+    const emailChange = impact && ['send_password_recovery_email', 'resend_email_verification'].includes(impact.action)
+    const matches = !impact
+      || (kind === 'users' && Boolean(accountChange))
+      || (kind === 'audit' && (!(query as PageQuery & { target_user_id?: string }).target_user_id
+        || (query as PageQuery & { target_user_id?: string }).target_user_id === impact.targetId))
+      || (kind === 'user' && targetMatches && Boolean(accountChange || emailChange || impact.action === 'revoke_session'))
+      || (kind === 'sessions' && targetMatches && Boolean(impact.action === 'suspend_account'
+        || impact.action === 'disable_account' || impact.action === 'reactivate_account'
+        || impact.action === 'revoke_session'))
+      || (kind === 'manageableSessions' && targetMatches && impact.action === 'revoke_session')
+    if (!matches) return undefined
+    if (phase === 'evict') {
+      if (requestKey) admin.requests.delete(requestKey)
+      return true
+    }
+    invalidate()
+    return refresh()
+  })
+  onScopeDispose(unregisterRead)
   const ready = import.meta.client && app.isHydrating && snapshot.value && admin.context.value
     ? Promise.resolve() : refresh()
   return {
@@ -94,6 +120,9 @@ export function useAdminUser(id: Input<string>) {
 }
 export function useAdminSessions(id: Input<string>, query: Input<PageQuery> = {}) {
   return useAdminRead('sessions', id, query)
+}
+export function useAdminManageableSessions(id: Input<string>, query: Input<PageQuery> = {}) {
+  return useAdminRead('manageableSessions', id, query)
 }
 export function useAdminAudit(query: Input<PageQuery & { target_user_id?: string }> = {}) {
   return useAdminRead('audit', '', query)
