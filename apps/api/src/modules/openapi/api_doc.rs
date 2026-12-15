@@ -25,6 +25,8 @@ use utoipa::{Modify, OpenApi};
     ),
     paths(
         crate::modules::rbac::admin_http::confirmation_handler,
+        crate::modules::rbac::admin_http::password_recovery_handler,
+        crate::modules::rbac::admin_http::email_verification_handler,
         crate::modules::rbac::admin_http::change_role_handler,
         crate::modules::rbac::admin_http::suspend_handler,
         crate::modules::rbac::admin_http::disable_handler,
@@ -112,6 +114,10 @@ use utoipa::{Modify, OpenApi};
             crate::modules::rbac::admin_http::ConfirmationResult,
             crate::modules::rbac::admin_http::OperationOutcome,
             crate::modules::rbac::admin_http::OperationResult,
+            crate::modules::rbac::admin_http::DispatchState,
+            crate::modules::rbac::admin_http::DurableAcceptance,
+            crate::modules::rbac::admin_http::EmailAcceptance,
+            crate::modules::rbac::admin_http::EmailAcceptanceResponse,
             crate::modules::rbac::admin_http::ConfirmationResponse,
             crate::modules::rbac::admin_http::OperationResponse,
             crate::modules::rbac::admin_http::AdminSessionAssurance,
@@ -325,6 +331,8 @@ mod tests {
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
             "POST /admin/confirmations",
+            "POST /admin/users/{user_id}/password-recovery",
+            "POST /admin/users/{user_id}/email-verification",
             "PATCH /admin/users/{user_id}/role",
             "POST /admin/users/{user_id}/suspend",
             "POST /admin/users/{user_id}/disable",

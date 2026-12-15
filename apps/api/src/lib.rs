@@ -361,3 +361,11 @@ mod administrative_trace_tests {
         assert!(contents.contains("/health?probe=public_marker"));
     }
 }
+
+/// Runs the bounded administrative mail processor owned by the application lifecycle
+pub async fn administrative_email_worker(
+    state: AppState,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    modules::rbac::email_worker::worker_loop(state, shutdown).await
+}

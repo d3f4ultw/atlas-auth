@@ -1150,8 +1150,6 @@ async fn future_administrative_routes_remain_absent() {
         "/admin/roles",
         "/admin/sessions",
         "/admin/confirm-access",
-        "/admin/users/11111111-1111-4111-8111-111111111111/password-recovery",
-        "/admin/users/11111111-1111-4111-8111-111111111111/email-verification",
     ] {
         for method in [Method::GET, Method::POST] {
             let mut request = Request::builder()
@@ -1172,6 +1170,50 @@ async fn future_administrative_routes_remain_absent() {
                 "unexpected route at {path}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn s04_administrative_mail_routes_require_bearer_and_private_responses() {
+    let config = AppConfig {
+        jwt_access_secret: JWT_SECRET.into(),
+        email_provider: "disabled".into(),
+        google_oauth_enabled: false,
+        turnstile_enabled: false,
+        ..AppConfig::default()
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .expect("unconnected fixture pool");
+    let state = AppState::new(
+        config,
+        pool,
+        None,
+        reqwest::Client::new(),
+        DynEmailSender::Disabled,
+    );
+    for suffix in ["password-recovery", "email-verification"] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/admin/users/11111111-1111-4111-8111-111111111111/{suffix}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:4321".parse::<SocketAddr>().unwrap()));
+        let response = build_app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            response.headers().get("www-authenticate").unwrap(),
+            "Bearer"
+        );
     }
 }
 

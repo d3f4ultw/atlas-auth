@@ -547,8 +547,22 @@ impl AppConfig {
             smtp_tls_mode: read_smtp_tls_mode()?,
             client_ip,
         };
+        config.validate_postgresql_only()?;
         config.validate_smtp_transport()?;
         Ok(config)
+    }
+
+    /// Rejects the unsupported Redis mode before any runtime connections start
+    pub fn validate_postgresql_only(&self) -> Result<(), ConfigError> {
+        if self.redis_enabled {
+            return Err(ConfigError::InvalidValue {
+                var: ENV_REDIS_ENABLED,
+                reason: "S04 requires PostgreSQL-only operation; set REDIS_ENABLED=false"
+                    .to_string(),
+            });
+        }
+
+        Ok(())
     }
 
     /// Enforces the environment, destination, and authentication restrictions
@@ -589,6 +603,7 @@ impl AppConfig {
 
     pub fn validate_production(&self) -> Result<(), ConfigError> {
         validate_app_env(&self.app_env)?;
+        self.validate_postgresql_only()?;
         self.validate_smtp_transport()?;
 
         validate_oidc_endpoint_overrides(self)?;
@@ -1560,6 +1575,32 @@ mod tests {
             config.redis_connect_timeout_ms,
             DEFAULT_REDIS_CONNECT_TIMEOUT_MS
         );
+    }
+
+    #[test]
+    fn postgresql_only_configuration_rejects_redis_enabled() {
+        let config = AppConfig {
+            redis_enabled: true,
+            ..AppConfig::default()
+        };
+
+        let Err(ConfigError::InvalidValue { var, reason }) = config.validate_postgresql_only()
+        else {
+            panic!("REDIS_ENABLED=true must be rejected by the PostgreSQL-only configuration");
+        };
+
+        assert_eq!(var, ENV_REDIS_ENABLED);
+        assert!(reason.contains("PostgreSQL-only"));
+    }
+
+    #[test]
+    fn postgresql_only_configuration_accepts_redis_disabled() {
+        let config = AppConfig {
+            redis_enabled: false,
+            ..AppConfig::default()
+        };
+
+        assert!(config.validate_postgresql_only().is_ok());
     }
 
     #[test]

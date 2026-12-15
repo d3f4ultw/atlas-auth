@@ -205,6 +205,8 @@ pub(crate) enum AuditAction {
     SessionsRevoked,
     AdministrativeRecoveryDispatched,
     EmailVerificationDispatched,
+    PasswordRecoveryRequested,
+    EmailVerificationRequested,
 }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -952,6 +954,14 @@ async fn admitted_read(state: AppState, read: AdministrativeRead) -> Result<Resp
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/context", get(context_handler))
+        .route(
+            "/admin/users/{user_id}/password-recovery",
+            post(password_recovery_handler),
+        )
+        .route(
+            "/admin/users/{user_id}/email-verification",
+            post(email_verification_handler),
+        )
         .route("/admin/confirmations", post(confirmation_handler))
         .route("/admin/users/{user_id}/role", patch(change_role_handler))
         .route("/admin/users/{user_id}/suspend", post(suspend_handler))
@@ -1669,6 +1679,33 @@ pub(crate) enum OperationOutcome {
 pub(crate) struct OperationResult {
     pub(crate) operation_id: Uuid,
     pub(crate) outcome: OperationOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_state: Option<DispatchState>,
+}
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DispatchState {
+    Pending,
+    Submitted,
+    Failed,
+    DispatchUnknown,
+    Cancelled,
+}
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DurableAcceptance {
+    Durable,
+}
+#[derive(Serialize, ToSchema)]
+pub(crate) struct EmailAcceptance {
+    operation_id: Uuid,
+    acceptance: DurableAcceptance,
+    dispatch_state: DispatchState,
+}
+#[derive(ToSchema)]
+pub(crate) struct EmailAcceptanceResponse {
+    status: AdminSuccessStatus,
+    data: EmailAcceptance,
 }
 #[derive(ToSchema)]
 pub(crate) struct ConfirmationResponse {
@@ -1702,6 +1739,11 @@ fn mutation_error(
         E::ProofExpired => AdminError::ProofExpired,
         E::OperationConflict => AdminError::OperationConflict,
         E::OutcomeUnknown => AdminError::OutcomeUnknown(operation_id),
+        E::App(
+            AppError::ResendCooldown
+            | AppError::AccountResendLimitReached
+            | AppError::ResendLimitReached,
+        ) => AdminError::RateLimited,
         E::App(AppError::RateLimited) => AdminError::RateLimited,
         E::App(AppError::Authentication(_)) => AdminError::SessionRevoked,
         E::App(AppError::Unavailable(_)) => AdminError::ServiceUnavailable,
@@ -1901,17 +1943,18 @@ pub(crate) async fn confirmation_handler(
             UnsupportedEmptyAction::SuspendAccount => Op::SuspendAccount,
             UnsupportedEmptyAction::DisableAccount => Op::DisableAccount,
             UnsupportedEmptyAction::ReactivateAccount => Op::ReactivateAccount,
-            UnsupportedEmptyAction::SendPasswordRecoveryEmail
-            | UnsupportedEmptyAction::ResendEmailVerification => {
-                let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
-                return if authority.status().is_success() {
-                    Err(AdminError::OperationUnavailable)
-                } else {
-                    Ok(authority)
-                };
-            }
+            UnsupportedEmptyAction::SendPasswordRecoveryEmail => Op::SendPasswordRecoveryEmail,
+            UnsupportedEmptyAction::ResendEmailVerification => Op::ResendEmailVerification,
         },
     };
+    if !operation.configured_available(&state) {
+        let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
+        return if authority.status().is_success() {
+            Err(AdminError::OperationUnavailable)
+        } else {
+            Ok(authority)
+        };
+    }
     let task_state = state.clone();
     let task_token = token.clone();
     admitted_mutation(
@@ -2012,6 +2055,7 @@ pub(crate) async fn change_role_handler(
                 Ok(ApiResponse::ok(OperationResult {
                     operation_id,
                     outcome: OperationOutcome::Committed,
+                    dispatch_state: None,
                 })
                 .into_response())
             })
@@ -2036,6 +2080,11 @@ async fn execute_s03_http(
         return Err(AdminError::InvalidRequest);
     }
     let expected = input.expected_target.trusted_comparison()?;
+    let is_email = matches!(
+        operation,
+        super::operation::SensitiveOperation::SendPasswordRecoveryEmail
+            | super::operation::SensitiveOperation::ResendEmailVerification
+    );
     let operation_id = input.operation_id;
     let task_state = state.clone();
     let task_token = token.clone();
@@ -2048,28 +2097,56 @@ async fn execute_s03_http(
         identity_checked,
         move |connection| {
             Box::pin(async move {
-                super::transaction::execute_s03(
-                    &task_state,
-                    connection,
-                    &task_token,
-                    target,
-                    operation,
-                    &expected,
-                    input.proof.proof_id,
-                    &input.proof.proof_secret,
-                    operation_id,
-                    &task_identity,
-                )
-                .await
-                .map_err(|e| {
+                let result = if is_email {
+                    super::transaction::execute_email(
+                        &task_state,
+                        connection,
+                        &task_token,
+                        target,
+                        operation,
+                        &expected,
+                        input.proof.proof_id,
+                        &input.proof.proof_secret,
+                        operation_id,
+                        &task_identity,
+                    )
+                    .await
+                } else {
+                    super::transaction::execute_s03(
+                        &task_state,
+                        connection,
+                        &task_token,
+                        target,
+                        operation,
+                        &expected,
+                        input.proof.proof_id,
+                        &input.proof.proof_secret,
+                        operation_id,
+                        &task_identity,
+                    )
+                    .await
+                };
+                result.map_err(|e| {
                     mutation_error(
                         e,
                         reconciliation_reference(Some(operation_id), &task_identity),
                     )
                 })?;
+                if is_email {
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        ApiResponse::ok(EmailAcceptance {
+                            operation_id,
+                            acceptance: DurableAcceptance::Durable,
+                            dispatch_state: DispatchState::Pending,
+                        }),
+                    )
+                        .into_response());
+                }
                 Ok(ApiResponse::ok(OperationResult {
                     operation_id,
                     outcome: OperationOutcome::Committed,
+                    dispatch_state: None,
                 })
                 .into_response())
             })
@@ -2149,7 +2226,7 @@ pub(crate) async fn revoke_managed_session_handler(
 }
 
 #[utoipa::path(get, path = "/admin/operations/{operation_id}", tag = "admin", security(("bearer_auth" = [])), params(("operation_id" = Uuid, Path, description = "C06 proof UUID identifying the confirmed intention")),
-    responses((status = 200, description = "Only an own exact-session successful role audit is committed; absent/foreign unknown does not mean failed or not executed", body = OperationResponse),
+    responses((status = 200, description = "Only exact actor/session proof-bound effect, successful acceptance audit and matching durable mail intent establish committed mail acceptance. Optional dispatch_state is pending, submitted, failed, dispatch_unknown or cancelled; internal dispatching/retry states map to pending. Submitted means provider acknowledgement, not recipient delivery. Foreign/absent/insufficient evidence returns unknown without dispatch_state; unknown never confirms failure and must not trigger automatic replay", body = OperationResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
     (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
@@ -2167,4 +2244,42 @@ pub(crate) async fn operation_handler(
         return Err(AdminError::InvalidRequest);
     }
     admitted_read(state, AdministrativeRead::Operation(token, id)).await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/password-recovery", tag="admin", security(("bearer_auth"=[])), params(("user_id"=Uuid,Path,description="Non-nil target UUID")), request_body=MutationInput,
+responses((status=202,description="Durable administrative acceptance; pending dispatch is not provider submission or recipient delivery; operation_id equals proof_id",body=EmailAcceptanceResponse),
+(status=400,description="ADMIN_INVALID_REQUEST",body=AdminErrorResponse),(status=401,description="AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED",headers(("WWW-Authenticate"=String,description="Bearer challenge")),body=AdminErrorResponse),
+(status=403,description="ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_PROOF_INVALID",body=AdminErrorResponse),(status=404,description="ADMIN_TARGET_NOT_FOUND",body=AdminErrorResponse),(status=409,description="ADMIN_STATE_CONFLICT, ADMIN_PROOF_CONSUMED, ADMIN_OPERATION_CONFLICT",body=AdminErrorResponse),(status=410,description="ADMIN_PROOF_EXPIRED",body=AdminErrorResponse),(status=422,description="ADMIN_TARGET_INELIGIBLE",body=AdminErrorResponse),(status=429,description="ADMIN_RATE_LIMITED",body=AdminErrorResponse),(status=500,description="ADMIN_INTERNAL_ERROR",body=AdminErrorResponse),(status=503,description="ADMIN_OPERATION_UNAVAILABLE, ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN",body=AdminErrorResponse))) ]
+pub(crate) async fn password_recovery_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw)?,
+        super::operation::SensitiveOperation::SendPasswordRecoveryEmail,
+        request,
+    )
+    .await
+}
+
+#[utoipa::path(post, path = "/admin/users/{user_id}/email-verification", tag="admin", security(("bearer_auth"=[])), params(("user_id"=Uuid,Path,description="Non-nil target UUID")), request_body=MutationInput,
+responses((status=202,description="Durable administrative acceptance; pending dispatch is not provider submission or recipient delivery; operation_id equals proof_id",body=EmailAcceptanceResponse),
+(status=400,description="ADMIN_INVALID_REQUEST",body=AdminErrorResponse),(status=401,description="AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED",headers(("WWW-Authenticate"=String,description="Bearer challenge")),body=AdminErrorResponse),
+(status=403,description="ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_PROOF_INVALID",body=AdminErrorResponse),(status=404,description="ADMIN_TARGET_NOT_FOUND",body=AdminErrorResponse),(status=409,description="ADMIN_STATE_CONFLICT, ADMIN_PROOF_CONSUMED, ADMIN_OPERATION_CONFLICT",body=AdminErrorResponse),(status=410,description="ADMIN_PROOF_EXPIRED",body=AdminErrorResponse),(status=422,description="ADMIN_TARGET_INELIGIBLE",body=AdminErrorResponse),(status=429,description="ADMIN_RATE_LIMITED",body=AdminErrorResponse),(status=500,description="ADMIN_INTERNAL_ERROR",body=AdminErrorResponse),(status=503,description="ADMIN_OPERATION_UNAVAILABLE, ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN",body=AdminErrorResponse))) ]
+pub(crate) async fn email_verification_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    execute_s03_http(
+        state,
+        target_uuid(&raw)?,
+        super::operation::SensitiveOperation::ResendEmailVerification,
+        request,
+    )
+    .await
 }

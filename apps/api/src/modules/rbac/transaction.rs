@@ -1,3 +1,7 @@
+#[path = "email_effect.rs"]
+mod email_effect;
+pub(crate) use email_effect::execute_email;
+
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -501,6 +505,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let live = super::operation::authenticated_claims(state, access_token).map_err(
@@ -518,6 +523,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -532,6 +538,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let transaction = pool.begin().await?;
@@ -544,6 +551,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -558,6 +566,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         let claims = super::operation::authenticated_claims(state, access_token).map_err(
@@ -576,6 +585,7 @@ impl<'pool> GuardedTransaction<'pool> {
             proof_id,
             proof_secret,
             expected,
+            proof_consumption_available,
             identity_checked,
         )
         .await
@@ -590,6 +600,7 @@ impl<'pool> GuardedTransaction<'pool> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<Self> {
         if proof_id.is_nil() || proof_secret.len() != tokens::RAW_REFRESH_TOKEN_LEN {
@@ -658,6 +669,9 @@ impl<'pool> GuardedTransaction<'pool> {
             if let Some(identity_checked) = identity_checked {
                 identity_checked.store(true, Ordering::Release);
             }
+            if !proof_consumption_available {
+                return Err(AppError::Unavailable("administrative email unavailable".into()).into());
+            }
             let consumed = sqlx::query_scalar::<_, Uuid>(
                 "UPDATE public.administrative_action_proofs SET consumed_at = clock_timestamp() \
              WHERE id = $1 AND consumed_at IS NULL \
@@ -721,6 +735,10 @@ mod sealed {
 trait GuardedEffect: sealed::Sealed {
     fn operation(&self) -> SensitiveOperation;
 
+    fn proof_consumption_available(&self) -> bool {
+        true
+    }
+
     fn expected_target(&self) -> Option<&ExpectedTarget> {
         None
     }
@@ -742,6 +760,9 @@ trait GuardedEffect: sealed::Sealed {
 }
 
 enum RequiredAudit {
+    Email {
+        recovery: bool,
+    },
     S03 {
         action: &'static str,
         before_status: Option<String>,
@@ -768,6 +789,9 @@ async fn append_required_audit(
     audit: RequiredAudit,
 ) -> GuardedResult<Uuid> {
     match audit {
+        RequiredAudit::Email { recovery } => crate::modules::administrative_audit::repository::insert_guarded_email_raw(&mut guard.transaction, guard.actor_id, guard.actor_session_id, guard.target_id, guard.scope.actor_role, guard.proof_id, recovery).await.map_err(|error| {
+            if error.as_database_error().is_some_and(|db| db.code().as_deref()==Some("23505") && db.constraint()==Some("administrative_audit_events_pkey")) { GuardedError::OperationConflict } else { GuardedError::Database(error) }
+        }),
         RequiredAudit::S03 { action, before_status, after_status, target_session_id } => {
             use crate::modules::administrative_audit::repository::{AdministrativeAction, GuardedAccountSessionAudit, insert_guarded_account_session_raw};
             let action = match action {
@@ -889,6 +913,7 @@ impl<'a> GuardedPrincipal<'a> {
         proof_id: Uuid,
         proof_secret: &str,
         expected: Option<&ExpectedTarget>,
+        proof_consumption_available: bool,
         identity_checked: Option<&AtomicBool>,
     ) -> GuardedResult<GuardedTransaction<'_>> {
         match self {
@@ -906,6 +931,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -922,6 +948,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -941,6 +968,7 @@ impl<'a> GuardedPrincipal<'a> {
                     proof_id,
                     proof_secret,
                     expected,
+                    proof_consumption_available,
                     identity_checked,
                 )
                 .await
@@ -994,6 +1022,7 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
                 proof_id,
                 proof_secret,
                 effect.expected_target(),
+                effect.proof_consumption_available(),
                 effect.identity_marker(),
             )
             .await;
@@ -1338,6 +1367,7 @@ pub(crate) async fn consume_proof_only_for_test(
         proof_id,
         proof_secret,
         None,
+        true,
         None,
     )
     .await

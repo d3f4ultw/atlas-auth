@@ -6,6 +6,17 @@ use super::policy::{
     TargetAction,
 };
 
+pub(super) const ADMIN_RECOVERY_SEND_DEADLINE_SECONDS: u64 = 30;
+pub(super) const ADMIN_RECOVERY_RECIPIENT_USE_INTERVAL_SECONDS: u64 = 120;
+pub(super) const ADMIN_RECOVERY_MINIMUM_TOKEN_REMAINING_SECONDS: u64 =
+    ADMIN_RECOVERY_SEND_DEADLINE_SECONDS + ADMIN_RECOVERY_RECIPIENT_USE_INTERVAL_SECONDS;
+pub(super) const ADMIN_RECOVERY_MINIMUM_TOKEN_TTL_MINUTES: i64 =
+    (ADMIN_RECOVERY_MINIMUM_TOKEN_REMAINING_SECONDS / 60 + 1) as i64;
+
+const fn administrative_recovery_ttl_available(ttl_minutes: i64) -> bool {
+    ttl_minutes >= ADMIN_RECOVERY_MINIMUM_TOKEN_TTL_MINUTES
+}
+
 pub(crate) struct ExpectedTarget {
     pub(crate) assigned_role: AssignedRole,
     pub(crate) status: String,
@@ -57,10 +68,23 @@ pub(crate) enum SensitiveOperation {
 
 impl SensitiveOperation {
     pub(crate) const fn production_available(self) -> bool {
-        !matches!(
-            self,
-            Self::SendPasswordRecoveryEmail | Self::ResendEmailVerification
-        )
+        true
+    }
+
+    pub(crate) fn configured_available(self, state: &crate::AppState) -> bool {
+        self.production_available()
+            && match self {
+                Self::SendPasswordRecoveryEmail => {
+                    state.email_sender.administrative_delivery_available()
+                        && administrative_recovery_ttl_available(
+                            state.config.password_reset_token_ttl_minutes,
+                        )
+                }
+                Self::ResendEmailVerification => {
+                    state.email_sender.administrative_delivery_available()
+                }
+                _ => true,
+            }
     }
 
     pub(crate) const fn action_tag(self) -> &'static str {
@@ -175,6 +199,17 @@ pub(crate) fn target_state_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrative_recovery_ttl_boundary_matches_worker_send_and_use_budget() {
+        assert_eq!(ADMIN_RECOVERY_SEND_DEADLINE_SECONDS, 30);
+        assert_eq!(ADMIN_RECOVERY_RECIPIENT_USE_INTERVAL_SECONDS, 120);
+        assert_eq!(ADMIN_RECOVERY_MINIMUM_TOKEN_REMAINING_SECONDS, 150);
+        assert_eq!(ADMIN_RECOVERY_MINIMUM_TOKEN_TTL_MINUTES, 3);
+        assert!(!administrative_recovery_ttl_available(2));
+        assert!(administrative_recovery_ttl_available(3));
+        assert!(administrative_recovery_ttl_available(15));
+    }
 
     #[test]
     fn operation_digest_distinguishes_action_session_and_both_roles() {
