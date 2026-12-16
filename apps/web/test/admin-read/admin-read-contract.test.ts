@@ -140,6 +140,18 @@ test('session validator rejects unexpected identifying data and malformed paging
   assert.equal(adminReadChecks.sessions(invalidTimestamp), false)
 })
 
+test('C04 does not admit management selectors, inferred states, or estimated totals', () => {
+  const page = sessionsPayload()
+  const [session] = page.items
+  assert.equal(adminReadChecks.sessions({ ...page, has_more: true }), true)
+  assert.equal(adminReadChecks.sessions({ ...page, total: 20 }), false)
+  assert.equal(adminReadChecks.sessions({ ...page, items: [{ ...session, state: 'expired' }] }), false)
+  assert.equal(adminReadChecks.sessions({
+    ...page,
+    items: [{ ...session, management_id: '00000000-0000-4000-8000-000000000001' }],
+  }), false)
+})
+
 test('audit validator rejects unallowlisted nested identity fields and unsupported events', () => {
   assert.equal(adminReadChecks.audit(auditPayload()), true)
 
@@ -155,4 +167,29 @@ test('audit validator rejects unallowlisted nested identity fields and unsupport
   assert.equal(adminReadChecks.audit(auditWithSelector), false)
   assert.equal(adminReadChecks.audit(unsupportedAction), false)
   assert.equal(adminReadChecks.audit(invalidActorId), false)
+})
+
+test('C05 preserves null current identities and historical role snapshots on bounded pages', () => {
+  const page = auditPayload()
+  const event = page.items[0]!
+  const history = {
+    ...page,
+    limit: 20,
+    offset: 20,
+    has_more: true,
+    items: [{
+      ...event,
+      actor_kind: 'private_provisioner',
+      actor_user_id: null,
+      actor_current_identity: null,
+      actor_effective_role_at_event: null,
+      target_current_identity: null,
+      action: 'owner_provisioned',
+      reason: 'owner_provisioning',
+      after_role: 'owner',
+    }],
+  }
+  assert.equal(adminReadChecks.audit(history), true)
+  assert.equal(adminReadChecks.audit({ ...history, total: 42 }), false)
+  assert.equal(adminReadChecks.audit({ ...history, offset: 100001 }), false)
 })

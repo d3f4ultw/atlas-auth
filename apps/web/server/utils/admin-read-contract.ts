@@ -1,3 +1,7 @@
+import { isAdminUuid } from '../../utils/admin-id'
+
+export { isAdminUuid }
+
 // Reject unexpected keys at every depth so newly added Rust fields cannot silently become public
 type Check = (value: unknown) => boolean
 const exact = (fields: Record<string, Check>): Check => (value) =>
@@ -20,11 +24,6 @@ const timestamp: Check = value => typeof value === 'string'
   && Number.isFinite(Date.parse(value))
   // Date.parse normalizes invalid calendar dates and midnight overflow
   && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19)
-export function isAdminUuid(value: unknown): value is string {
-  return typeof value === 'string' && value !== '00000000-0000-0000-0000-000000000000'
-    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-}
-
 const assigned = choice('user', 'admin', 'support')
 const snapshot = nullable(choice('user', 'admin', 'support', 'owner'))
 const status = choice('active', 'pending_verification', 'disabled', 'locked', 'suspended')

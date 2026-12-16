@@ -187,6 +187,27 @@ afterEach(() => {
   activeApp = undefined
 })
 
+test('users requests carry server pagination and search and preserve the returned scope total', async () => {
+  const harness = createHarness()
+  const query = ref({ limit: 20, offset: 0, search: 'Synthetic_%' })
+  const resource = harness.mountUsers(query)
+  assert.deepEqual(harness.calls[0]?.query, query.value)
+  harness.calls[0]?.deferred.resolve({ ...usersPayload('first@example.test'), limit: 20, total: 21 })
+  await resource.ready
+  assert.equal(resource.data.value?.total, 21)
+
+  query.value = { ...query.value, offset: 20 }
+  assert.equal(resource.pending.value, true)
+  const pendingData = resource.data.value
+  assert.equal(pendingData, null)
+  assert.deepEqual(harness.calls[1]?.query, query.value)
+  harness.calls[1]?.deferred.resolve({ ...usersPayload('last@example.test'), limit: 20, offset: 20, total: 21 })
+  await settle()
+  assert.equal(resource.data.value?.offset, 20)
+  assert.equal(resource.data.value?.total, 21)
+  assert.equal(resource.data.value?.items[0]?.email, 'last@example.test')
+})
+
 test('the current query stays pending when an older success arrives and only publishes the new result', async () => {
   const harness = createHarness()
   const query = ref({ search: 'older' })
