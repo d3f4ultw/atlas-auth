@@ -1,4 +1,4 @@
-import { createAdminOperationReconciliation } from '~/utils/admin-operation-reconciliation'
+import { createAdminOperationReconciliation, isAdminSessionContinuity } from '~/utils/admin-operation-reconciliation'
 
 export default defineNuxtPlugin((app) => {
   const { status, data } = useAuth()
@@ -24,27 +24,31 @@ export default defineNuxtPlugin((app) => {
   })
 
   app.hook('app:mounted', () => {
-    operations.restore()
     let actor: string | undefined
     let continuity: string | undefined
     watch(
       () => [status.value, data.value?.user?.id, data.value?.adminSessionContinuity, app.$admin.context.value?.actor_user_id] as const,
-      ([authStatus, identity, sessionContinuity, admitted]) => {
+      ([authStatus, identity, observedContinuity, admitted]) => {
         if (authStatus === 'unauthenticated') {
           operations.clearSession()
           actor = undefined
           continuity = undefined
         } else if (authStatus === 'authenticated' && identity) {
-          const replaced = (actor && identity !== actor)
+          const sessionContinuity = isAdminSessionContinuity(observedContinuity) ? observedContinuity : undefined
+          const actorChanged = actor !== undefined && identity !== actor
+          const replaced = actorChanged
             || (continuity && sessionContinuity && continuity !== sessionContinuity)
+          actor = identity
+          continuity = sessionContinuity ?? (replaced ? undefined : continuity)
+          if (actorChanged) operations.clearSession()
+          operations.setSessionContinuity(sessionContinuity)
           if (replaced) {
-            operations.clearSession()
-            continuity = undefined
-          } else if (admitted === identity) {
+            void app.$admin.revalidateSession(identity)
+          } else if (sessionContinuity && admitted === identity) {
             void operations.reconcile()
           }
-          actor = identity
-          continuity = sessionContinuity ?? continuity
+        } else {
+          operations.setSessionContinuity(undefined)
         }
       },
       { immediate: true, flush: 'sync' },

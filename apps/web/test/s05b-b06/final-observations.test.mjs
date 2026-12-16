@@ -85,7 +85,7 @@ async function openProbe(label, targetId, unrelatedId) {
   return { context, page }
 }
 
-async function submitAndLose(page, dropFile) {
+async function submitAndLose({ context, page }, dropFile) {
   await page.locator('#password').fill(fixture('owner').password)
   await page.locator('#totp').fill(totp(fixture('owner').totpSecret))
   writeFileSync(dropFile, 'drop-after-commit\n', { flag: 'wx', mode: 0o600 })
@@ -94,8 +94,14 @@ async function submitAndLose(page, dropFile) {
   assert.equal((await output(page, '#target-user'))?.assigned_role, 'user', 'cached target remains unchanged while outcome is unknown')
   const id = await page.locator('#pending').getAttribute('data-operation-id')
   assert.match(id ?? '', /^[0-9a-f-]{36}$/i)
-  assert.deepEqual(await operationStorage(page), { 'admin-pending-operation': id }, 'session storage should contain only this tab operation UUID')
-  return id
+  const response = await context.request.get(`${origin}/api/auth/session`)
+  assert.equal(response.status(), 200)
+  const { adminSessionContinuity: continuity } = await response.json()
+  assert.match(continuity ?? '', /^[A-Za-z0-9_-]{43}$/)
+  const record = JSON.stringify({ operation_id: id, session_continuity: continuity })
+  assert.deepEqual(await operationStorage(page), { 'admin-pending-operation': record },
+    'session storage should contain only this tab operation UUID and its opaque continuity')
+  return { id, record }
 }
 
 before(async () => {
@@ -141,9 +147,9 @@ test('independent tabs retain one pending operation each and reconcile exact-ses
     const unrelatedBeforeB = await output(b.page, '#unrelated-user')
     assert.deepEqual(unrelatedBeforeA, unrelatedBeforeB)
 
-    const idA = await submitAndLose(a.page, dropFile)
+    const { id: idA } = await submitAndLose(a, dropFile)
     // A separate marker consumes exactly the next committed PATCH response.
-    const idB = await submitAndLose(b.page, dropFile)
+    const { id: idB, record: recordB } = await submitAndLose(b, dropFile)
     assert.notEqual(idA, idB, 'each tab must retain its own operation ID')
     assert.equal(await a.page.locator('#pending').getAttribute('data-operation-id'), idA)
     assert.equal(await b.page.locator('#pending').getAttribute('data-operation-id'), idB)
@@ -167,7 +173,7 @@ test('independent tabs retain one pending operation each and reconcile exact-ses
 
     await a.page.locator('#reconcile').click()
     await waitFor(async () => (await output(a.page, '#last-status'))?.outcome === 'committed')
-    assert.deepEqual(await operationStorage(b.page), { 'admin-pending-operation': idB }, 'resolving A must preserve B')
+    assert.deepEqual(await operationStorage(b.page), { 'admin-pending-operation': recordB }, 'resolving A must preserve B')
     await b.page.locator('#reconcile').click()
     await waitFor(async () => (await output(b.page, '#last-status'))?.outcome === 'committed')
     assert.deepEqual(await output(a.page, '#last-status'), { operation_id: idA, outcome: 'committed' })
