@@ -4030,6 +4030,61 @@ async fn s02_proof_state(pool: &PgPool, proof: &Value) -> (bool, bool) {
 }
 
 #[tokio::test]
+async fn h13_effect_admission_rejection_is_distinct_from_generic_unavailability() {
+    // The one-slot pool gives administrative requests zero permits without opening a connection
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+    let app = s02_app(&pool);
+    let token = encode_access_token(JWT_SECRET, Uuid::new_v4(), Uuid::new_v4(), 60).unwrap();
+    let target = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let proof = serde_json::json!({"proof_id": operation, "proof_secret": "synthetic-proof"});
+
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/admin/users/{target}/role"),
+            s02_mutation(target, "user", "support", &proof, operation),
+        ),
+        (
+            "POST",
+            format!("/admin/users/{target}/suspend"),
+            serde_json::json!({"operation_id": operation, "expected_target": s02_expected(target, "user"), "proof": proof}),
+        ),
+    ] {
+        let (status, body) = s02_request(&app, method, &path, &token, Some(body)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            serde_json::json!({"status":"error", "error":{
+                "code":"ADMIN_OPERATION_UNAVAILABLE", "message":"Administrative operation unavailable"
+            }})
+        );
+    }
+
+    let (status, body) = s02_request(
+        &app,
+        "POST",
+        "/admin/confirmations",
+        &token,
+        Some(s02_confirmation(target, "user", "support", "123456")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "ADMIN_SERVICE_UNAVAILABLE");
+    assert_admission_unavailable(
+        request(
+            &app,
+            &format!("/admin/operations/{operation}"),
+            Some(&token),
+        )
+        .await,
+    );
+    assert_eq!(pool.size(), 0);
+}
+
+#[tokio::test]
 #[ignore = "requires explicitly authorized isolated PostgreSQL identities and database"]
 async fn s02_http_confirmation_roles_proof_and_status() {
     let pools = auth_closure::try_pools(8)

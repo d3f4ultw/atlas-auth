@@ -2013,11 +2013,16 @@ where
     if claims.sub.is_nil() || claims.sid.is_nil() {
         return Err(AdminError::AuthRequired);
     }
+    // Only effect requests that stop before the operation starts can use this rejection
+    let rejected_before_execution = move || match operation_id {
+        Some(_) => AdminError::OperationUnavailable,
+        None => AdminError::ServiceUnavailable,
+    };
     let permit = state
         .administrative_read_admission
         .clone()
         .try_acquire_owned()
-        .map_err(|_| AdminError::ServiceUnavailable)?;
+        .map_err(|_| rejected_before_execution())?;
     let connection = AdministrativeConnection(std::sync::Arc::new(tokio::sync::Mutex::new(None)));
     let mut recovery = AdministrativeReadRecovery::new(
         connection.clone(),
@@ -2037,13 +2042,13 @@ where
                 Ok(Ok(connection)) => connection,
                 Ok(Err(_)) | Err(_) => {
                     recovery.release();
-                    let _ = reply.send(Err(AdminError::ServiceUnavailable));
+                    let _ = reply.send(Err(rejected_before_execution()));
                     return;
                 }
             };
         if !recovery.store_acquired_connection(acquired) {
             recovery.close_owned().await;
-            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            let _ = reply.send(Err(rejected_before_execution()));
             return;
         }
         if reply.is_closed() {
@@ -2054,7 +2059,7 @@ where
         let Some(database) = lease.as_mut() else {
             drop(lease);
             recovery.release();
-            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            let _ = reply.send(Err(rejected_before_execution()));
             return;
         };
         let synchronized = matches!(
@@ -2064,7 +2069,7 @@ where
         if !synchronized {
             drop(lease);
             recovery.close_owned().await;
-            let _ = reply.send(Err(AdminError::ServiceUnavailable));
+            let _ = reply.send(Err(rejected_before_execution()));
             return;
         }
         let result =
@@ -2183,7 +2188,7 @@ pub(crate) async fn confirmation_handler(
     (status = 422, description = "ADMIN_TARGET_INELIGIBLE", body = AdminErrorResponse),
     (status = 429, description = "ADMIN_RATE_LIMITED", body = AdminErrorResponse),
     (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
-    (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN: reconcile operation_id without automatic replay", body = AdminErrorResponse))) ]
+    (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE: rejected before execution; ADMIN_SERVICE_UNAVAILABLE or ADMIN_OUTCOME_UNKNOWN: reconcile operation_id without automatic replay", body = AdminErrorResponse))) ]
 pub(crate) async fn change_role_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
@@ -2340,7 +2345,7 @@ async fn execute_s03_http(
 }
 
 #[utoipa::path(post, path = "/admin/users/{user_id}/suspend", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
-    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE: rejected before execution; ADMIN_SERVICE_UNAVAILABLE or ADMIN_OUTCOME_UNKNOWN: reconcile without automatic replay", body = AdminErrorResponse)))]
 pub(crate) async fn suspend_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
@@ -2357,7 +2362,7 @@ pub(crate) async fn suspend_handler(
 }
 
 #[utoipa::path(post, path = "/admin/users/{user_id}/disable", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
-    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE: rejected before execution; ADMIN_SERVICE_UNAVAILABLE or ADMIN_OUTCOME_UNKNOWN: reconcile without automatic replay", body = AdminErrorResponse)))]
 pub(crate) async fn disable_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
@@ -2374,7 +2379,7 @@ pub(crate) async fn disable_handler(
 }
 
 #[utoipa::path(post, path = "/admin/users/{user_id}/reactivate", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path)), request_body = MutationInput,
-    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+    responses((status = 200, description = "Effect, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE: rejected before execution; ADMIN_SERVICE_UNAVAILABLE or ADMIN_OUTCOME_UNKNOWN: reconcile without automatic replay", body = AdminErrorResponse)))]
 pub(crate) async fn reactivate_handler(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
@@ -2391,7 +2396,7 @@ pub(crate) async fn reactivate_handler(
 }
 
 #[utoipa::path(post, path = "/admin/users/{user_id}/sessions/{management_id}/revoke", tag = "admin", security(("bearer_auth" = [])), params(("user_id" = Uuid, Path), ("management_id" = Uuid, Path)), request_body = MutationInput,
-    responses((status = 200, description = "Selected session, refresh tokens, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "Unavailable or outcome unknown", body = AdminErrorResponse)))]
+    responses((status = 200, description = "Selected session, refresh tokens, proof and audit committed atomically", body = OperationResponse), (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse), (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED or SESSION_REVOKED", headers(("WWW-Authenticate" = String, description = "Bearer authentication challenge")), body = AdminErrorResponse), (status = 403, description = "Forbidden or invalid proof", body = AdminErrorResponse), (status = 404, description = "Target unavailable", body = AdminErrorResponse), (status = 409, description = "State or operation conflict", body = AdminErrorResponse), (status = 410, description = "Proof expired", body = AdminErrorResponse), (status = 422, description = "Target ineligible", body = AdminErrorResponse), (status = 429, description = "Rate limited", body = AdminErrorResponse), (status = 500, description = "Internal error", body = AdminErrorResponse), (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE: rejected before execution; ADMIN_SERVICE_UNAVAILABLE or ADMIN_OUTCOME_UNKNOWN: reconcile without automatic replay", body = AdminErrorResponse)))]
 pub(crate) async fn revoke_managed_session_handler(
     State(state): State<AppState>,
     path: Result<Path<(String, String)>, PathRejection>,

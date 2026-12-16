@@ -105,6 +105,7 @@ test('confirmed confirmation-stage unavailability clears the pending ID while un
   for (const uncertain of [
     { code: 'ADMIN_OUTCOME_UNKNOWN', status: 503 },
     { code: 'ADMIN_SERVICE_UNAVAILABLE', status: 503 },
+    { code: 'ADMIN_OPERATION_UNAVAILABLE', status: 500 },
     { code: 'ADMIN_OPERATION_CONFLICT', status: 409 },
     { code: 'ADMIN_PROOF_CONSUMED', status: 409 },
     { code: 'ADMIN_CONFIRMATION_UNAVAILABLE', status: 500 },
@@ -121,6 +122,30 @@ test('confirmed confirmation-stage unavailability clears the pending ID while un
     assert.deepEqual(reads, [operationId, operationId, operationId])
     assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
   }
+})
+
+test('typed execution-stage unavailability releases pending before a distinct manual submission', async () => {
+  const { operations, persisted, reads, invalidated } = fixture(async () => unknown)
+  const failure = { code: 'ADMIN_OPERATION_UNAVAILABLE', status: 503 }
+  let submissions = 0
+  await assert.rejects(operations.submit(operationId, impact, async () => {
+    submissions++
+    throw failure
+  }), error => error === failure)
+  assert.equal(submissions, 1)
+  assert.equal(persisted.size, 0)
+  assert.equal(operations.pending.value, null)
+  assert.deepEqual(reads, [])
+  assert.deepEqual(invalidated, [])
+
+  const nextOperationId = '00000000-0000-4000-8000-000000000009'
+  assert.deepEqual(await operations.submit(nextOperationId, impact, async () => {
+    submissions++
+    return { operation_id: nextOperationId, outcome: 'committed' }
+  }), { operation_id: nextOperationId, outcome: 'committed' })
+  assert.equal(submissions, 2)
+  assert.equal(persisted.size, 0)
+  assert.deepEqual(invalidated, [impact])
 })
 
 test('acknowledged receipt invalidates only its impact and authenticated mail dispatch is independent', async () => {
