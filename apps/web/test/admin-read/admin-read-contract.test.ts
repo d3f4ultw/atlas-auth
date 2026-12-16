@@ -122,6 +122,10 @@ test('user list and detail validators enforce exact account fields and bounded p
 test('session validator rejects unexpected identifying data and malformed paging or timestamps', () => {
   assert.equal(adminReadChecks.sessions(sessionsPayload()), true)
 
+  const revokedSession = sessionsPayload()
+  revokedSession.items[0]!.state = 'revoked'
+  assert.equal(adminReadChecks.sessions(revokedSession), true)
+
   const sessionWithAddress = sessionsPayload()
   const sessionWithAddressItem = sessionWithAddress.items[0] as Record<string, unknown>
   sessionWithAddressItem.ip_address = '192.0.2.4'

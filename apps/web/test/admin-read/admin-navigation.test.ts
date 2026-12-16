@@ -10,10 +10,15 @@ const compiled = ts.transpileModule(browserSource, {
 }).outputText
 const context = {
   actor_user_id: '00000000-0000-4000-8000-000000000001',
+  assigned_role: 'admin',
+  effective_role: 'admin',
+  account_eligible: true,
+  session_assurance: 'local_password_totp_current_epoch',
   capabilities: ['access_administrative_panel'],
+  available_operations: [],
 }
 
-function harness(hydrating = false) {
+function harness(hydrating = false, destinations?: string[]) {
   const route = { path: '/admin/current', meta: { middleware: 'admin' } }
   const listeners = new Map<string, () => unknown>()
   const document = {
@@ -25,19 +30,26 @@ function harness(hydrating = false) {
     runWithContext: (callback: () => unknown) => callback(),
     hook: (name: string, listener: () => unknown) => listeners.set(name, listener),
   }
-  const requests: { signal: AbortSignal, complete: () => void }[] = []
+  const requests: { kind: string, signal: AbortSignal, complete: (value?: unknown) => void }[] = []
   let sessionLosses = 0
+  let clearedState = 0
+  let reloads = 0
   const exports: { default?: (app: unknown) => { provide: { admin: {
-      authorize: (path: string) => Promise<number>
+      authorize: (path: string, expectedActor?: string) => Promise<number>
+      revalidateSession: (expectedActor: string) => Promise<void>
       context: { value: unknown }
       admittedRoute: { value: string | null }
+      invalidateOperation: (impact?: { action: 'suspend_account', targetId: string }) => Promise<void>
+      registerRead: (callback: (impact: { action: string, targetId: string } | undefined, phase: 'evict' | 'refresh') => unknown) => () => void
     } } } } = {}
   const bindings = {
     exports,
-    require: () => ({
-      createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
-        new Promise(resolve => requests.push({ signal, complete: () => resolve(context) })),
-    }),
+    require: (path: string) => path.includes('reload-for-account-change')
+      ? { reloadForAccountChange: () => { reloads++ } }
+      : {
+          createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
+            new Promise(resolve => requests.push({ kind: _kind, signal, complete: (value = context) => resolve(value) })),
+        },
     defineNuxtPlugin: (plugin: unknown) => plugin,
     useRouter: () => ({ currentRoute: { value: route }, beforeEach: () => {} }),
     useAuthSessionLoss: () => ({ handleSessionLoss: () => { sessionLosses++ } }),
@@ -46,14 +58,17 @@ function harness(hydrating = false) {
     }),
     ref: (value: unknown) => ({ value }),
     document,
-    window: { addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener) },
-    clearNuxtState: () => {},
-    navigateTo: () => assert.fail('authorization should not redirect'),
+    window: {
+      addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener),
+      location: { reload: () => { reloads++ } },
+    },
+    clearNuxtState: () => { clearedState++ },
+    navigateTo: (path: string) => destinations ? destinations.push(path) : assert.fail('authorization should not redirect'),
   }
   new Function(...Object.keys(bindings), compiled)(...Object.values(bindings))
   assert.ok(exports.default)
   const { provide: { admin } } = exports.default(app)
-  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses }
+  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses, clearedState: () => clearedState, reloads: () => reloads }
 }
 
 test('focus does not replace an in-flight authorization for the navigation destination', async () => {
@@ -88,4 +103,120 @@ test('admission invalidated by visibility during hydration recovers at suspense 
   await Promise.resolve()
   assert.equal(h.admin.admittedRoute.value, '/admin/current')
   assert.deepEqual(h.admin.context.value, context)
+})
+
+test('fresh same-authority context updates without clearing and keeps operation invalidation scoped', async () => {
+  const h = harness()
+  const phases: string[] = []
+  h.admin.registerRead((_impact, phase) => {
+    phases.push(phase)
+    return phase === 'evict' ? true : undefined
+  })
+
+  const invalidation = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'target' })
+  await Promise.resolve()
+  assert.equal(h.requests.length, 1)
+  h.requests[0]?.complete({
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: ['suspend_account'],
+  })
+  await invalidation
+
+  assert.deepEqual(h.admin.context.value, {
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: ['suspend_account'],
+  })
+  assert.deepEqual(phases, ['evict', 'refresh'])
+  assert.equal(h.clearedState(), 0)
+})
+
+test('queued operation checks from a previous route admission do not issue another context read', async () => {
+  const h = harness()
+  const first = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'first' })
+  await Promise.resolve()
+  assert.equal(h.requests.length, 1)
+  const queued = h.admin.invalidateOperation({ action: 'suspend_account', targetId: 'queued' })
+
+  const authorization = h.admin.authorize('/admin/next')
+  assert.equal(h.requests.length, 2)
+  h.requests[1]?.complete({
+    ...context,
+    assigned_role: 'admin',
+    effective_role: 'admin',
+    account_eligible: true,
+    session_assurance: 'local_password_totp_current_epoch',
+    available_operations: [],
+  })
+  assert.equal(await authorization, 200)
+  h.requests[0]?.complete(context)
+  await Promise.all([first, queued])
+
+  assert.equal(h.requests.length, 2)
+  assert.equal(h.admin.admittedRoute.value, '/admin/next')
+})
+
+test('session replacement aborts obsolete admission work before publishing fresh context', async () => {
+  const h = harness()
+  const obsolete = h.admin.authorize('/admin/old')
+  const obsoleteSignal = h.requests[0]!.signal
+
+  const revalidation = h.admin.revalidateSession(context.actor_user_id)
+  assert.equal(obsoleteSignal.aborted, true)
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.equal(h.requests.length, 2)
+  await h.listeners.get('focus')?.()
+  assert.equal(h.requests.length, 2, 'focus cannot supersede the replacement admission')
+  h.requests[1]?.complete(context)
+  await revalidation
+  h.requests[0]?.complete({ ...context, assigned_role: 'support' })
+  assert.equal(await obsolete, 0)
+
+  assert.equal(h.admin.context.value, context)
+  assert.equal(h.admin.admittedRoute.value, '/admin/current')
+})
+
+test('a replacement admission with a mismatched actor clears private state without session loss', async () => {
+  const destinations: string[] = []
+  const h = harness(false, destinations)
+  const revalidation = h.admin.revalidateSession('00000000-0000-4000-8000-000000000002')
+  h.requests[0]?.complete(context)
+  await revalidation
+
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.deepEqual(destinations, ['/'])
+  assert.equal(h.sessionLosses(), 0)
+})
+
+
+test('a confirmed account switch reloads the ordinary profile shell during expected-actor admission', async () => {
+  const h = harness()
+  const revalidation = h.admin.revalidateSession('00000000-0000-4000-8000-000000000002')
+  h.requests[0]?.complete({ ...context, actor_user_id: '00000000-0000-4000-8000-000000000002' })
+  await revalidation
+
+  assert.equal(h.reloads(), 1)
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.equal(h.sessionLosses(), 0)
+})
+
+test('same-account session replacement keeps the ordinary administrative flow without reload', async () => {
+  const h = harness()
+  const revalidation = h.admin.revalidateSession(context.actor_user_id)
+  h.requests[0]?.complete({ ...context, available_operations: ['suspend_account'] })
+  await revalidation
+
+  assert.equal(h.reloads(), 0)
+  assert.equal((h.admin.context.value as typeof context | null)?.actor_user_id, context.actor_user_id)
+  assert.deepEqual((h.admin.context.value as typeof context | null)?.available_operations, ['suspend_account'])
 })

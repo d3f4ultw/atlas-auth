@@ -30,6 +30,7 @@ export interface UseProfileOptions {
 // skipped to avoid cross-request leakage between users.
 const PROFILE_CACHE_KEY = 'profile'
 const profileCache = new Map<string, { data: { profile: AppProfile } }>()
+let profileGeneration = 0
 
 function isProfileResponse(value: unknown): value is { profile: AppProfile } {
   return Boolean(value && typeof value === 'object' && 'profile' in value)
@@ -82,6 +83,7 @@ function transformProfile(input: { profile: AppProfile }) {
  * user's cached body.
  */
 export function clearProfile(): void {
+  if (import.meta.client) profileGeneration++
   profileCache.clear()
   clearNuxtData(PROFILE_CACHE_KEY)
 }
@@ -106,13 +108,16 @@ export function useProfile(options: UseProfileOptions = {}) {
   const profile = computed(() => data.value?.profile)
 
   async function updateProfile(payload: ProfileUpdatePayload) {
+    const requestGeneration = profileGeneration
     const result = await $fetch<{ profile: AppProfile }>('/api/bff/profile', {
       method: 'PATCH',
       body: payload,
     })
 
-    data.value = result
-    cacheProfile(PROFILE_CACHE_KEY, result)
+    if (requestGeneration === profileGeneration) {
+      data.value = result
+      cacheProfile(PROFILE_CACHE_KEY, result)
+    }
     return result
   }
 

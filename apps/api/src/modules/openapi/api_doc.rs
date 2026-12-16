@@ -24,6 +24,7 @@ use utoipa::{Modify, OpenApi};
         (name = "admin", description = "Administrative endpoints"),
     ),
     paths(
+        crate::modules::rbac::admin_http::operation_reference_handler,
         crate::modules::rbac::admin_http::confirmation_handler,
         crate::modules::rbac::admin_http::password_recovery_handler,
         crate::modules::rbac::admin_http::email_verification_handler,
@@ -108,6 +109,13 @@ use utoipa::{Modify, OpenApi};
             crate::modules::rbac::admin_http::SessionConfirmationInput,
             crate::modules::rbac::admin_http::EmptyConfirmationInput,
             crate::modules::rbac::admin_http::ConfirmationInput,
+            crate::modules::rbac::admin_http::OperationReferenceInput,
+            crate::modules::rbac::admin_http::RoleReferencePrepareInput,
+            crate::modules::rbac::admin_http::SessionReferencePrepareInput,
+            crate::modules::rbac::admin_http::EmptyReferencePrepareInput,
+            crate::modules::rbac::admin_http::OperationReferenceRequest,
+            crate::modules::rbac::admin_http::OperationReferenceResult,
+            crate::modules::rbac::admin_http::OperationReferenceResponse,
             crate::modules::rbac::admin_http::ProofInput,
             crate::modules::rbac::admin_http::RoleChangeInput,
             crate::modules::rbac::admin_http::MutationInput,
@@ -330,6 +338,7 @@ mod tests {
 
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
+            "POST /admin/operation-references",
             "POST /admin/confirmations",
             "POST /admin/users/{user_id}/password-recovery",
             "POST /admin/users/{user_id}/email-verification",
