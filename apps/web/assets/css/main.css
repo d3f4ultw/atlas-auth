@@ -244,3 +244,225 @@ html {
   --ui-warning: var(--color-warning-foreground) !important;
   --ui-error: var(--color-error-foreground) !important;
 }
+
+/* Administrative theme overrides remain isolated to the SSR-marked shell */
+body[data-admin-theme='dark'],
+html.dark body[data-admin-theme=''] {
+  color-scheme: dark;
+  --color-background: #000000;
+  --color-surface: #000000;
+  --color-surface-hover: #000000;
+  --color-overlay: #000000;
+  --color-sunken: #000000;
+  --color-foreground: #F5F5F5;
+  --color-foreground-muted: #ABABAB;
+  --color-foreground-subtle: #909090;
+  --color-foreground-disabled: #BDBDBD;
+  --color-border: #292929;
+  --color-border-subtle: #292929;
+  --color-border-input: #666666;
+  --color-border-focus: #FFFFFF;
+  --color-input-bg: #000000;
+  --color-input-border: #666666;
+  --color-input-focus: #FFFFFF;
+  --color-focus: #FFFFFF;
+  --color-secondary: #000000;
+  --color-secondary-hover: #000000;
+  --color-secondary-active: #000000;
+  --color-secondary-foreground: #E8E8E8;
+  --color-secondary-border: #666666;
+  --color-secondary-border-hover: #AAAAAA;
+  --color-admin-secondary-border-active: #EEEEEE;
+  --color-navigation-surface: #000000;
+  --color-navigation-border: #292929;
+  --color-navigation-hover: #000000;
+  --color-navigation-hover-foreground: #F5F5F5;
+  --color-modal-surface: #000000;
+  --ui-bg: #000000;
+  --ui-bg-muted: #000000;
+  --ui-bg-elevated: #000000;
+  --ui-bg-accented: #000000;
+  --ui-bg-inverted: #F5F5F5;
+  --ui-text: #F5F5F5;
+  --ui-text-muted: #ABABAB;
+  --ui-text-dimmed: #909090;
+  --ui-text-toned: #909090;
+  --ui-text-highlighted: #F5F5F5;
+  --ui-text-inverted: #000000;
+  --ui-border: #292929;
+  --ui-border-muted: #292929;
+  --ui-border-accented: #666666;
+  --ui-border-inverted: #F5F5F5;
+  --ui-primary: #EFEFEF;
+  --color-admin-primary-hover: #E5E5E5;
+  --color-admin-primary-active: #DADADA;
+  --color-admin-primary-disabled: #343434;
+  --color-admin-disabled-border: #555555;
+}
+
+body[data-admin-theme='light'],
+html:not(.dark) body[data-admin-theme=''] {
+  color-scheme: light;
+  --color-background: #E8E8E8;
+  --color-surface: #EFEFEF;
+  --color-surface-hover: #E8E8E8;
+  --color-overlay: #EFEFEF;
+  --color-sunken: #E8E8E8;
+  --color-foreground: #252525;
+  --color-foreground-muted: #575757;
+  --color-foreground-subtle: #666666;
+  --color-foreground-disabled: #686868;
+  --color-border: #CCCCCC;
+  --color-border-subtle: #CCCCCC;
+  --color-border-input: #818181;
+  --color-border-focus: #3B3B3B;
+  --color-input-bg: #E8E8E8;
+  --color-input-border: #818181;
+  --color-input-focus: #3B3B3B;
+  --color-focus: #3B3B3B;
+  --color-secondary: transparent;
+  --color-secondary-hover: #DFDFDF;
+  --color-secondary-active: #D7D7D7;
+  --color-secondary-foreground: #252525;
+  --color-secondary-border: #818181;
+  --color-secondary-border-hover: #565656;
+  --color-admin-secondary-border-active: #252525;
+  --color-navigation-surface: #E4E4E4;
+  --color-navigation-border: #CCCCCC;
+  --color-navigation-hover: #DFDFDF;
+  --color-navigation-hover-foreground: #252525;
+  --color-modal-surface: #EFEFEF;
+  --ui-bg: #E8E8E8;
+  --ui-bg-muted: #E8E8E8;
+  --ui-bg-elevated: #EFEFEF;
+  --ui-bg-accented: #E8E8E8;
+  --ui-bg-inverted: #252525;
+  --ui-text: #252525;
+  --ui-text-muted: #575757;
+  --ui-text-dimmed: #666666;
+  --ui-text-toned: #666666;
+  --ui-text-highlighted: #252525;
+  --ui-text-inverted: #EFEFEF;
+  --ui-border: #CCCCCC;
+  --ui-border-muted: #CCCCCC;
+  --ui-border-accented: #818181;
+  --ui-border-inverted: #252525;
+  --ui-primary: #242424;
+  --color-success: #166534;
+  --color-admin-primary-hover: #323232;
+  --color-admin-primary-active: #404040;
+  --color-admin-primary-disabled: #D5D5D5;
+  --color-admin-disabled-border: #BDBDBD;
+}
+
+body[data-admin-theme] {
+  --color-link-focus: var(--color-focus);
+  --color-backdrop: rgb(0 0 0 / 0.46);
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+}
+
+body[data-admin-theme] .app-dashboard.is-administrative .nav-sidebar,
+body[data-admin-theme] .mobile-nav-drawer,
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='header'],
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='body'],
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='footer'] {
+  background-color: var(--color-navigation-surface);
+  color: var(--color-foreground);
+  border-color: var(--color-navigation-border);
+}
+
+body[data-admin-theme] .nav-sidebar a:hover,
+body[data-admin-theme] .mobile-nav-drawer a:hover,
+body[data-admin-theme] .nav-sidebar a[aria-current='page'],
+body[data-admin-theme] .mobile-nav-drawer a[aria-current='page'] {
+  background-color: var(--color-navigation-hover);
+  color: var(--color-navigation-hover-foreground);
+}
+
+body[data-admin-theme] .mobile-nav-overlay {
+  background-color: var(--color-backdrop);
+  backdrop-filter: none;
+}
+
+body[data-admin-theme] .nav-menu {
+  --color-accent: var(--color-focus);
+}
+
+body[data-admin-theme] .nav-menu a[aria-current='page'] {
+  outline: 1px solid var(--color-border-input);
+  outline-offset: -1px;
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:hover {
+  background-color: var(--color-admin-primary-hover);
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:active {
+  background-color: var(--color-admin-primary-active);
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:is(:disabled, [aria-disabled='true']) {
+  opacity: 1;
+  color: var(--color-foreground-disabled);
+  background-color: var(--color-admin-primary-disabled);
+  box-shadow: inset 0 0 0 1px var(--color-admin-disabled-border);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default {
+  color: var(--color-secondary-foreground);
+  background-color: var(--color-secondary);
+  --tw-ring-color: var(--color-secondary-border);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default:hover {
+  background-color: var(--color-secondary-hover);
+  --tw-ring-color: var(--color-secondary-border-hover);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default:active {
+  background-color: var(--color-secondary-active);
+  --tw-ring-color: var(--color-admin-secondary-border-active);
+}
+
+body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel)
+  :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body[data-admin-theme] :is(.mobile-nav-drawer, .mobile-nav-overlay, .admin-event-panel, .admin-event-overlay) {
+    animation-duration: 0.01ms;
+    transition-duration: 0.01ms;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) .animate-spin {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  body[data-admin-theme] .nav-menu a[aria-current='page'] {
+    outline-color: LinkText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel)
+    :is(button, a, input, select, textarea, [tabindex='0']):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  body[data-admin-theme] :is(button, a):is(.ring-accented, .bg-primary) {
+    border: 1px solid ButtonText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) button .iconify {
+    forced-color-adjust: none;
+    color: ButtonText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) button:disabled .iconify {
+    color: GrayText;
+  }
+}

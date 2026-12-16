@@ -3,6 +3,206 @@
     "title": "Navegación",
     "description": "Navegación principal de la cuenta"
   },
+  "admin": {
+    "title": "Administración",
+    "navigation": {
+      "users": "Usuarios",
+      "audit": "Registro de auditoría",
+      "open": "Abrir menú de navegación",
+      "close": "Cerrar menú de navegación",
+      "toggle": "Alternar navegación"
+    },
+    "users": {
+      "title": "Usuarios",
+      "description": "Consulta las cuentas, los roles asignados y el estado de cada cuenta.",
+      "loading": "Cargando usuarios…",
+      "error": "No se pudieron cargar los usuarios. Inténtalo de nuevo.",
+      "search": {
+        "label": "Buscar por correo electrónico",
+        "placeholder": "Correo completo o parcial",
+        "invalid": "Introduce una búsqueda de correo válida de hasta 254 caracteres."
+      },
+      "actions": {
+        "search": "Buscar",
+        "clearSearch": "Borrar búsqueda",
+        "refresh": "Actualizar"
+      },
+      "columns": {
+        "email": "Correo electrónico",
+        "role": "Rol asignado",
+        "status": "Estado de la cuenta",
+        "emailVerification": "Verificación del correo"
+      },
+      "roles": {
+        "user": "Usuario",
+        "support": "Soporte",
+        "admin": "Administrador"
+      },
+      "statuses": {
+        "active": "Activa",
+        "pending_verification": "Pendiente de verificación",
+        "disabled": "Deshabilitada",
+        "locked": "Bloqueada",
+        "suspended": "Suspendida"
+      },
+      "verification": {
+        "verified": "Verificado",
+        "unverified": "Sin verificar"
+      },
+      "empty": {
+        "title": "Aún no hay usuarios",
+        "description": "Las cuentas de usuario aparecerán aquí cuando estén disponibles."
+      },
+      "noResults": {
+        "title": "No se encontraron usuarios",
+        "description": "Prueba otra dirección de correo o borra la búsqueda."
+      },
+      "table": {
+        "caption": "Cuentas de usuario"
+      },
+      "pagination": {
+        "label": "Páginas de la lista de usuarios",
+        "summary": "Mostrando {start}–{end} de {total} usuarios",
+        "previous": "Anterior",
+        "next": "Siguiente"
+      },
+      "detail": {
+        "breadcrumbLabel": "Ruta de navegación",
+        "title": "Cuenta de usuario",
+        "description": "Consulta los datos de la cuenta disponibles para tu rol administrativo.",
+        "accountSection": "Datos de la cuenta de usuario",
+        "loading": "Cargando los datos de la cuenta…",
+        "error": "No se pudieron cargar los datos de la cuenta. Inténtalo de nuevo.",
+        "unavailable": "Esta cuenta no está disponible."
+      },
+      "sessions": {
+        "title": "Sesiones",
+        "description": "Las fechas y horas de las sesiones se muestran en UTC.",
+        "loading": "Cargando sesiones…",
+        "error": "No se pudieron cargar las sesiones. Inténtalo de nuevo.",
+        "empty": "No hay sesiones disponibles para esta cuenta.",
+        "neverSeen": "Sin registro",
+        "tableCaption": "Sesiones de usuario",
+        "columns": {
+          "device": "Dispositivo",
+          "state": "Estado",
+          "created": "Creada",
+          "lastSeen": "Última actividad",
+          "expires": "Vence"
+        },
+        "devices": {
+          "desktop": "Escritorio",
+          "mobile": "Móvil",
+          "tablet": "Tableta",
+          "unknown": "Dispositivo desconocido"
+        },
+        "states": {
+          "active": "Activa",
+          "revoked": "Revocada"
+        },
+        "pagination": {
+          "label": "Páginas de sesiones de usuario",
+          "summary": "Página {page}",
+          "previous": "Anterior",
+          "next": "Siguiente"
+        }
+      }
+    },
+    "audit": {
+      "title": "Registro de auditoría",
+      "description": "Consulta los eventos administrativos y los resultados registrados.",
+      "refresh": "Actualizar registro de auditoría",
+      "events": "Eventos administrativos de auditoría",
+      "loading": "Cargando eventos de auditoría…",
+      "error": "No se pudieron cargar los eventos de auditoría. Inténtalo de nuevo.",
+      "empty": {
+        "title": "No se encontraron eventos de auditoría",
+        "description": "No hay eventos para esta página y este filtro."
+      },
+      "filter": {
+        "label": "Filtrar por ID del usuario objetivo",
+        "placeholder": "Introduce el ID de usuario",
+        "invalid": "Introduce un ID de usuario válido y no vacío.",
+        "apply": "Aplicar filtro",
+        "clear": "Borrar filtro"
+      },
+      "columns": {
+        "date": "Fecha y hora (UTC)",
+        "actor": "Actor",
+        "actorKind": "Tipo de actor",
+        "actorEmail": "Correo actual del actor",
+        "actorDisplayName": "Nombre visible actual del actor",
+        "actorRole": "Rol del actor en el evento",
+        "actorId": "ID del actor",
+        "action": "Acción",
+        "target": "Objetivo",
+        "targetEmail": "Correo actual del objetivo",
+        "targetDisplayName": "Nombre visible actual del objetivo",
+        "targetId": "ID del objetivo",
+        "outcome": "Resultado",
+        "reason": "Motivo",
+        "beforeRole": "Rol anterior",
+        "afterRole": "Rol nuevo",
+        "beforeStatus": "Estado anterior",
+        "afterStatus": "Estado nuevo",
+        "eventId": "ID del evento"
+      },
+      "actions": {
+        "owner_provisioned": "Propietario aprovisionado",
+        "role_changed": "Rol cambiado",
+        "user_suspended": "Cuenta suspendida",
+        "user_disabled": "Cuenta deshabilitada",
+        "user_reactivated": "Cuenta reactivada",
+        "sessions_revoked": "Sesiones revocadas",
+        "administrative_recovery_dispatched": "Recuperación de contraseña solicitada",
+        "email_verification_dispatched": "Verificación de correo solicitada",
+        "password_recovery_requested": "Recuperación de contraseña solicitada",
+        "email_verification_requested": "Verificación de correo solicitada"
+      },
+      "reasons": {
+        "owner_provisioning": "Aprovisionamiento de propietario",
+        "role_assignment": "Asignación de rol",
+        "status_change": "Cambio de estado de cuenta",
+        "session_revocation": "Revocación de sesión",
+        "recovery_dispatch": "Envío de recuperación de contraseña",
+        "verification_dispatch": "Envío de verificación de correo",
+        "unauthorized": "No autorizado",
+        "invalid_target": "Objetivo no válido",
+        "invalid_state": "Estado no válido",
+        "protected_owner": "Propietario protegido"
+      },
+      "roles": {
+        "user": "Usuario",
+        "support": "Soporte",
+        "admin": "Administrador",
+        "owner": "Propietario"
+      },
+      "outcomes": {
+        "success": "Correcto",
+        "denied": "Denegado"
+      },
+      "actorKinds": {
+        "user": "Usuario",
+        "private_provisioner": "Aprovisionador privado"
+      },
+      "privateProvisioner": "Aprovisionador privado",
+      "notRecorded": "Sin registro",
+      "identityUnavailable": "Identidad no disponible",
+      "viewDetails": "Detalles",
+      "viewDetailsFor": "Ver detalles de {action}",
+      "detail": {
+        "title": "Detalles del evento de auditoría",
+        "description": "Datos registrados del evento e identidades actuales de las cuentas.",
+        "close": "Cerrar detalles del evento"
+      },
+      "pagination": {
+        "label": "Páginas del registro de auditoría",
+        "summary": "Página {page}",
+        "previous": "Anterior",
+        "next": "Siguiente"
+      }
+    }
+  },
   "common": {
     "retry": "Reintentar"
   },
@@ -403,9 +603,9 @@
           "validation": "Revisa los datos ingresados.",
           "visitRequired": "Tu visita de administración de autenticación de dos factores terminó. Confirma el acceso de nuevo para continuar.",
           "serviceUnavailable": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
-        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
-        "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
-        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+          "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+          "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
+          "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
         },
         "toasts": {
           "enabled": "Autenticación de dos factores activada",

@@ -6,17 +6,22 @@ import { clearTwoFactorStatus } from '~/composables/useSecurity'
 import { clearPreferences } from '~/composables/usePreferences'
 import { clearProfile } from '~/composables/useProfile'
 import { resolveAppLogo } from '~/utils/app-logo'
+import type { AdminContext } from '~/utils/admin-read'
+import { getAdminNavigation } from '~/utils/admin-sections'
 
 const runtimeConfig = useRuntimeConfig()
 const appLogo = resolveAppLogo(runtimeConfig.public.appLogo)
 const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
+const { context: adminContext, admittedRoute, read: readAdmin } = useNuxtApp().$admin
 
 const emit = defineEmits<{
   (event: 'mobile-after-leave', restoreFocus: boolean): void
 }>()
 
 const { data: meData, pending: mePending } = useAuthMe()
+const { data: session, status: authStatus, signOut } = useAuth()
 const lastConfirmedHasPassword = useState<boolean | null>('profile-navigation-has-password', () => null)
 
 watch(() => meData.value?.user?.has_password, (value) => {
@@ -47,15 +52,39 @@ const mobileMenu = computed(() => ({
   description: t('dashboardSidebar.description'),
   'onAfter:leave': onMobileDrawerAfterLeave,
 }))
+const isAdministrative = computed(() => [router.currentRoute.value.meta.middleware].flat().includes('admin'))
+const isSidebarReady = ref(false)
+const isLoggingOut = ref(false)
+const ordinaryActor = computed(() => {
+  const actor = meData.value?.user?.id
+  if (!isSidebarReady.value || isAdministrative.value || isLoggingOut.value
+    || authStatus.value !== 'authenticated' || actor !== session.value?.user?.id) return
+  return actor
+})
+const ordinaryNavigationContext = shallowRef<AdminContext | null>(null)
+const mobileToggle = computed(() => isAdministrative.value
+  ? { color: 'neutral' as const, 'aria-label': t('admin.navigation.close') }
+  : true)
 
 function closeMobileDrawer(): void {
-  if (!import.meta.client || window.matchMedia('(min-width: 1200px)').matches) return
+  if (!import.meta.client || window.matchMedia('(min-width: 75rem)').matches) return
 
   open.value = false
 }
 
+const navigationContext = computed(() => {
+  if (isAdministrative.value) {
+    return admittedRoute.value === router.currentRoute.value.path ? adminContext.value : null
+  }
+  const context = ordinaryNavigationContext.value
+  return context?.actor_user_id === ordinaryActor.value ? context : null
+})
+
 function getLinks(state: 'collapsed' | 'expanded') {
-  return [
+  const context = navigationContext.value
+  const administrativeLinks = context ? getAdminNavigation(router.getRoutes(), context) : []
+
+  const links = [
     {
       label: t('profile.navigation.dashboard'),
       to: '/dashboard',
@@ -113,7 +142,19 @@ function getLinks(state: 'collapsed' | 'expanded') {
           ]
         : [],
     },
+    ...administrativeLinks.map(({ section, to, icon }) => ({
+      label: t(`admin.navigation.${section}`),
+      to,
+      icon,
+      exact: true,
+      onSelect: closeMobileDrawer,
+    })),
   ] satisfies NavigationMenuItem[]
+
+  // Nuxt UI hides link labels in the collapsed rail
+  return state === 'collapsed' && (isAdministrative.value || administrativeLinks.length > 0)
+    ? links.map(item => ({ ...item, 'aria-label': item.label }))
+    : links
 }
 
 // ─── Logout ─────────────────────────────────────────────
@@ -140,14 +181,28 @@ function getLinks(state: 'collapsed' | 'expanded') {
 // existing translated `logoutFailed` signal is retained — the user is
 // never left on an authenticated dashboard.
 const { logout } = useWebAuth()
-const { signOut } = useAuth()
 const { startSigningOut, finishSigningOut } = useLogoutTransition()
-const isSidebarReady = ref(false)
-const isLoggingOut = ref(false)
 const logoutError = ref<string | null>(null)
 
 onMounted(() => {
   isSidebarReady.value = true
+})
+
+// Discover menu capabilities after hydration, independently of route admission
+watch([ordinaryActor, () => session.value?.adminSessionContinuity], async ([actor], _, onCleanup) => {
+  ordinaryNavigationContext.value = null
+  if (!actor) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const context = await readAdmin('context', '', {}, controller.signal)
+    if (!controller.signal.aborted && context.actor_user_id === actor
+      && context.capabilities.includes('access_administrative_panel')) {
+      ordinaryNavigationContext.value = context
+    }
+  } catch {
+    // C01 denial or unavailability leaves the ordinary menu usable
+  }
 })
 
 async function onLogout() {
@@ -236,6 +291,7 @@ async function onLogout() {
     v-model:collapsed="collapsed"
     v-model:open="open"
     :menu="mobileMenu"
+    :toggle="mobileToggle"
     collapsible
     :collapsed-size="4.5"
     :default-size="14"
@@ -243,7 +299,7 @@ async function onLogout() {
     :max-size="16"
     :ui="{
       root: 'max-desktop:!hidden desktop:!flex',
-      overlay: 'bg-background max-desktop:!block desktop:!hidden',
+      overlay: 'mobile-nav-overlay bg-background max-desktop:!block desktop:!hidden',
       content: [
         'mobile-nav-drawer w-[calc(100vw-6rem)] max-w-64',
         'max-desktop:!block desktop:!hidden',
