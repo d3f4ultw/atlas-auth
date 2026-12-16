@@ -26,15 +26,26 @@ export default defineNuxtPlugin((app) => {
   app.hook('app:mounted', () => {
     operations.restore()
     let actor: string | undefined
+    let continuity: string | undefined
     watch(
-      () => [status.value, data.value?.user?.id, app.$admin.context.value?.actor_user_id] as const,
-      ([authStatus, identity, admitted]) => {
-        if (authStatus === 'unauthenticated' || (identity && actor && identity !== actor)) {
+      () => [status.value, data.value?.user?.id, data.value?.adminSessionContinuity, app.$admin.context.value?.actor_user_id] as const,
+      ([authStatus, identity, sessionContinuity, admitted]) => {
+        if (authStatus === 'unauthenticated') {
           operations.clearSession()
-        } else if (authStatus === 'authenticated' && admitted && admitted === identity) {
-          void operations.reconcile()
+          actor = undefined
+          continuity = undefined
+        } else if (authStatus === 'authenticated' && identity) {
+          const replaced = (actor && identity !== actor)
+            || (continuity && sessionContinuity && continuity !== sessionContinuity)
+          if (replaced) {
+            operations.clearSession()
+            continuity = undefined
+          } else if (admitted === identity) {
+            void operations.reconcile()
+          }
+          actor = identity
+          continuity = sessionContinuity ?? continuity
         }
-        if (identity) actor = identity
       },
       { immediate: true, flush: 'sync' },
     )

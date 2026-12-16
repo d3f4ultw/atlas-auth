@@ -41,7 +41,7 @@ export type AdminMutationResult =
 export type AdminMutationErrorCode =
   | 'ADMIN_INVALID_REQUEST' | 'AUTH_REQUIRED' | 'SESSION_EXPIRED' | 'SESSION_REVOKED'
   | 'ADMIN_FORBIDDEN' | 'ADMIN_ASSURANCE_REQUIRED' | 'ADMIN_TARGET_NOT_FOUND'
-  | 'ADMIN_SERVICE_UNAVAILABLE' | 'ADMIN_INTERNAL_ERROR' | 'ADMIN_CONFIRMATION_FAILED'
+  | 'ADMIN_SERVICE_UNAVAILABLE' | 'ADMIN_CONFIRMATION_UNAVAILABLE' | 'ADMIN_INTERNAL_ERROR' | 'ADMIN_CONFIRMATION_FAILED'
   | 'ADMIN_PROOF_INVALID' | 'ADMIN_PROOF_CONSUMED' | 'ADMIN_PROOF_EXPIRED'
   | 'ADMIN_STATE_CONFLICT' | 'ADMIN_OPERATION_CONFLICT' | 'ADMIN_TARGET_INELIGIBLE'
   | 'ADMIN_RATE_LIMITED' | 'ADMIN_OPERATION_UNAVAILABLE' | 'ADMIN_OUTCOME_UNKNOWN'
@@ -123,7 +123,7 @@ export function parseAdminOperationReference(value: unknown): AdminOperationRefe
   if (!hasExactKeys(value, ['operation_id', 'expires_at', 'tag'])
     || !isAdminUuid(value.operation_id) || !isTimestamp(value.expires_at)
     || typeof value.tag !== 'string' || !/^[0-9a-f]{64}$/.test(value.tag)) return null
-  return { operation_id: value.operation_id, expires_at: value.expires_at, tag: value.tag }
+  return { operation_id: value.operation_id.toLowerCase(), expires_at: value.expires_at, tag: value.tag }
 }
 
 export function parseAdminConfirmationCredentials(value: unknown): AdminConfirmationCredentials | null {
@@ -210,22 +210,25 @@ export function parseAdminMutationResult(value: unknown): AdminMutationResult | 
   return null
 }
 
-const errorStatuses: Record<AdminMutationErrorCode, number> = {
+type RustMutationErrorCode = Exclude<AdminMutationErrorCode, 'ADMIN_CONFIRMATION_UNAVAILABLE'>
+
+const errorStatuses: Record<RustMutationErrorCode, number> = {
   ADMIN_INVALID_REQUEST: 400, AUTH_REQUIRED: 401, SESSION_EXPIRED: 401, SESSION_REVOKED: 401,
   ADMIN_FORBIDDEN: 403, ADMIN_ASSURANCE_REQUIRED: 403, ADMIN_TARGET_NOT_FOUND: 404,
-  ADMIN_SERVICE_UNAVAILABLE: 503, ADMIN_INTERNAL_ERROR: 500, ADMIN_CONFIRMATION_FAILED: 403,
+  ADMIN_SERVICE_UNAVAILABLE: 503,
+  ADMIN_INTERNAL_ERROR: 500, ADMIN_CONFIRMATION_FAILED: 403,
   ADMIN_PROOF_INVALID: 403, ADMIN_PROOF_CONSUMED: 409, ADMIN_PROOF_EXPIRED: 410,
   ADMIN_STATE_CONFLICT: 409, ADMIN_OPERATION_CONFLICT: 409, ADMIN_TARGET_INELIGIBLE: 422,
   ADMIN_RATE_LIMITED: 429, ADMIN_OPERATION_UNAVAILABLE: 503, ADMIN_OUTCOME_UNKNOWN: 503,
 }
-const errorCodes = Object.keys(errorStatuses) as AdminMutationErrorCode[]
+const errorCodes = Object.keys(errorStatuses) as RustMutationErrorCode[]
 
 export function parseAdminMutationError(status: number, value: unknown, operationId?: string): AdminMutationError | null {
   if (!Number.isInteger(status) || !hasExactKeys(value, ['status', 'error']) || value.status !== 'error'
     || !hasExactKeys(value.error, ['code', 'message'], ['operation_id'])) return null
   const error = value.error
-  if (typeof error.code !== 'string' || !errorCodes.includes(error.code as AdminMutationErrorCode)
-    || errorStatuses[error.code as AdminMutationErrorCode] !== status || typeof error.message !== 'string') return null
+  if (typeof error.code !== 'string' || !errorCodes.includes(error.code as RustMutationErrorCode)
+    || errorStatuses[error.code as RustMutationErrorCode] !== status || typeof error.message !== 'string') return null
   let safeId: string | undefined
   if (Object.hasOwn(error, 'operation_id')) {
     if (error.code !== 'ADMIN_OUTCOME_UNKNOWN' || !isAdminUuid(error.operation_id)

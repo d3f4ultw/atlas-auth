@@ -154,7 +154,9 @@ export function createAdminOperationReconciliation(options: ReconciliationOption
       const failure = options.readFailure(error)
       await onSessionFailure(failure)
       signal.throwIfAborted()
-      if (failure.code && failure.status !== undefined && definitiveDenials.get(failure.code) === failure.status) {
+      const confirmationUnavailable = failure.code === 'ADMIN_CONFIRMATION_UNAVAILABLE'
+        && (failure.status === 502 || failure.status === 503)
+      if (confirmationUnavailable || (failure.code && failure.status !== undefined && definitiveDenials.get(failure.code) === failure.status)) {
         clearPending()
         throw error
       }

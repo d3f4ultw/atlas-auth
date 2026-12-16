@@ -5587,7 +5587,11 @@ async fn b01_http_prepared_reference_binds_confirmation_to_the_reserved_id() {
     assert_eq!(denied["error"]["code"], "ADMIN_INVALID_REQUEST");
 
     let encoded_envelope = serde_json::to_string(&valid_envelope).unwrap();
-    let duplicate_reference = encoded_envelope.replacen("{", "{\"operation_reference\":null,", 1);
+    let encoded_reference = serde_json::to_string(&reference).unwrap();
+    let duplicate_reference = format!(
+        "{{\"operation_reference\":{encoded_reference},{}",
+        &encoded_envelope[1..]
+    );
     let (status, denied) = s02_raw_request(
         &app,
         "POST",
@@ -5625,9 +5629,13 @@ async fn b01_http_prepared_reference_binds_confirmation_to_the_reserved_id() {
         "invalid references must not issue proofs"
     );
 
+    let concurrent_code = api::modules::two_factor::service::build_totp(&secret, "B01", "fixture")
+        .unwrap()
+        .generate_current()
+        .unwrap();
     let mut confirmation = intent;
     confirmation["password"] = Value::String(PASSWORD.into());
-    confirmation["totp_code"] = Value::String(code);
+    confirmation["totp_code"] = Value::String(concurrent_code);
     confirmation["operation_reference"] = reference.clone();
     let confirmation_copy = confirmation.clone();
     let app_left = app.clone();

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   parseAdminConfirmationCredentials,
+  parseAdminMutationError,
   parseAdminMutationIntent,
   parseAdminMutationResult,
   parseAdminOperationReference,
@@ -43,6 +44,10 @@ test('operation intent accepts the exact action-correlated preparation DTO', () 
 test('reference parsing permits only a valid opaque operation reference', () => {
   const reference = { operation_id: operationId, expires_at: expiresAt, tag: 'a'.repeat(64) }
   assert.deepEqual(parseAdminOperationReference(reference), reference)
+  assert.deepEqual(
+    parseAdminOperationReference({ ...reference, operation_id: '0000000A-0000-4000-8000-000000000003' }),
+    { ...reference, operation_id: '0000000a-0000-4000-8000-000000000003' },
+  )
   assert.equal(parseAdminOperationReference({ ...reference, tag: 'g'.repeat(64) }), null)
   assert.equal(parseAdminOperationReference({ ...reference, operation_id: '00000000-0000-0000-0000-000000000000' }), null)
   assert.equal(parseAdminOperationReference({ ...reference, extra: 'secret' }), null)
@@ -60,4 +65,8 @@ test('confirmation credentials and mutation results reject malformed or extra fi
   assert.deepEqual(parseAdminMutationResult(result), result)
   assert.equal(parseAdminMutationResult({ ...result, proof_secret: 'leak' }), null)
   assert.equal(parseAdminMutationResult({ operation_id: operationId, outcome: 'unknown' }), null)
+  assert.equal(parseAdminMutationError(503, {
+    status: 'error',
+    error: { code: 'ADMIN_CONFIRMATION_UNAVAILABLE', message: 'BFF-local marker' },
+  }), null)
 })

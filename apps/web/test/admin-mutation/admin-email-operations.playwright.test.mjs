@@ -15,7 +15,8 @@ const fixturesPath = resolve(privateRoot, 's05b-b05-fixtures.json')
 const secretPath = resolve(privateRoot, 's05a-test-key')
 const cookieName = 'next-auth.session-token'
 const referenceRoute = '/api/bff/admin/operation-references'
-const labels = ['admin', 'support', 'owner', 'recovery', 'verification', 'unavailable', 'uncertain', 'denied', 'verified']
+const labels = ['admin', 'support', 'owner', 'recovery', 'verification', 'unavailable', 'uncertain', 'denied', 'verified', 'cooldown']
+const enabledProviderSkip = process.env.B05_PHASE === 'disabled'
 
 let fixtures
 let testSecret
@@ -221,7 +222,7 @@ after(async () => {
   issuedCookies.length = 0
 })
 
-test('real Chromium accepts durable C14 and C15 operations once and the private SMTP sink receives each message', async () => {
+test('real Chromium accepts durable C14 and C15 operations once and the private SMTP sink receives each message', { skip: enabledProviderSkip }, async () => {
   const smtpEvents = process.env.B05_SMTP_EVENTS
   assert.ok(smtpEvents, 'B05_SMTP_EVENTS must identify the private task-owned SMTP metadata sink')
   const beforeEvents = events(smtpEvents)
@@ -250,7 +251,7 @@ test('real Chromium accepts durable C14 and C15 operations once and the private 
   await verification.context.close()
 })
 
-test('verified targets are denied for C15 without durable effect or SMTP submission', async () => {
+test('verified targets are denied for C15 without durable effect or SMTP submission', { skip: enabledProviderSkip }, async () => {
   const smtpEvents = process.env.B05_SMTP_EVENTS
   assert.ok(smtpEvents, 'B05_SMTP_EVENTS must identify the private task-owned SMTP metadata sink')
   const beforeEvents = events(smtpEvents).length
@@ -293,19 +294,32 @@ test('disabled email worker rejects C14 and C15 preparation without creating pro
   assert.equal(events(smtpEvents).length, beforeEvents, 'disabled worker should not submit SMTP mail')
 })
 
-test('a prompt duplicate C14 request receives the shared cooldown without consuming its fresh proof', async () => {
-  const target = fixture('recovery')
-  const repeated = await runEmailEffect('admin', 'send_password_recovery_email', 'recovery')
+test('a prompt duplicate C14 request receives the shared cooldown without consuming its fresh proof', { skip: enabledProviderSkip }, async () => {
+  const target = fixture('cooldown')
+  const smtpEvents = process.env.B05_SMTP_EVENTS
+  assert.ok(smtpEvents, 'B05_SMTP_EVENTS must identify the private task-owned SMTP metadata sink')
+  const beforeSmtp = events(smtpEvents).filter(event => event.recipient === target.email && event.kind === 'recovery').length
+  const initial = await runEmailEffect('admin', 'send_password_recovery_email', 'cooldown')
+  assertDurableAcceptance(initial)
+  assert.deepEqual(committedEvidence(initial.reference.operation_id, target.id, 'password_recovery', 'password_recovery_requested'), {
+    intent_count: 1, audit_count: 1, proof_consumed_count: 1, proof_fresh_count: 0,
+  })
+  const initialDelivery = await waitForEvents(smtpEvents, event => event.recipient === target.email && event.kind === 'recovery', beforeSmtp + 1)
+  assert.equal(initialDelivery.length - beforeSmtp, 1, 'isolated initial request should submit one recovery message')
+  await initial.context.close()
+
+  const repeated = await runEmailEffect('admin', 'send_password_recovery_email', 'cooldown')
   assert.equal(repeated.response.status(), 429)
   assert.equal(errorCode(repeated), 'ADMIN_RATE_LIMITED')
   assert.deepEqual(committedEvidence(repeated.reference.operation_id, target.id, 'password_recovery', 'password_recovery_requested'), {
     intent_count: 0, audit_count: 0, proof_consumed_count: 0, proof_fresh_count: 1,
   })
   assertNoCredentialMaterial(repeated.text)
+  assert.equal(events(smtpEvents).filter(event => event.recipient === target.email && event.kind === 'recovery').length - beforeSmtp, 1, 'cooldown retry must not submit another message')
   await repeated.context.close()
 })
 
-test('Support preparation cannot target the seeded Owner account', async () => {
+test('Support preparation cannot target the seeded Owner account', { skip: enabledProviderSkip }, async () => {
   const owner = fixture('owner')
   const beforeDb = targetEvidence(owner.id)
   const smtpEvents = process.env.B05_SMTP_EVENTS
@@ -325,7 +339,7 @@ test('Support preparation cannot target the seeded Owner account', async () => {
   await result.context.close()
 })
 
-test('post-commit response loss stays uncertain and does not repeat the email effect', async () => {
+test('post-commit response loss stays uncertain and does not repeat the email effect', { skip: enabledProviderSkip }, async () => {
   const dropFile = process.env.B05_DROP_FILE
   const proxyEvents = process.env.B05_PROXY_EVENTS
   const smtpEvents = process.env.B05_SMTP_EVENTS
