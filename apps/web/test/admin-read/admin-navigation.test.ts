@@ -33,8 +33,9 @@ function harness(hydrating = false, destinations?: string[]) {
   const requests: { kind: string, signal: AbortSignal, complete: (value?: unknown) => void }[] = []
   let sessionLosses = 0
   let clearedState = 0
+  let reloads = 0
   const exports: { default?: (app: unknown) => { provide: { admin: {
-      authorize: (path: string) => Promise<number>
+      authorize: (path: string, expectedActor?: string) => Promise<number>
       revalidateSession: (expectedActor: string) => Promise<void>
       context: { value: unknown }
       admittedRoute: { value: string | null }
@@ -43,10 +44,12 @@ function harness(hydrating = false, destinations?: string[]) {
     } } } } = {}
   const bindings = {
     exports,
-    require: () => ({
-      createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
-        new Promise(resolve => requests.push({ kind: _kind, signal, complete: (value = context) => resolve(value) })),
-    }),
+    require: (path: string) => path.includes('reload-for-account-change')
+      ? { reloadForAccountChange: () => { reloads++ } }
+      : {
+          createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
+            new Promise(resolve => requests.push({ kind: _kind, signal, complete: (value = context) => resolve(value) })),
+        },
     defineNuxtPlugin: (plugin: unknown) => plugin,
     useRouter: () => ({ currentRoute: { value: route }, beforeEach: () => {} }),
     useAuthSessionLoss: () => ({ handleSessionLoss: () => { sessionLosses++ } }),
@@ -55,14 +58,17 @@ function harness(hydrating = false, destinations?: string[]) {
     }),
     ref: (value: unknown) => ({ value }),
     document,
-    window: { addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener) },
+    window: {
+      addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener),
+      location: { reload: () => { reloads++ } },
+    },
     clearNuxtState: () => { clearedState++ },
     navigateTo: (path: string) => destinations ? destinations.push(path) : assert.fail('authorization should not redirect'),
   }
   new Function(...Object.keys(bindings), compiled)(...Object.values(bindings))
   assert.ok(exports.default)
   const { provide: { admin } } = exports.default(app)
-  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses, clearedState: () => clearedState }
+  return { admin, app, document, requests, listeners, sessionLosses: () => sessionLosses, clearedState: () => clearedState, reloads: () => reloads }
 }
 
 test('focus does not replace an in-flight authorization for the navigation destination', async () => {
@@ -189,4 +195,28 @@ test('a replacement admission with a mismatched actor clears private state witho
   assert.equal(h.admin.admittedRoute.value, null)
   assert.deepEqual(destinations, ['/'])
   assert.equal(h.sessionLosses(), 0)
+})
+
+
+test('a confirmed account switch reloads the ordinary profile shell during expected-actor admission', async () => {
+  const h = harness()
+  const revalidation = h.admin.revalidateSession('00000000-0000-4000-8000-000000000002')
+  h.requests[0]?.complete({ ...context, actor_user_id: '00000000-0000-4000-8000-000000000002' })
+  await revalidation
+
+  assert.equal(h.reloads(), 1)
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.equal(h.sessionLosses(), 0)
+})
+
+test('same-account session replacement keeps the ordinary administrative flow without reload', async () => {
+  const h = harness()
+  const revalidation = h.admin.revalidateSession(context.actor_user_id)
+  h.requests[0]?.complete({ ...context, available_operations: ['suspend_account'] })
+  await revalidation
+
+  assert.equal(h.reloads(), 0)
+  assert.equal((h.admin.context.value as typeof context | null)?.actor_user_id, context.actor_user_id)
+  assert.deepEqual((h.admin.context.value as typeof context | null)?.available_operations, ['suspend_account'])
 })

@@ -8,6 +8,7 @@ export default defineNuxtConfig({
   hooks: {
     'pages:extend'(pages) {
       pages.push({ name: 'b06-operation-recovery-probe', path: '/admin/b06-recovery', file: local('./B06RecoveryProbe.vue') })
+      pages.push({ name: 'b06-account-probe', path: '/b06-account-probe', file: local('./B06AccountProbe.vue') })
     },
   },
   vite: {

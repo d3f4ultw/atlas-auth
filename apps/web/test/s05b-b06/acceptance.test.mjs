@@ -652,3 +652,143 @@ test('replacement before page initialization never inherits or reconciles the ol
   assert.deepEqual(await status.json(), { operation_id: operationId, outcome: 'unknown' })
   assert.deepEqual(reconciliationReads, [])
 })
+
+for (const administrator of [true, false]) {
+  const scope = administrator ? 'administrative' : 'ordinary authenticated'
+  test(`account replacement isolates the profile on an ${scope} page`, { timeout: 60_000 }, async (t) => {
+    const previous = fixture('owner')
+    const replacement = fixture('admin')
+    assert.notEqual(previous.id, replacement.id)
+    const context = await browser.newContext()
+    t.after(() => context.close())
+    const installCookie = async label => context.addCookies([{
+      name: cookieName, value: await signedCookie(label), url: origin, httpOnly: true, sameSite: 'Lax',
+    }])
+    await installCookie('owner')
+    const page = await context.newPage()
+    const url = new URL(administrator ? '/admin/b06-recovery' : '/b06-account-probe', origin)
+    if (administrator) {
+      url.searchParams.set('target', fixture('otherTarget').id)
+      url.searchParams.set('unrelated', fixture('confirmedTarget').id)
+    }
+    await page.goto(url.href)
+    const probeId = administrator ? 'b06-recovery-probe' : 'b06-account-probe'
+    await page.waitForSelector(`#${probeId}[data-mounted="true"]`)
+    const name = page.locator('#profile-name')
+    await waitFor(async () => (await name.textContent()) === previous.profile)
+    const waitForDocument = () => page.waitForResponse(response => new URL(response.url()).pathname === url.pathname
+      && response.request().isNavigationRequest())
+    if (!administrator) {
+      await installCookie('admin')
+      const newDocument = waitForDocument()
+      await page.locator('#verify-after-switch').click()
+      assert.equal((await newDocument).status(), 200)
+      await waitFor(async () => (await name.textContent()) === replacement.profile)
+      assert.ok(!(await page.locator('body').textContent()).includes(previous.profile))
+      await authContinuity(context, 'admin')
+      return
+    }
+    assert.equal(await page.locator('#b06-recovery-probe').getAttribute('data-actor'), previous.id)
+
+    const { promise: releaseGate, resolve: releaseOldProfile } = Promise.withResolvers()
+    const { promise: oldReplySettled, resolve: settleOldReply } = Promise.withResolvers()
+    let oldRead
+    let oldReply
+    await page.addInitScript((previousName) => {
+      window.oldProfilePublished = false
+      new MutationObserver(() => {
+        if (document.querySelector('#profile-name')?.textContent === previousName) window.oldProfilePublished = true
+      }).observe(document, { subtree: true, childList: true, characterData: true })
+    }, previous.profile)
+    await page.route(requestUrl => requestUrl.pathname === '/api/bff/profile', async (route) => {
+      if (oldRead || route.request().method() !== 'GET') return route.continue()
+      oldRead = route.request()
+      const response = await route.fetch({ timeout: 10_000 })
+      oldReply = { status: response.status(), previousAccount: (await response.json()).profile?.display_name === previous.profile }
+      await releaseGate
+      try {
+        await route.fulfill({ response })
+      } catch (error) {
+        if (!oldRead.failure()) throw error
+      } finally {
+        settleOldReply()
+      }
+    })
+    try {
+      await page.locator('#refresh-profile').click()
+      await waitFor(() => oldReply, 15_000, 'the old profile request must reach the server before switching')
+      assert.deepEqual(oldReply, { status: 200, previousAccount: true })
+      await installCookie('admin')
+      await authContinuity(context, 'admin')
+      const newDocument = waitForDocument()
+      await page.locator('#refresh-auth').click()
+      assert.equal((await newDocument).status(), 200)
+      await waitFor(async () => (await name.textContent()) === replacement.profile,
+        20_000, 'the new account must get its own profile after readmission')
+      releaseOldProfile()
+      await oldReplySettled
+      assert.equal(await page.evaluate(() => window.oldProfilePublished), false,
+        'the replacement document must never publish the previous account profile')
+      assert.equal(await name.textContent(), replacement.profile)
+      assert.ok(!(await page.locator('body').textContent()).includes(previous.profile))
+      assert.equal(await page.locator('#b06-recovery-probe').getAttribute('data-actor'), replacement.id)
+      await authContinuity(context, 'admin')
+    } finally {
+      releaseOldProfile()
+      await page.unrouteAll({ behavior: 'ignoreErrors' })
+    }
+  })
+}
+
+test('confirmation receipt uncertainty releases the pending lock without dispatching an effect', { timeout: 60_000 }, async (t) => {
+  const faultFile = process.env.B06_CONFIRMATION_FAULT_FILE
+  const proxyPath = process.env.B06_PROXY_EVENTS
+  assert.ok(faultFile && proxyPath, 'the isolated confirmation fixture must be configured')
+  const owner = fixture('owner')
+  const target = fixture('confirmationTarget')
+  const context = await browser.newContext()
+  t.after(async () => {
+    if (existsSync(faultFile)) unlinkSync(faultFile)
+    await context.close()
+  })
+  await context.addCookies([{
+    name: cookieName, value: await signedCookie('owner'), url: origin, httpOnly: true, sameSite: 'Lax',
+  }])
+  const page = await context.newPage()
+  const url = new URL('/admin/b06-recovery', origin)
+  url.searchParams.set('target', target.id)
+  url.searchParams.set('unrelated', fixture('otherTarget').id)
+  await page.goto(url.href)
+  await page.waitForSelector('#b06-recovery-probe[data-mounted="true"]')
+  await waitFor(async () => parseOutput(await page.locator('#target-user').textContent())?.assigned_role === 'user')
+  const baseline = events(proxyPath).length
+  const statusRequests = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path.startsWith('/api/bff/admin/operations/')) statusRequests.push(path)
+  })
+  await page.locator('#password').fill(owner.password)
+  await page.locator('#totp').fill(totp(owner.totpSecret))
+  writeFileSync(faultFile, 'uncertain-proof-receipt\n', { flag: 'wx', mode: 0o600 })
+  const rejected = page.waitForResponse(response => response.request().method() === 'PATCH'
+    && new URL(response.url()).pathname === `/api/bff/admin/users/${target.id}/role`)
+  await page.locator('#submit-role-change').click()
+  const response = await rejected
+  assert.equal(response.status(), 503)
+  assert.deepEqual(await response.json(), { statusCode: 503, statusMessage: 'ADMIN_CONFIRMATION_UNAVAILABLE' })
+  await waitFor(async () => (await page.locator('#failure').textContent()) === 'ADMIN_CONFIRMATION_UNAVAILABLE')
+  assert.equal(await page.locator('#pending').getAttribute('data-phase'), '')
+  assert.deepEqual(await operationStorage(page), {})
+  const eventsAfter = events(proxyPath).slice(baseline)
+  const confirmation = eventsAfter.filter(event => event.kind === 'confirmation-fault')
+  assert.equal(confirmation.length, 1)
+  assert.equal(confirmation[0]?.upstream_status, 200)
+  const operationId = confirmation[0]?.operation_id
+  assert.match(operationId ?? '', /^[0-9a-f-]{36}$/)
+  assert.equal(eventsAfter.filter(event => event.kind === 'effect').length, 0)
+  assert.equal(parseOutput(await page.locator('#target-user').textContent())?.assigned_role, 'user')
+  const c08 = await context.request.get(`${origin}/api/bff/admin/operations/${operationId}`)
+  assert.equal(c08.status(), 200)
+  assert.deepEqual(await c08.json(), { operation_id: operationId, outcome: 'unknown' })
+  assert.deepEqual(statusRequests, [])
+})
