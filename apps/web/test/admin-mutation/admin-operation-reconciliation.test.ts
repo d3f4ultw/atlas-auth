@@ -75,6 +75,46 @@ test('bounded unknown and assurance denial retain the pending ID; confirmed sess
   assert.equal(operations.lastStatus.value, null)
 })
 
+test('confirmed confirmation-stage unavailability clears the pending ID while uncertain failures retain it', async () => {
+  for (const status of [503, 502]) {
+    const { operations, persisted, reads, invalidated } = fixture(async () => unknown)
+    const failure = { code: 'ADMIN_CONFIRMATION_UNAVAILABLE', status }
+    let submissions = 0
+    await assert.rejects(
+      operations.submit(operationId, impact, async () => {
+        submissions++
+        throw failure
+      }),
+      error => error === failure,
+    )
+    assert.equal(submissions, 1)
+    assert.equal(persisted.size, 0)
+    assert.equal(operations.pending.value, null)
+    assert.deepEqual(reads, [])
+    assert.deepEqual(invalidated, [])
+  }
+
+  for (const uncertain of [
+    { code: 'ADMIN_OUTCOME_UNKNOWN', status: 503 },
+    { code: 'ADMIN_SERVICE_UNAVAILABLE', status: 503 },
+    { code: 'ADMIN_OPERATION_CONFLICT', status: 409 },
+    { code: 'ADMIN_PROOF_CONSUMED', status: 409 },
+    { code: 'ADMIN_CONFIRMATION_UNAVAILABLE', status: 500 },
+  ]) {
+    const { operations, persisted, reads } = fixture(async () => unknown)
+    let submissions = 0
+    assert.deepEqual(await operations.submit(operationId, impact, async () => {
+      submissions++
+      throw uncertain
+    }), unknown)
+    await assert.rejects(operations.submit(operationId, impact, async () => { submissions++ }), /unresolved/)
+    assert.deepEqual(await operations.reconcile(), unknown)
+    assert.equal(submissions, 1)
+    assert.deepEqual(reads, [operationId, operationId, operationId])
+    assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+  }
+})
+
 test('acknowledged receipt invalidates only its impact and authenticated mail dispatch is independent', async () => {
   const submitted = { ...committed, dispatch_state: 'submitted' }
   const { operations, invalidated, persisted } = fixture(async () => submitted)

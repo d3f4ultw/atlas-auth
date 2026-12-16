@@ -413,3 +413,86 @@ test('C08 preserves exact-session outcome reconciliation through access-token re
     await context.close()
   }
 })
+
+test('a live tab preserves pending work through renewal and clears it on same-account session replacement', async () => {
+  const proxyPath = process.env.B06_PROXY_EVENTS
+  const baselineEffects = events(proxyPath).filter(event => event.kind === 'effect').length
+  const actor = fixture('alternate')
+  const replacement = fixture('owner')
+  const target = fixture('otherTarget')
+  assert.equal(actor.id, replacement.id)
+  assert.notEqual(actor.session, replacement.session)
+  const context = await browser.newContext()
+  async function installCookie(label, access) {
+    await context.addCookies([{
+      name: cookieName, value: await signedCookie(label, access), url: origin, httpOnly: true, sameSite: 'Lax',
+    }])
+  }
+  async function readSession() {
+    const response = await context.request.get(`${origin}/api/auth/session`)
+    assert.equal(response.status(), 200)
+    const session = await response.json()
+    assert.equal(session.user?.id, actor.id)
+    assert.match(session.adminSessionContinuity ?? '', /^[A-Za-z0-9_-]{43}$/)
+    const privateMaterial = [actor, replacement].flatMap(value => [value.session, value.access, value.refresh])
+    for (const material of privateMaterial) {
+      assert.ok(!JSON.stringify(session).includes(material), 'the session response must omit raw credentials and session IDs')
+    }
+    return session.adminSessionContinuity
+  }
+  try {
+    await installCookie('alternate')
+    const continuity = await readSession()
+    const preparation = await context.request.post(`${origin}/api/bff/admin/operation-references`, {
+      headers: { Origin: origin },
+      data: {
+        action: 'change_role',
+        target_user_id: target.id,
+        expected_target: {
+          assigned_role: target.role, status: target.status, email_verified: target.emailVerified, email: target.email,
+        },
+        parameters: { previous_role: 'user', new_role: 'support' },
+      },
+    })
+    assert.equal(preparation.status(), 200)
+    const { operation_id: operationId } = await preparation.json()
+    const page = await context.newPage()
+    const url = new URL('/admin/b06-recovery', origin)
+    url.searchParams.set('target', target.id)
+    url.searchParams.set('unrelated', target.id)
+    await page.goto(url.href)
+    await page.waitForSelector('#b06-recovery-probe[data-mounted="true"]')
+    await page.evaluate(id => sessionStorage.setItem('admin-pending-operation', id), operationId)
+    await page.reload()
+    const refresh = page.locator('#refresh-auth')
+    const pending = page.locator('#pending')
+    await waitFor(async () => (await pending.getAttribute('data-phase')) === 'unresolved'
+      && parseOutput(await page.locator('#last-status').textContent())?.outcome === 'unknown')
+
+    await installCookie('alternate', actor.expiredAccess)
+    const statusUrl = `${origin}/api/bff/admin/operations/${operationId}`
+    const renewed = await context.request.get(statusUrl)
+    assert.equal(renewed.status(), 200)
+    assert.deepEqual(await renewed.json(), { operation_id: operationId, outcome: 'unknown' })
+    assert.ok(renewed.headersArray().some(header => header.name.toLowerCase() === 'set-cookie'
+      && header.value.includes(cookieName)), 'Rust token rotation should reseal the browser cookie')
+    assert.ok(await readSession() === continuity, 'same-session renewal should preserve continuity')
+    await refresh.click()
+    await waitFor(async () => (await refresh.getAttribute('data-refresh-count')) === '1')
+    assert.deepEqual(await operationStorage(page), { 'admin-pending-operation': operationId })
+
+    await installCookie('owner')
+    assert.ok(await readSession() !== continuity, 'replacement session should have distinct continuity')
+    await refresh.click()
+    await waitFor(async () => (await refresh.getAttribute('data-refresh-count')) === '2')
+    assert.equal(await pending.getAttribute('data-phase'), '')
+    assert.deepEqual(await operationStorage(page), {})
+    const replaced = await context.request.get(statusUrl)
+    assert.equal(replaced.status(), 200)
+    assert.deepEqual(await replaced.json(), { operation_id: operationId, outcome: 'unknown' })
+    assert.equal(parseOutput(await page.locator('#target-user').textContent())?.assigned_role, 'user')
+    assert.equal(events(proxyPath).filter(event => event.kind === 'effect').length, baselineEffects)
+  } finally {
+    await context.close()
+  }
+})

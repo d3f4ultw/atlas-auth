@@ -4,12 +4,14 @@ definePageMeta({ middleware: 'admin', layout: 'authenticated' })
 const route = useRoute()
 const { context } = useAdminContext()
 const operation = useAdminOperationReconciliation()
+const { getSession } = useAuth()
 const target = useAdminUser(computed(() => String(route.query.target ?? '')))
 const unrelated = useAdminUser(computed(() => String(route.query.unrelated ?? '')))
 const password = ref('')
 const totpCode = ref('')
 const failure = ref('')
 const mounted = ref(false)
+const authRefreshed = ref(0)
 
 const targetId = String(route.query.target ?? '')
 
@@ -19,6 +21,11 @@ onMounted(async () => {
   mounted.value = true
   await operation?.reconcile()
 })
+
+async function refreshAuth() {
+  await getSession()
+  authRefreshed.value++
+}
 
 async function changeRole() {
   failure.value = ''
@@ -78,11 +85,14 @@ async function changeRole() {
     <label>TOTP <input id="totp" v-model="totpCode" inputmode="numeric" autocomplete="off"></label>
     <button id="submit-role-change" type="button" @click="changeRole">Change role</button>
     <button id="reconcile" type="button" @click="operation?.reconcile()">Reconcile</button>
+    <button id="refresh-auth" type="button" :data-refresh-count="authRefreshed" @click="refreshAuth">Refresh auth</button>
     <output id="failure">{{ failure }}</output>
-    <output id="pending" :data-operation-id="operation?.pending.value?.operationId ?? ''" :data-phase="operation?.pending.value?.phase ?? ''">
-      {{ operation?.pending.value?.phase ?? 'none' }}
-    </output>
-    <output id="last-status">{{ JSON.stringify(operation?.lastStatus.value ?? null) }}</output>
+    <template v-if="mounted">
+      <output id="pending" :data-operation-id="operation?.pending.value?.operationId ?? ''" :data-phase="operation?.pending.value?.phase ?? ''">
+        {{ operation?.pending.value?.phase ?? 'none' }}
+      </output>
+      <output id="last-status">{{ JSON.stringify(operation?.lastStatus.value ?? null) }}</output>
+    </template>
     <output id="target-user">{{ JSON.stringify(target.data.value) }}</output>
     <output id="unrelated-user">{{ JSON.stringify(unrelated.data.value) }}</output>
   </main>

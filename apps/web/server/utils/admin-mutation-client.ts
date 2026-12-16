@@ -318,8 +318,13 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
 
         if (proof.proof_id !== operationId) throw safeFailure(502)
       } catch (error) {
-        throw authFailure(error)
+        const failure = authFailure(error)
           ?? (error instanceof AdminMutationFailure ? error : safeFailure())
+        // A failed confirmation cannot reach the effect callback in this request
+        if (failure.code === 'ADMIN_SERVICE_UNAVAILABLE' || failure.code === 'ADMIN_INTERNAL_ERROR') {
+          throw new AdminMutationFailure(failure.status === 502 ? 502 : 503, 'ADMIN_CONFIRMATION_UNAVAILABLE')
+        }
+        throw failure
       }
 
       try {

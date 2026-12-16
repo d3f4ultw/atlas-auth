@@ -338,6 +338,7 @@ mod tests {
 
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
+            "POST /admin/operation-references",
             "POST /admin/confirmations",
             "POST /admin/users/{user_id}/password-recovery",
             "POST /admin/users/{user_id}/email-verification",
