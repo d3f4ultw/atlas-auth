@@ -79,14 +79,15 @@ export default defineNuxtPlugin((app) => {
     return () => activeReads.delete(invalidate)
   }
 
-  async function authorize(path: string): Promise<0 | 200 | 401 | 403 | 503 | 'guest'> {
+  async function authorize(path: string, expectedActor?: string): Promise<0 | 200 | 401 | 403 | 503 | 'guest'> {
     clear()
     const { signal } = controller
     try {
       const result = await read('context', '', {}, signal)
       if (signal.aborted) return 0
       if (!result?.capabilities?.includes('access_administrative_panel')) return 403
-      if (import.meta.client && actor && actor !== result.actor_user_id) {
+      if (expectedActor && result.actor_user_id !== expectedActor) return 403
+      if (import.meta.client && !expectedActor && actor && actor !== result.actor_user_id) {
         // Discard the previous identity's ordinary shell as well as administrative state
         window.location.reload()
         return 0
@@ -103,18 +104,35 @@ export default defineNuxtPlugin((app) => {
     }
   }
 
-  async function authorizeNavigation(path: string) {
+  async function authorizeNavigation(path: string, expectedActor?: string) {
     const attempt = Symbol()
     navigationAuthorization = attempt
     try {
-      return await authorize(path)
+      return await authorize(path, expectedActor)
     } finally {
       if (navigationAuthorization === attempt) navigationAuthorization = undefined
     }
   }
 
+  const isAdmin = () => [router.currentRoute.value.meta.middleware].flat().includes('admin')
+
+  async function revalidateSession(expectedActor: string): Promise<void> {
+    if (!isAdmin()) {
+      clear()
+      return
+    }
+    const authorization = authorizeNavigation(router.currentRoute.value.path, expectedActor)
+    const { signal } = controller
+    const status = await authorization
+    if (signal.aborted || status === 200) return
+    if (status === 401) {
+      await app.runWithContext(handleSessionLoss)
+    } else if (status !== 0) {
+      await app.runWithContext(() => navigateTo(status === 'guest' ? '/login' : '/', { replace: true }))
+    }
+  }
+
   if (import.meta.client) {
-    const isAdmin = () => [router.currentRoute.value.meta.middleware].flat().includes('admin')
     let recoveryPending = false
     router.beforeEach(to => {
       if (![to.meta.middleware].flat().includes('admin')) clear()
@@ -155,5 +173,5 @@ export default defineNuxtPlugin((app) => {
   }
 
   return { provide: { admin: { context, admittedRoute, generation, requests, read, clear, authorize: authorizeNavigation,
-    handleSessionLoss, signal: () => controller.signal, invalidateOperation, registerRead } } }
+    handleSessionLoss, signal: () => controller.signal, invalidateOperation, registerRead, revalidateSession } } }
 })

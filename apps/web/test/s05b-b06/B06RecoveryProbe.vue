@@ -86,6 +86,7 @@ async function changeRole() {
     <button id="submit-role-change" type="button" @click="changeRole">Change role</button>
     <button id="reconcile" type="button" @click="operation?.reconcile()">Reconcile</button>
     <button id="refresh-auth" type="button" :data-refresh-count="authRefreshed" @click="refreshAuth">Refresh auth</button>
+    <button id="refresh-unrelated" type="button" @click="unrelated.refresh()">Refresh other account</button>
     <output id="failure">{{ failure }}</output>
     <template v-if="mounted">
       <output id="pending" :data-operation-id="operation?.pending.value?.operationId ?? ''" :data-phase="operation?.pending.value?.phase ?? ''">

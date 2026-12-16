@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { ADMIN_PENDING_OPERATION_KEY, createAdminOperationReconciliation, type AdminOperationImpact } from '../../utils/admin-operation-reconciliation'
 
 const operationId = '00000000-0000-4000-8000-000000000001'
+const continuity = 'A'.repeat(43)
 const impact: AdminOperationImpact = { action: 'change_role', targetId: '00000000-0000-4000-8000-000000000002' }
 const committed = { operation_id: operationId, outcome: 'committed' }
 const unknown = { operation_id: operationId, outcome: 'unknown' }
@@ -27,7 +28,13 @@ function fixture(read: () => Promise<unknown>) {
     },
     delay: async () => {},
   }
-  return { operations: createAdminOperationReconciliation(options), options, persisted, invalidated, reads, sessionLosses: () => sessionLosses }
+  const operations = createAdminOperationReconciliation(options)
+  operations.setSessionContinuity(continuity)
+  return { operations, options, persisted, invalidated, reads, sessionLosses: () => sessionLosses }
+}
+
+function storedRecord(id: string, marker = continuity) {
+  return JSON.stringify({ operation_id: id, session_continuity: marker })
 }
 
 test('lost submission persists only the original ID, and recovery coalesces into one bounded read sequence', async () => {
@@ -36,7 +43,7 @@ test('lost submission persists only the original ID, and recovery coalesces into
   let sends = 0
   assert.deepEqual(await operations.submit(operationId, impact, async () => {
     sends++
-    assert.deepEqual([...persisted], [[ADMIN_PENDING_OPERATION_KEY, operationId]])
+    assert.deepEqual([...persisted], [[ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId)]])
     throw new Error('response lost')
   }), unknown)
   await assert.rejects(operations.submit(operationId, impact, async () => { sends++ }), /unresolved/)
@@ -44,6 +51,7 @@ test('lost submission persists only the original ID, and recovery coalesces into
   assert.deepEqual(invalidated, [])
 
   const reloaded = createAdminOperationReconciliation(options)
+  reloaded.setSessionContinuity(continuity)
   const first = reloaded.reconcile()
   assert.equal(reloaded.reconcile(), first)
   assert.deepEqual(await first, committed)
@@ -59,14 +67,14 @@ test('bounded unknown and assurance denial retain the pending ID; confirmed sess
     if (denial) throw denial
     return unknown
   })
-  persisted.set(ADMIN_PENDING_OPERATION_KEY, operationId)
+  persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
   assert.deepEqual(await operations.reconcile(), unknown)
   assert.equal(reads.length, 3)
   denial = { code: 'ADMIN_ASSURANCE_REQUIRED', status: 403 }
   assert.deepEqual(await operations.reconcile(), unknown)
   assert.equal(reads.length, 4)
   assert.equal(sessionLosses(), 0)
-  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
   assert.deepEqual(invalidated, [])
   denial = { code: 'SESSION_REVOKED', status: 401 }
   assert.equal(await operations.reconcile(), null)
@@ -111,7 +119,7 @@ test('confirmed confirmation-stage unavailability clears the pending ID while un
     assert.deepEqual(await operations.reconcile(), unknown)
     assert.equal(submissions, 1)
     assert.deepEqual(reads, [operationId, operationId, operationId])
-    assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+    assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
   }
 })
 
@@ -131,7 +139,7 @@ test('a late result from the previous session cannot publish or invalidate', asy
   let release!: (value: unknown) => void
   const unresolved = new Promise(resolve => { release = resolve })
   const { operations, persisted, invalidated } = fixture(async () => unresolved)
-  persisted.set(ADMIN_PENDING_OPERATION_KEY, operationId)
+  persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
   const first = operations.reconcile()
   operations.clearSession()
   release(committed)
@@ -140,23 +148,91 @@ test('a late result from the previous session cannot publish or invalidate', asy
   assert.equal(operations.lastStatus.value, null)
 })
 
+test('continuity gates restoration and legacy or replaced-session IDs are discarded without replay', async () => {
+  const { operations, persisted, reads } = fixture(async () => committed)
+  operations.setSessionContinuity(undefined)
+  persisted.set(ADMIN_PENDING_OPERATION_KEY, operationId)
+  operations.restore()
+  assert.equal(operations.pending.value, null)
+  assert.equal(await operations.reconcile(), null)
+  assert.deepEqual(reads, [])
+  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+
+  operations.setSessionContinuity(continuity)
+  assert.equal(operations.pending.value, null)
+  assert.equal(persisted.size, 0)
+  assert.deepEqual(reads, [])
+
+  persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
+  operations.setSessionContinuity(continuity)
+  assert.deepEqual(operations.pending.value, { operationId, phase: 'unresolved' })
+  operations.setSessionContinuity(undefined)
+  assert.deepEqual(operations.pending.value, { operationId, phase: 'unresolved' })
+  assert.equal(await operations.reconcile(), null)
+  operations.setSessionContinuity('B'.repeat(43))
+  assert.equal(operations.pending.value, null)
+  assert.equal(persisted.size, 0)
+  assert.deepEqual(reads, [])
+
+  persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
+  const replacement = 'C'.repeat(43)
+  operations.setSessionContinuity(replacement)
+  assert.equal(operations.pending.value, null)
+  assert.equal(persisted.size, 0)
+  assert.deepEqual(reads, [])
+})
+
+test('missing continuity suppresses late reads and submissions, while confirmed clear blocks later sends', async () => {
+  let releaseRead!: (value: unknown) => void
+  const readResult = new Promise(resolve => { releaseRead = resolve })
+  const readFixture = fixture(() => readResult)
+  readFixture.persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
+  const reconciling = readFixture.operations.reconcile()
+  await Promise.resolve()
+  readFixture.operations.setSessionContinuity(undefined)
+  releaseRead(committed)
+  assert.equal(await reconciling, null)
+  assert.equal(readFixture.persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
+  assert.equal(readFixture.operations.pending.value?.operationId, operationId)
+  assert.deepEqual(readFixture.invalidated, [])
+
+  readFixture.operations.clearSession()
+  let sends = 0
+  await assert.rejects(readFixture.operations.submit(operationId, impact, async () => { sends++ }), /continuity is unavailable/)
+  assert.equal(sends, 0)
+
+  let releaseSend!: (value: unknown) => void
+  const sendResult = new Promise(resolve => { releaseSend = resolve })
+  readFixture.operations.setSessionContinuity(continuity)
+  const submitting = readFixture.operations.submit(operationId, impact, () => sendResult)
+  await Promise.resolve()
+  readFixture.operations.setSessionContinuity(undefined)
+  releaseSend(committed)
+  assert.deepEqual(await submitting, unknown)
+  assert.equal(readFixture.operations.lastStatus.value, null, 'a late receipt must not publish into an unverified session')
+  assert.equal(readFixture.persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
+  assert.deepEqual(readFixture.invalidated, [])
+})
+
 test('two same-actor tabs keep independent pending IDs and reconcile independently', async () => {
   const otherOperationId = '00000000-0000-4000-8000-000000000003'
   const firstTab = fixture(async () => ({ operation_id: operationId, outcome: 'committed' }))
   const secondTab = fixture(async () => ({ operation_id: otherOperationId, outcome: 'unknown' }))
 
-  firstTab.persisted.set(ADMIN_PENDING_OPERATION_KEY, operationId)
-  secondTab.persisted.set(ADMIN_PENDING_OPERATION_KEY, otherOperationId)
+  firstTab.persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(operationId))
+  secondTab.persisted.set(ADMIN_PENDING_OPERATION_KEY, storedRecord(otherOperationId))
   const firstController = createAdminOperationReconciliation(firstTab.options)
   const secondController = createAdminOperationReconciliation(secondTab.options)
+  firstController.setSessionContinuity(continuity)
+  secondController.setSessionContinuity(continuity)
 
   assert.deepEqual(await firstController.reconcile(), { operation_id: operationId, outcome: 'committed' })
   assert.equal(firstTab.persisted.size, 0)
-  assert.equal(secondTab.persisted.get(ADMIN_PENDING_OPERATION_KEY), otherOperationId)
+  assert.equal(secondTab.persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(otherOperationId))
   assert.deepEqual(firstTab.reads, [operationId])
 
   assert.deepEqual(await secondController.reconcile(), { operation_id: otherOperationId, outcome: 'unknown' })
-  assert.equal(secondTab.persisted.get(ADMIN_PENDING_OPERATION_KEY), otherOperationId)
+  assert.equal(secondTab.persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(otherOperationId))
   assert.deepEqual(secondTab.reads, [otherOperationId, otherOperationId, otherOperationId])
 })
 
@@ -173,7 +249,7 @@ test('an in-flight submission blocks a second callback in the same tab', async (
   })
   await Promise.resolve()
   assert.equal(operations.pending.value?.phase, 'submitting')
-  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
 
   await assert.rejects(
     operations.submit('00000000-0000-4000-8000-000000000004', impact, async () => {
@@ -184,7 +260,7 @@ test('an in-flight submission blocks a second callback in the same tab', async (
   )
   assert.equal(firstSends, 1)
   assert.equal(secondSends, 0)
-  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), operationId)
+  assert.equal(persisted.get(ADMIN_PENDING_OPERATION_KEY), storedRecord(operationId))
 
   release(committed)
   assert.deepEqual(await first, committed)

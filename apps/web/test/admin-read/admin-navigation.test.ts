@@ -18,7 +18,7 @@ const context = {
   available_operations: [],
 }
 
-function harness(hydrating = false) {
+function harness(hydrating = false, destinations?: string[]) {
   const route = { path: '/admin/current', meta: { middleware: 'admin' } }
   const listeners = new Map<string, () => unknown>()
   const document = {
@@ -35,6 +35,7 @@ function harness(hydrating = false) {
   let clearedState = 0
   const exports: { default?: (app: unknown) => { provide: { admin: {
       authorize: (path: string) => Promise<number>
+      revalidateSession: (expectedActor: string) => Promise<void>
       context: { value: unknown }
       admittedRoute: { value: string | null }
       invalidateOperation: (impact?: { action: 'suspend_account', targetId: string }) => Promise<void>
@@ -56,7 +57,7 @@ function harness(hydrating = false) {
     document,
     window: { addEventListener: (name: string, listener: () => unknown) => listeners.set(name, listener) },
     clearNuxtState: () => { clearedState++ },
-    navigateTo: () => assert.fail('authorization should not redirect'),
+    navigateTo: (path: string) => destinations ? destinations.push(path) : assert.fail('authorization should not redirect'),
   }
   new Function(...Object.keys(bindings), compiled)(...Object.values(bindings))
   assert.ok(exports.default)
@@ -154,4 +155,38 @@ test('queued operation checks from a previous route admission do not issue anoth
 
   assert.equal(h.requests.length, 2)
   assert.equal(h.admin.admittedRoute.value, '/admin/next')
+})
+
+test('session replacement aborts obsolete admission work before publishing fresh context', async () => {
+  const h = harness()
+  const obsolete = h.admin.authorize('/admin/old')
+  const obsoleteSignal = h.requests[0]!.signal
+
+  const revalidation = h.admin.revalidateSession(context.actor_user_id)
+  assert.equal(obsoleteSignal.aborted, true)
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.equal(h.requests.length, 2)
+  await h.listeners.get('focus')?.()
+  assert.equal(h.requests.length, 2, 'focus cannot supersede the replacement admission')
+  h.requests[1]?.complete(context)
+  await revalidation
+  h.requests[0]?.complete({ ...context, assigned_role: 'support' })
+  assert.equal(await obsolete, 0)
+
+  assert.equal(h.admin.context.value, context)
+  assert.equal(h.admin.admittedRoute.value, '/admin/current')
+})
+
+test('a replacement admission with a mismatched actor clears private state without session loss', async () => {
+  const destinations: string[] = []
+  const h = harness(false, destinations)
+  const revalidation = h.admin.revalidateSession('00000000-0000-4000-8000-000000000002')
+  h.requests[0]?.complete(context)
+  await revalidation
+
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+  assert.deepEqual(destinations, ['/'])
+  assert.equal(h.sessionLosses(), 0)
 })
