@@ -1,3 +1,4 @@
+import { isAdminUuid } from './admin-id'
 import { getResponseHeader, setResponseHeader, splitCookiesString } from 'h3'
 import { synchronizeRequestCookies } from './admin-cookie-propagation'
 
@@ -88,8 +89,7 @@ export function createAdminReader() {
     kind: K, id: string, query: PageQuery, signal: AbortSignal,
   ) {
     const target = kind === 'user' || kind === 'sessions' || kind === 'manageableSessions'
-    if (target && (id === '00000000-0000-0000-0000-000000000000'
-      || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id))) {
+    if (target && !isAdminUuid(id)) {
       throw createError({ statusCode: 400 })
     }
     const path = target ? 'users/' + id + (kind === 'sessions' ? '/sessions'

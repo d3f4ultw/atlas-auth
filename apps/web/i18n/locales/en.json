@@ -3,6 +3,206 @@
     "title": "Navigation",
     "description": "Main authenticated navigation"
   },
+  "admin": {
+    "title": "Administration",
+    "navigation": {
+      "users": "Users",
+      "audit": "Audit log",
+      "open": "Open navigation menu",
+      "close": "Close navigation menu",
+      "toggle": "Toggle navigation"
+    },
+    "users": {
+      "title": "Users",
+      "description": "Review user accounts, assigned roles, and account status.",
+      "loading": "Loading users…",
+      "error": "Users could not be loaded. Try again.",
+      "search": {
+        "label": "Search by email",
+        "placeholder": "Full or partial email",
+        "invalid": "Enter a valid email search of up to 254 characters."
+      },
+      "actions": {
+        "search": "Search",
+        "clearSearch": "Clear search",
+        "refresh": "Refresh"
+      },
+      "columns": {
+        "email": "Email",
+        "role": "Assigned role",
+        "status": "Account status",
+        "emailVerification": "Email verification"
+      },
+      "roles": {
+        "user": "User",
+        "support": "Support",
+        "admin": "Administrator"
+      },
+      "statuses": {
+        "active": "Active",
+        "pending_verification": "Pending verification",
+        "disabled": "Disabled",
+        "locked": "Locked",
+        "suspended": "Suspended"
+      },
+      "verification": {
+        "verified": "Verified",
+        "unverified": "Not verified"
+      },
+      "empty": {
+        "title": "No users yet",
+        "description": "User accounts will appear here when they are available."
+      },
+      "noResults": {
+        "title": "No users found",
+        "description": "Try another email address or clear the search."
+      },
+      "table": {
+        "caption": "User accounts"
+      },
+      "pagination": {
+        "label": "User list pages",
+        "summary": "Showing {start}–{end} of {total} users",
+        "previous": "Previous",
+        "next": "Next"
+      },
+      "detail": {
+        "breadcrumbLabel": "Breadcrumb",
+        "title": "User account",
+        "description": "Review the account details available to your administrative role.",
+        "accountSection": "User account details",
+        "loading": "Loading account details…",
+        "error": "Account details could not be loaded. Try again.",
+        "unavailable": "This account is unavailable."
+      },
+      "sessions": {
+        "title": "Sessions",
+        "description": "Session dates and times are shown in UTC.",
+        "loading": "Loading sessions…",
+        "error": "Sessions could not be loaded. Try again.",
+        "empty": "No sessions are available for this account.",
+        "neverSeen": "Not recorded",
+        "tableCaption": "User sessions",
+        "columns": {
+          "device": "Device",
+          "state": "State",
+          "created": "Created",
+          "lastSeen": "Last seen",
+          "expires": "Expires"
+        },
+        "devices": {
+          "desktop": "Desktop",
+          "mobile": "Mobile",
+          "tablet": "Tablet",
+          "unknown": "Unknown device"
+        },
+        "states": {
+          "active": "Active",
+          "revoked": "Revoked"
+        },
+        "pagination": {
+          "label": "User session pages",
+          "summary": "Page {page}",
+          "previous": "Previous",
+          "next": "Next"
+        }
+      }
+    },
+    "audit": {
+      "title": "Audit log",
+      "description": "Review administrative events and their recorded outcomes.",
+      "refresh": "Refresh audit log",
+      "events": "Administrative audit events",
+      "loading": "Loading audit events…",
+      "error": "Audit events could not be loaded. Try again.",
+      "empty": {
+        "title": "No audit events found",
+        "description": "There are no events for this page and filter."
+      },
+      "filter": {
+        "label": "Filter by target user ID",
+        "placeholder": "Enter a user ID",
+        "invalid": "Enter a valid non-empty user ID.",
+        "apply": "Apply filter",
+        "clear": "Clear filter"
+      },
+      "columns": {
+        "date": "Date and time (UTC)",
+        "actor": "Actor",
+        "actorKind": "Actor type",
+        "actorEmail": "Current actor email",
+        "actorDisplayName": "Current actor display name",
+        "actorRole": "Actor role at event",
+        "actorId": "Actor ID",
+        "action": "Action",
+        "target": "Target",
+        "targetEmail": "Current target email",
+        "targetDisplayName": "Current target display name",
+        "targetId": "Target ID",
+        "outcome": "Outcome",
+        "reason": "Reason",
+        "beforeRole": "Previous role",
+        "afterRole": "New role",
+        "beforeStatus": "Previous status",
+        "afterStatus": "New status",
+        "eventId": "Event ID"
+      },
+      "actions": {
+        "owner_provisioned": "Owner provisioned",
+        "role_changed": "Role changed",
+        "user_suspended": "Account suspended",
+        "user_disabled": "Account disabled",
+        "user_reactivated": "Account reactivated",
+        "sessions_revoked": "Sessions revoked",
+        "administrative_recovery_dispatched": "Password recovery requested",
+        "email_verification_dispatched": "Email verification requested",
+        "password_recovery_requested": "Password recovery requested",
+        "email_verification_requested": "Email verification requested"
+      },
+      "reasons": {
+        "owner_provisioning": "Owner provisioning",
+        "role_assignment": "Role assignment",
+        "status_change": "Account status change",
+        "session_revocation": "Session revocation",
+        "recovery_dispatch": "Password recovery dispatch",
+        "verification_dispatch": "Email verification dispatch",
+        "unauthorized": "Unauthorized",
+        "invalid_target": "Invalid target",
+        "invalid_state": "Invalid state",
+        "protected_owner": "Protected owner"
+      },
+      "roles": {
+        "user": "User",
+        "support": "Support",
+        "admin": "Administrator",
+        "owner": "Owner"
+      },
+      "outcomes": {
+        "success": "Success",
+        "denied": "Denied"
+      },
+      "actorKinds": {
+        "user": "User",
+        "private_provisioner": "Private provisioner"
+      },
+      "privateProvisioner": "Private provisioner",
+      "notRecorded": "Not recorded",
+      "identityUnavailable": "Identity unavailable",
+      "viewDetails": "Details",
+      "viewDetailsFor": "View details for {action}",
+      "detail": {
+        "title": "Audit event details",
+        "description": "Recorded event data and current account identities.",
+        "close": "Close event details"
+      },
+      "pagination": {
+        "label": "Audit log pages",
+        "summary": "Page {page}",
+        "previous": "Previous",
+        "next": "Next"
+      }
+    }
+  },
   "common": {
     "retry": "Retry"
   },
@@ -403,9 +603,9 @@
           "validation": "Please check the entered values.",
           "visitRequired": "Your Two-Factor management visit has ended. Confirm access again to continue.",
           "serviceUnavailable": "The service is unavailable. Please try again later.",
-        "network": "Network error. Please check your connection and try again.",
-        "connectionError": "Unable to verify your session. Please try again.",
-        "generic": "Something went wrong. Please try again later."
+          "network": "Network error. Please check your connection and try again.",
+          "connectionError": "Unable to verify your session. Please try again.",
+          "generic": "Something went wrong. Please try again later."
         },
         "toasts": {
           "enabled": "Two-factor authentication enabled",

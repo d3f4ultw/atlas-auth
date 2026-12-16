@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import ts from 'typescript'
+import { canAccessAdminSection, getAdminSection } from '../../utils/admin-sections'
 
 const browserSource = readFileSync(new URL('../../plugins/admin.ts', import.meta.url), 'utf8')
   .replaceAll('import.meta.client', 'true')
@@ -18,8 +19,8 @@ const context = {
   available_operations: [],
 }
 
-function harness(hydrating = false, destinations?: string[]) {
-  const route = { path: '/admin/current', meta: { middleware: 'admin' } }
+function harness(hydrating = false, destinations?: string[], section?: 'users' | 'audit') {
+  const route = { path: '/admin/current', meta: { middleware: 'admin' as const, adminSection: section } }
   const listeners = new Map<string, () => unknown>()
   const document = {
     hidden: false,
@@ -46,12 +47,14 @@ function harness(hydrating = false, destinations?: string[]) {
     exports,
     require: (path: string) => path.includes('reload-for-account-change')
       ? { reloadForAccountChange: () => { reloads++ } }
+      : path.includes('admin-sections')
+      ? { canAccessAdminSection, getAdminSection }
       : {
           createAdminReader: () => (_kind: string, _id: string, _query: unknown, signal: AbortSignal) =>
             new Promise(resolve => requests.push({ kind: _kind, signal, complete: (value = context) => resolve(value) })),
         },
     defineNuxtPlugin: (plugin: unknown) => plugin,
-    useRouter: () => ({ currentRoute: { value: route }, beforeEach: () => {} }),
+    useRouter: () => ({ currentRoute: { value: route }, resolve: () => route, beforeEach: () => {} }),
     useAuthSessionLoss: () => ({ handleSessionLoss: () => { sessionLosses++ } }),
     useState: (key: string, initial: () => unknown) => ({
       value: key === 'admin-context' ? context : key === 'admin-route' ? route.path : initial(),
@@ -84,6 +87,20 @@ test('focus does not replace an in-flight authorization for the navigation desti
   assert.equal(await authorization, 200)
   assert.equal(h.admin.admittedRoute.value, '/admin/destination')
   assert.equal(h.sessionLosses(), 0)
+})
+
+test('admission does not publish context for a protected section without its capability', async () => {
+  const h = harness(false, undefined, 'audit')
+  const authorization = h.admin.authorize('/admin/current')
+  h.requests[0]?.complete({ ...context, capabilities: ['access_administrative_panel', 'list_users'] })
+  assert.equal(await authorization, 403)
+  assert.equal(h.admin.context.value, null)
+  assert.equal(h.admin.admittedRoute.value, null)
+
+  const next = h.admin.authorize('/admin/current')
+  h.requests[1]?.complete({ ...context, capabilities: ['access_administrative_panel', 'view_administrative_audit'] })
+  assert.equal(await next, 200)
+  assert.equal(h.admin.admittedRoute.value, '/admin/current')
 })
 
 test('admission invalidated by visibility during hydration recovers at suspense resolution', async () => {
