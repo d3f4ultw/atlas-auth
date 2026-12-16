@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { computed, effectScope, nextTick, onScopeDispose, readonly, ref, toValue, watch, type EffectScope } from 'vue'
-import { useAdminUsers } from '../../composables/useAdminContext'
+import { useAdminManageableSessions, useAdminUser, useAdminUsers } from '../../composables/useAdminContext'
 
 const actorA = '00000000-0000-4000-8000-000000000001'
 const actorB = '00000000-0000-4000-8000-000000000002'
@@ -17,6 +17,8 @@ interface AdminState {
   signal: () => AbortSignal
   read: (kind: string, id: string, query: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
   clear: () => void
+  invalidateOperation: (impact?: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string }) => Promise<void>
+  registerRead: (invalidate: (impact: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string } | undefined, phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined) => () => void
 }
 
 interface Deferred<T> {
@@ -75,6 +77,7 @@ function createHarness(initialActor = actorA) {
   states.clear()
   let idSequence = 0
   const calls: RequestCall[] = []
+  const activeReads = new Set<(impact: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string } | undefined, phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined>()
   let controller = new AbortController()
   const admin = {
     context: ref<unknown>(contextFor(initialActor)),
@@ -87,6 +90,14 @@ function createHarness(initialActor = actorA) {
       const context = admin.context.value as { actor_user_id?: string } | null
       calls.push({ actor: context?.actor_user_id, kind, id, query, signal, deferred: pending })
       return pending.promise
+    },
+    registerRead(invalidate: (impact: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string } | undefined, phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined) {
+      activeReads.add(invalidate)
+      return () => activeReads.delete(invalidate)
+    },
+    async invalidateOperation(impact?: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string }) {
+      const selected = [...activeReads].filter(invalidate => invalidate(impact, 'evict') === true)
+      await Promise.all(selected.map(invalidate => invalidate(impact, 'refresh')))
     },
     clear() {
       admin.generation.value++
@@ -140,7 +151,23 @@ function createHarness(initialActor = actorA) {
     return resource
   }
 
-  return { admin, calls, mountUsers }
+  function mountUser(id: string) {
+    const scope = effectScope()
+    scopes.push(scope)
+    let resource!: ReturnType<typeof useAdminUser>
+    scope.run(() => { resource = useAdminUser(id) })
+    return resource
+  }
+
+  function mountManageableSessions(id: string) {
+    const scope = effectScope()
+    scopes.push(scope)
+    let resource!: ReturnType<typeof useAdminManageableSessions>
+    scope.run(() => { resource = useAdminManageableSessions(id) })
+    return resource
+  }
+
+  return { admin, calls, mountUsers, mountUser, mountManageableSessions }
 }
 
 async function settle() {
@@ -301,4 +328,75 @@ test('a generation change invalidates a pending result and leaves it cleared whe
   assert.equal(resource.data.value, null)
   assert.equal(resource.error.value, null)
   assert.equal(resource.pending.value, false)
+})
+
+test('a known operation invalidates only observed dependencies for its target and stale reads stay cleared', async () => {
+  const harness = createHarness()
+  const affected = harness.mountUser(actorB)
+  const unaffected = harness.mountUser('00000000-0000-4000-8000-000000000004')
+  const stale = harness.calls[0]!
+  const unaffectedCall = harness.calls[1]!
+
+  const invalidation = harness.admin.invalidateOperation({ action: 'suspend_account', targetId: actorB })
+  assert.equal(harness.calls.length, 3)
+  assert.equal(harness.calls[2]!.kind, 'user')
+  assert.equal(harness.calls[2]!.id, actorB)
+  assert.equal(unaffected.pending.value, true)
+
+  stale.deferred.resolve({ user_id: actorB })
+  await settle()
+  assert.equal(affected.data.value, null)
+  unaffectedCall.deferred.resolve({ user_id: '00000000-0000-4000-8000-000000000004' })
+  harness.calls[2]!.deferred.resolve({ user_id: actorB })
+  await invalidation
+  await settle()
+  assert.equal((affected.data.value as { user_id?: string } | null)?.user_id, actorB)
+  assert.equal((unaffected.data.value as { user_id?: string } | null)?.user_id, '00000000-0000-4000-8000-000000000004')
+})
+
+test('operation-ID-only reload refreshes active manageable-session reads without touching generation', async () => {
+  const harness = createHarness()
+  const read = harness.mountManageableSessions(actorB)
+  const first = harness.calls[0]!
+  assert.equal(first.kind, 'manageableSessions')
+  assert.equal(first.id, actorB)
+
+  const invalidation = harness.admin.invalidateOperation()
+  assert.equal(harness.admin.generation.value, 0)
+  assert.equal(harness.calls.length, 2)
+  assert.equal(harness.calls[1]!.kind, 'manageableSessions')
+
+  first.deferred.resolve({ items: [{ management_id: 'session-1' }] })
+  await settle()
+  assert.equal(read.data.value, null)
+  harness.calls[1]!.deferred.resolve({ items: [{ management_id: 'session-2' }] })
+  await invalidation
+  await settle()
+  assert.equal((read.data.value as { items?: { management_id: string }[] } | null)?.items?.[0]?.management_id, 'session-2')
+})
+
+test('selected shared-key owners evict before refresh so the active reads keep deduplication', async () => {
+  const harness = createHarness()
+  const first = harness.mountUser(actorB)
+  const second = harness.mountUser(actorB)
+  assert.equal(harness.calls.length, 1)
+
+  const invalidation = harness.admin.invalidateOperation({ action: 'disable_account', targetId: actorB })
+  assert.equal(harness.calls.length, 2)
+  harness.calls[1]!.deferred.resolve({ user_id: actorB })
+  await invalidation
+  assert.equal(first.data.value, second.data.value)
+})
+
+test('same-actor context refresh preserves resource snapshots without blanket reads', async () => {
+  const harness = createHarness()
+  const resource = harness.mountUser(actorB)
+  harness.calls[0]!.deferred.resolve({ user_id: actorB })
+  await settle()
+  assert.equal((resource.data.value as { user_id?: string } | null)?.user_id, actorB)
+
+  harness.admin.context.value = { ...contextFor(actorA), available_operations: [] }
+  await settle()
+  assert.equal(harness.calls.length, 1)
+  assert.equal((resource.data.value as { user_id?: string } | null)?.user_id, actorB)
 })

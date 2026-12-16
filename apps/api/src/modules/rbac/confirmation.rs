@@ -27,6 +27,73 @@ use super::{
 };
 
 const CONFIRMATION_SECONDS: i64 = 300;
+const OPERATION_REFERENCE_SECONDS: i64 = 300;
+const OPERATION_REFERENCE_KEY_DOMAIN: &[u8] = b"atlas-auth:admin-operation-reference:key:v1";
+
+/// A prepared reference authenticates intent and carries no action authority
+pub(crate) struct OperationReference {
+    pub(crate) operation_id: Uuid,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) tag: String,
+}
+
+#[derive(Clone, Copy)]
+struct ReferenceIntent<'a> {
+    actor_id: Uuid,
+    session_id: Uuid,
+    security_epoch: i64,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &'a ExpectedTarget,
+}
+
+impl ReferenceIntent<'_> {
+    fn tag(&self, secret: &[u8], operation_id: Uuid, expires_at: DateTime<Utc>) -> String {
+        let key = crypto::hmac_sha256(secret, OPERATION_REFERENCE_KEY_DOMAIN);
+        let mut message = Vec::new();
+        message.extend_from_slice(operation_id.as_bytes());
+        message.extend_from_slice(&expires_at.timestamp().to_be_bytes());
+        message.extend_from_slice(&expires_at.timestamp_subsec_nanos().to_be_bytes());
+        message.extend_from_slice(self.actor_id.as_bytes());
+        message.extend_from_slice(self.session_id.as_bytes());
+        message.extend_from_slice(&self.security_epoch.to_be_bytes());
+        message.extend_from_slice(self.target_id.as_bytes());
+        message.extend_from_slice(&self.operation.parameters_digest());
+        message.push(u8::from(self.expected.email_verified));
+        for field in [
+            self.operation.action_tag(),
+            self.expected.assigned_role.as_str(),
+            self.expected.status.as_str(),
+            self.expected.email.as_str(),
+        ] {
+            message.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            message.extend_from_slice(field.as_bytes());
+        }
+        hex::encode(crypto::hmac_sha256(&key, &message))
+    }
+
+    fn validate(
+        &self,
+        secret: &[u8],
+        reference: &OperationReference,
+        now: DateTime<Utc>,
+    ) -> Result<(), MutationError> {
+        if reference.operation_id.is_nil()
+            || reference.expires_at <= now
+            || !tokens::constant_time_eq(
+                &self.tag(secret, reference.operation_id, reference.expires_at),
+                &reference.tag,
+            )
+        {
+            return Err(invalid_operation_reference());
+        }
+        Ok(())
+    }
+}
+
+fn invalid_operation_reference() -> MutationError {
+    AppError::Validation("invalid administrative operation reference".into()).into()
+}
 
 /// The secret is intentionally neither serializable, cloneable nor printable
 pub(crate) struct IssuedActionProof {
@@ -190,7 +257,7 @@ async fn issue_proof(
     operation: SensitiveOperation,
     primary: VerifiedPrimary,
     totp_verified_at: DateTime<Utc>,
-    challenge_expires_at: Option<DateTime<Utc>>,
+    reference: Option<&OperationReference>,
 ) -> Result<IssuedActionProof, MutationError> {
     let scope = lock_scope_for_issuance(
         tx,
@@ -201,38 +268,28 @@ async fn issue_proof(
     )
     .await?;
     let now = database_time(tx).await?;
+    if reference.is_some_and(|reference| reference.expires_at <= now) {
+        return Err(invalid_operation_reference());
+    }
     if scope.actor_epoch != primary.security_epoch
         || scope.target_state_digest != primary.target_state_digest
         || operation.action_tag() != primary.action
         || operation.parameters_digest() != primary.parameters_digest
         || !evidence_is_fresh(primary.verified_at, totp_verified_at, now)
-        || challenge_expires_at.is_some_and(|expires_at| expires_at <= now)
     {
         return Err(MutationError::ConfirmationFailed);
     }
 
-    let mut id = Uuid::new_v4();
-    for attempt in 0..3 {
-        let occupied: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(AppError::from)?;
-        if !occupied {
-            break;
+    let id = match reference {
+        Some(reference) => {
+            ensure_reference_available(tx, reference.operation_id).await?;
+            reference.operation_id
         }
-        if attempt == 2 {
-            return Err(MutationError::App(AppError::Internal(
-                "unable to allocate administrative proof identity".into(),
-            )));
-        }
-        id = Uuid::new_v4();
-    }
+        None => allocate_proof_id(tx).await?,
+    };
     let secret = tokens::generate_refresh_token();
     let secret_hash = tokens::hash_refresh_token(&secret);
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO public.administrative_action_proofs \
          (id, secret_hash, actor_user_id, actor_session_id, target_user_id, action, \
           parameters_digest, target_state_digest, administrative_security_epoch, \
@@ -252,8 +309,18 @@ async fn issue_proof(
     .bind(primary.verified_at)
     .bind(totp_verified_at)
     .execute(&mut **tx)
-    .await
-    .map_err(AppError::from)?;
+    .await;
+    if reference.is_some()
+        && inserted.as_ref().is_err_and(|error| {
+            error.as_database_error().is_some_and(|error| {
+                error.code().as_deref() == Some("23505")
+                    && error.constraint() == Some("administrative_action_proofs_pkey")
+            })
+        })
+    {
+        return Err(MutationError::OperationConflict);
+    }
+    inserted.map_err(AppError::from)?;
     let final_scope = lock_scope_for_issuance(
         tx,
         primary.actor_id,
@@ -263,10 +330,12 @@ async fn issue_proof(
     )
     .await?;
     let final_time = database_time(tx).await?;
+    if reference.is_some_and(|reference| reference.expires_at <= final_time) {
+        return Err(invalid_operation_reference());
+    }
     if final_scope.actor_epoch != primary.security_epoch
         || final_scope.target_state_digest != primary.target_state_digest
         || !evidence_is_fresh(primary.verified_at, totp_verified_at, final_time)
-        || challenge_expires_at.is_some_and(|expires_at| expires_at <= final_time)
     {
         return Err(MutationError::ConfirmationFailed);
     }
@@ -274,6 +343,89 @@ async fn issue_proof(
         id,
         secret,
         expires_at: effective_expiration(primary.verified_at, totp_verified_at),
+    })
+}
+
+async fn allocate_proof_id(tx: &mut Transaction<'_, Postgres>) -> AppResult<Uuid> {
+    for _ in 0..3 {
+        let id = Uuid::new_v4();
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !occupied {
+            return Ok(id);
+        }
+    }
+    Err(AppError::Internal(
+        "unable to allocate administrative proof identity".into(),
+    ))
+}
+
+async fn ensure_reference_available(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<(), MutationError> {
+    let occupied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.administrative_action_proofs WHERE id = $1) \
+             OR EXISTS (SELECT 1 FROM public.administrative_audit_events WHERE event_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(AppError::from)?;
+    if occupied {
+        return Err(MutationError::OperationConflict);
+    }
+    Ok(())
+}
+
+fn validate_intent(
+    state: &AppState,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+) -> Result<(), MutationError> {
+    if !operation.configured_available(state)
+        || matches!(operation, SensitiveOperation::ChangeRole { previous_role, .. } if previous_role != expected.assigned_role)
+    {
+        return Err(AppError::Validation("invalid administrative operation".into()).into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_operation_reference(
+    state: &AppState,
+    connection: &mut PgConnection,
+    access_token: &str,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+) -> Result<OperationReference, MutationError> {
+    validate_intent(state, operation, expected)?;
+    let claims = super::operation::authenticated_claims(state, access_token)?;
+    let mut tx = begin_bounded(connection).await?;
+    let scope = lock_scope_for_expected(
+        &mut tx, claims.sub, claims.sid, target_id, operation, expected,
+    )
+    .await?;
+    let expires_at = database_time(&mut tx).await? + Duration::seconds(OPERATION_REFERENCE_SECONDS);
+    let operation_id = Uuid::new_v4();
+    let intent = ReferenceIntent {
+        actor_id: claims.sub,
+        session_id: claims.sid,
+        security_epoch: scope.actor_epoch,
+        target_id,
+        operation,
+        expected,
+    };
+    let tag = intent.tag(state.jwt_access_secret.as_bytes(), operation_id, expires_at);
+    tx.commit().await.map_err(AppError::from)?;
+    Ok(OperationReference {
+        operation_id,
+        expires_at,
+        tag,
     })
 }
 
@@ -286,14 +438,9 @@ pub(crate) async fn confirm_local_for_role(
     expected: &ExpectedTarget,
     password: &str,
     totp_code: &str,
+    operation_reference: Option<&OperationReference>,
 ) -> Result<IssuedActionProof, MutationError> {
-    if !operation.configured_available(state)
-        || matches!(operation, SensitiveOperation::ChangeRole { previous_role, .. } if previous_role != expected.assigned_role)
-    {
-        return Err(MutationError::App(AppError::Validation(
-            "invalid role operation".into(),
-        )));
-    }
+    validate_intent(state, operation, expected)?;
     let claims = super::operation::authenticated_claims(state, access_token)?;
     let actor_id = claims.sub;
     let session_id = claims.sid;
@@ -303,6 +450,22 @@ pub(crate) async fn confirm_local_for_role(
         &mut tx, actor_id, session_id, target_id, operation, expected,
     )
     .await?;
+    if let Some(reference) = operation_reference {
+        let intent = ReferenceIntent {
+            actor_id,
+            session_id,
+            security_epoch: scope.actor_epoch,
+            target_id,
+            operation,
+            expected,
+        };
+        intent.validate(
+            state.jwt_access_secret.as_bytes(),
+            reference,
+            database_time(&mut tx).await?,
+        )?;
+        ensure_reference_available(&mut tx, reference.operation_id).await?;
+    }
     let user = users::repository::find_user_by_id(&mut *tx, actor_id)
         .await?
         .ok_or(MutationError::Forbidden)?;
@@ -330,7 +493,14 @@ pub(crate) async fn confirm_local_for_role(
         Err(error) => return Err(error.into()),
     }
     let factor_verified_at = database_time(&mut tx).await?;
-    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None).await?;
+    let proof = issue_proof(
+        &mut tx,
+        operation,
+        primary,
+        factor_verified_at,
+        operation_reference,
+    )
+    .await?;
     tx.commit()
         .await
         .map_err(|_| MutationError::OutcomeUnknown)?;
@@ -427,6 +597,70 @@ mod tests {
         config::AppConfig,
     };
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn prepared_reference_authenticates_intent_and_expires_at_its_signed_deadline() {
+        let expected = ExpectedTarget {
+            assigned_role: super::super::policy::AssignedRole::User,
+            status: "active".into(),
+            email_verified: true,
+            email: "synthetic@example.test".into(),
+        };
+        let intent = ReferenceIntent {
+            actor_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            security_epoch: 6,
+            target_id: Uuid::new_v4(),
+            operation: SensitiveOperation::SuspendAccount,
+            expected: &expected,
+        };
+        let expires_at = DateTime::from_timestamp(1_800_000_000, 123_456_000).unwrap();
+        let operation_id = Uuid::new_v4();
+        let key = b"synthetic reference test key";
+        let reference = OperationReference {
+            operation_id,
+            expires_at,
+            tag: intent.tag(key, operation_id, expires_at),
+        };
+        let before = expires_at - Duration::microseconds(1);
+        assert!(intent.validate(key, &reference, before).is_ok());
+        assert!(intent.validate(key, &reference, expires_at).is_err());
+        assert!(intent.validate(b"rotated key", &reference, before).is_err());
+        let changed_expected = ExpectedTarget {
+            assigned_role: expected.assigned_role,
+            status: expected.status.clone(),
+            email_verified: false,
+            email: expected.email.clone(),
+        };
+        for changed in [
+            ReferenceIntent {
+                actor_id: Uuid::new_v4(),
+                ..intent
+            },
+            ReferenceIntent {
+                session_id: Uuid::new_v4(),
+                ..intent
+            },
+            ReferenceIntent {
+                security_epoch: 7,
+                ..intent
+            },
+            ReferenceIntent {
+                target_id: Uuid::new_v4(),
+                ..intent
+            },
+            ReferenceIntent {
+                operation: SensitiveOperation::DisableAccount,
+                ..intent
+            },
+            ReferenceIntent {
+                expected: &changed_expected,
+                ..intent
+            },
+        ] {
+            assert!(changed.validate(key, &reference, before).is_err());
+        }
+    }
 
     #[test]
     fn evidence_expires_at_five_minutes_and_rejects_wrong_order_or_future_time() {

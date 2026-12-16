@@ -4,8 +4,9 @@ import { synchronizeRequestCookies } from './admin-cookie-propagation'
 type AssignedRole = 'user' | 'support' | 'admin'
 type Role = AssignedRole | 'owner'
 type Status = 'active' | 'pending_verification' | 'disabled' | 'locked' | 'suspended'
-type Operation = 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account'
+export type AdminOperationAction = 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account'
   | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification'
+type Operation = AdminOperationAction
 type Capability = 'access_administrative_panel' | 'list_users' | 'view_account_details'
   | 'send_password_recovery_email' | 'resend_email_verification' | 'view_third_party_sessions'
   | 'revoke_third_party_sessions' | 'suspend_accounts' | 'disable_accounts' | 'reactivate_accounts'
@@ -35,6 +36,15 @@ interface SessionView {
   last_seen_at: string | null
   expires_at: string
   state: 'active' | 'revoked'
+}
+
+interface ManageableSessionView {
+  management_id: string
+  device_category: 'desktop' | 'mobile' | 'tablet' | 'unknown'
+  created_at: string
+  last_seen_at: string | null
+  expires_at: string
+  state: 'active'
 }
 
 type Identity = { display_name: string | null, email: string } | null
@@ -67,6 +77,7 @@ export interface AdminReads {
   users: Page<AdminAccount> & { total: number }
   user: AdminAccount & { available_actions: Operation[] }
   sessions: Page<SessionView> & { has_more: boolean }
+  manageableSessions: Page<ManageableSessionView> & { has_more: boolean }
   audit: Page<AuditView> & { has_more: boolean }
 }
 
@@ -76,12 +87,13 @@ export function createAdminReader() {
   return function read<K extends keyof AdminReads>(
     kind: K, id: string, query: PageQuery, signal: AbortSignal,
   ) {
-    const target = kind === 'user' || kind === 'sessions'
+    const target = kind === 'user' || kind === 'sessions' || kind === 'manageableSessions'
     if (target && (id === '00000000-0000-0000-0000-000000000000'
       || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id))) {
       throw createError({ statusCode: 400 })
     }
-    const path = target ? 'users/' + id + (kind === 'sessions' ? '/sessions' : '') : kind
+    const path = target ? 'users/' + id + (kind === 'sessions' ? '/sessions'
+      : kind === 'manageableSessions' ? '/manageable-sessions' : '') : kind
     return request<AdminReads[K]>('/api/bff/admin/' + path, {
       query, signal, retry: 0, cache: 'no-store',
       onResponse({ response }) {
