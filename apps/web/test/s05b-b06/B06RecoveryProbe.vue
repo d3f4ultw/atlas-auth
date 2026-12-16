@@ -5,6 +5,7 @@ const route = useRoute()
 const { context } = useAdminContext()
 const operation = useAdminOperationReconciliation()
 const { getSession } = useAuth()
+const profileState = useProfile()
 const target = useAdminUser(computed(() => String(route.query.target ?? '')))
 const unrelated = useAdminUser(computed(() => String(route.query.unrelated ?? '')))
 const password = ref('')
@@ -25,6 +26,11 @@ onMounted(async () => {
 async function refreshAuth() {
   await getSession()
   authRefreshed.value++
+}
+
+async function refetchProfile() {
+  profileState.clear()
+  await profileState.refresh({ cachedData: undefined })
 }
 
 async function changeRole() {
@@ -87,6 +93,8 @@ async function changeRole() {
     <button id="reconcile" type="button" @click="operation?.reconcile()">Reconcile</button>
     <button id="refresh-auth" type="button" :data-refresh-count="authRefreshed" @click="refreshAuth">Refresh auth</button>
     <button id="refresh-unrelated" type="button" @click="unrelated.refresh()">Refresh other account</button>
+    <button id="refresh-profile" type="button" @click="refetchProfile">Refresh profile</button>
+    <output id="profile-name">{{ profileState.profile.value?.display_name }}</output>
     <output id="failure">{{ failure }}</output>
     <template v-if="mounted">
       <output id="pending" :data-operation-id="operation?.pending.value?.operationId ?? ''" :data-phase="operation?.pending.value?.phase ?? ''">

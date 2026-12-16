@@ -320,8 +320,9 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
       } catch (error) {
         const failure = authFailure(error)
           ?? (error instanceof AdminMutationFailure ? error : safeFailure())
-        // A failed confirmation cannot reach the effect callback in this request
-        if (failure.code === 'ADMIN_SERVICE_UNAVAILABLE' || failure.code === 'ADMIN_INTERNAL_ERROR') {
+        // An uncertain proof receipt cannot reach the effect callback in this request
+        if (failure.code === 'ADMIN_SERVICE_UNAVAILABLE' || failure.code === 'ADMIN_INTERNAL_ERROR'
+          || failure.code === 'ADMIN_OUTCOME_UNKNOWN') {
           throw new AdminMutationFailure(failure.status === 502 ? 502 : 503, 'ADMIN_CONFIRMATION_UNAVAILABLE')
         }
         throw failure
@@ -335,7 +336,12 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
         }
         return checkedResult
       } catch (error) {
-        if (error instanceof AdminMutationFailure) throw error
+        if (error instanceof AdminMutationFailure) {
+          if (error.code === 'ADMIN_OUTCOME_UNKNOWN' && !error.operationId) {
+            throw new AdminMutationFailure(503, 'ADMIN_OUTCOME_UNKNOWN', operationId)
+          }
+          throw error
+        }
         throw new AdminMutationFailure(503, 'ADMIN_OUTCOME_UNKNOWN', operationId)
       }
     },

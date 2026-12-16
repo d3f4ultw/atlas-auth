@@ -1,4 +1,5 @@
 import { createAdminOperationReconciliation, isAdminSessionContinuity } from '~/utils/admin-operation-reconciliation'
+import { clearAccountState, reloadForAccountChange } from '~/utils/reload-for-account-change'
 
 export default defineNuxtPlugin((app) => {
   const { status, data } = useAuth()
@@ -30,9 +31,11 @@ export default defineNuxtPlugin((app) => {
       () => [status.value, data.value?.user?.id, data.value?.adminSessionContinuity, app.$admin.context.value?.actor_user_id] as const,
       ([authStatus, identity, observedContinuity, admitted]) => {
         if (authStatus === 'unauthenticated') {
-          operations.clearSession()
+          const hadAccount = actor !== undefined
           actor = undefined
           continuity = undefined
+          operations.clearSession()
+          if (hadAccount) app.runWithContext(clearAccountState)
         } else if (authStatus === 'authenticated' && identity) {
           const sessionContinuity = isAdminSessionContinuity(observedContinuity) ? observedContinuity : undefined
           const actorChanged = actor !== undefined && identity !== actor
@@ -40,7 +43,10 @@ export default defineNuxtPlugin((app) => {
             || (continuity && sessionContinuity && continuity !== sessionContinuity)
           actor = identity
           continuity = sessionContinuity ?? (replaced ? undefined : continuity)
-          if (actorChanged) operations.clearSession()
+          if (actorChanged) {
+            app.runWithContext(reloadForAccountChange)
+            return
+          }
           operations.setSessionContinuity(sessionContinuity)
           if (replaced) {
             void app.$admin.revalidateSession(identity)

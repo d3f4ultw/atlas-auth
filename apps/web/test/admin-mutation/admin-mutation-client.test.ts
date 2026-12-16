@@ -25,6 +25,8 @@ test('confirmation validates proof identity before dispatch and never retries un
   let nextSession = { id: 'actor-id', email: 'admin@example.test', accessToken: 'access', refreshToken: 'refresh' }
   let rustResponse: unknown
   let rustStatus = 200
+  let effectResponse: unknown
+  let effectStatus = 200
   let fetchCount = 0
   mock.module('h3', {
     namedExports: {
@@ -54,9 +56,10 @@ test('confirmation validates proof identity before dispatch and never retries un
   })
   const previousFetch = globalThis.fetch
   globalThis.fetch = async () => {
-    fetchCount++
-    if (rustResponse instanceof Error) throw rustResponse
-    return new Response(JSON.stringify(rustResponse), { status: rustStatus, headers: { 'Content-Type': 'application/json' } })
+    const isEffect = fetchCount++ === 1 && effectResponse !== undefined
+    const response = isEffect ? effectResponse : rustResponse
+    if (response instanceof Error) throw response
+    return new Response(JSON.stringify(response), { status: isEffect ? effectStatus : rustStatus, headers: { 'Content-Type': 'application/json' } })
   }
   try {
     const { createAdminMutationClient } = await import(clientUrl)
@@ -73,6 +76,7 @@ test('confirmation validates proof identity before dispatch and never retries un
       [503, new Error('synthetic transport interruption'), 503, confirmationUnavailable],
       [500, { status: 'error', error: { code: 'ADMIN_INTERNAL_ERROR', message: 'unavailable' } }, 503, confirmationUnavailable],
       [409, { status: 'error', error: { code: 'ADMIN_OPERATION_CONFLICT', message: 'conflict' } }, 409, 'ADMIN_OPERATION_CONFLICT'],
+      [503, { status: 'error', error: { code: 'ADMIN_OUTCOME_UNKNOWN', message: 'uncertain' } }, 503, confirmationUnavailable],
     ] as const
     for (const [upstreamStatus, response, status, code] of rejectedConfirmations) {
       fetchCount = 0
@@ -101,6 +105,20 @@ test('confirmation validates proof identity before dispatch and never retries un
     )
     assert.equal(callbackCalls, 1)
     assert.equal(fetchCount, 1)
+
+    rustStatus = 200
+    rustResponse = { status: 'ok', data: proof }
+    effectStatus = 503
+    for (const correlation of [{ operation_id: operationId }, {}]) {
+      fetchCount = 0
+      effectResponse = { status: 'error', error: { code: 'ADMIN_OUTCOME_UNKNOWN', message: 'uncertain', ...correlation } }
+      await assert.rejects(
+        client.executeAccountMutation(intent, reference, credentials),
+        { code: 'ADMIN_OUTCOME_UNKNOWN', operationId, status: 503 },
+      )
+      assert.equal(fetchCount, 2)
+    }
+    effectResponse = undefined
 
     fetchCount = 0
     const canonicalId = '0000000a-0000-4000-8000-000000000003'

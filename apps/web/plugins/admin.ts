@@ -1,4 +1,5 @@
 import { createAdminReader, type AdminContext, type AdminOperationAction } from '~/utils/admin-read'
+import { reloadForAccountChange } from '~/utils/reload-for-account-change'
 
 export default defineNuxtPlugin((app) => {
   const router = useRouter()
@@ -86,12 +87,12 @@ export default defineNuxtPlugin((app) => {
       const result = await read('context', '', {}, signal)
       if (signal.aborted) return 0
       if (!result?.capabilities?.includes('access_administrative_panel')) return 403
-      if (expectedActor && result.actor_user_id !== expectedActor) return 403
-      if (import.meta.client && !expectedActor && actor && actor !== result.actor_user_id) {
+      if (import.meta.client && actor && actor !== result.actor_user_id) {
         // Discard the previous identity's ordinary shell as well as administrative state
-        window.location.reload()
+        app.runWithContext(reloadForAccountChange)
         return 0
       }
+      if (expectedActor && result.actor_user_id !== expectedActor) return 403
       actor = result.actor_user_id
       admittedRoute.value = path
       context.value = result
@@ -124,10 +125,10 @@ export default defineNuxtPlugin((app) => {
     const authorization = authorizeNavigation(router.currentRoute.value.path, expectedActor)
     const { signal } = controller
     const status = await authorization
-    if (signal.aborted || status === 200) return
+    if (signal.aborted || status === 0 || status === 200) return
     if (status === 401) {
       await app.runWithContext(handleSessionLoss)
-    } else if (status !== 0) {
+    } else {
       await app.runWithContext(() => navigateTo(status === 'guest' ? '/login' : '/', { replace: true }))
     }
   }
