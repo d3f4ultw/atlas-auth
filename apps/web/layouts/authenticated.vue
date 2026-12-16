@@ -2,21 +2,29 @@
 import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute } from '#imports'
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+import { getAdminSection } from '~/utils/admin-sections'
 
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
 const router = useRouter()
 const { context: adminContext, admittedRoute } = useNuxtApp().$admin
-const showPage = computed(() => ![router.currentRoute.value.meta.middleware].flat().includes('admin')
+const isAdministrative = computed(() => [router.currentRoute.value.meta.middleware].flat().includes('admin'))
+const showPage = computed(() => !isAdministrative.value
   || (!!adminContext.value && admittedRoute.value === router.currentRoute.value.path))
 const { refresh } = useAuth()
 const colorMode = useColorMode()
 const { handleSessionLoss } = useAuthSessionLoss()
-const { locale, setLocale } = useI18n()
+const { locale, setLocale, t } = useI18n()
 const collapsed = ref(false)
 const mobileOpen = ref(false)
 const mobileMenuButton = ref<{ $el: HTMLElement } | null>(null)
+const desktopMenuButton = ref<{ $el: HTMLElement } | null>(null)
 const mounted = ref(false)
+let desktopNavigation: MediaQueryList | undefined
+
+function closeDrawerOnDesktop(event: MediaQueryListEvent): void {
+  if (event.matches && isAdministrative.value) mobileOpen.value = false
+}
 
 const sidebarCollapseIcon = computed(() => {
   if (!mounted.value) return 'i-lucide-panel-left-close'
@@ -28,6 +36,8 @@ const sidebarCollapseIcon = computed(() => {
 
 onMounted(() => {
   mounted.value = true
+  desktopNavigation = window.matchMedia('(min-width: 75rem)')
+  desktopNavigation.addEventListener('change', closeDrawerOnDesktop)
 })
 
 const requiresAuth = computed(() => {
@@ -91,21 +101,34 @@ function normalizeThemePreference(value: unknown): ThemePreference | null {
 // have loaded. Until then, preserve the SSR/browser color-mode preference
 // instead of replacing it with a different default.
 const accountTheme = computed(() => normalizeThemePreference(preferences.value?.theme))
+// Explicit account themes style the SSR shell before the color-mode cookie is reconciled
+const explicitAdminTheme = computed(() => accountTheme.value === 'dark' || accountTheme.value === 'light'
+  ? accountTheme.value
+  : '')
 
-watch(accountTheme, (theme) => {
-  if (!theme) return
-
-  if (colorMode.preference !== theme) {
+function applyAccountTheme(theme: ThemePreference | null): void {
+  if (theme && colorMode.preference !== theme) {
     colorMode.preference = theme
   }
-}, { immediate: true })
+}
+
+watch(accountTheme, applyAccountTheme, { immediate: true })
+
+if (import.meta.client) {
+  onNuxtReady(() => {
+    // Color mode can restore its startup cookie after the layout's hydration watcher
+    if (isAdministrative.value) applyAccountTheme(accountTheme.value)
+  })
+}
 
 async function restoreMobileFocus(shouldRestore: boolean): Promise<void> {
   if (!shouldRestore || !import.meta.client) return
-  if (window.matchMedia('(min-width: 1200px)').matches) return
 
   await nextTick()
-  if (!mobileOpen.value && mobileMenuButton.value) {
+  if (mobileOpen.value) return
+  if (desktopNavigation?.matches) {
+    if (isAdministrative.value) desktopMenuButton.value?.$el.focus()
+  } else {
     mobileMenuButton.value?.$el.focus()
   }
 }
@@ -113,6 +136,11 @@ async function restoreMobileFocus(shouldRestore: boolean): Promise<void> {
 // Preferences are the authenticated user's source of truth. Apply the saved
 // locale as soon as they load so protected pages render in that language after
 // a refresh, not only after the selector is changed in Settings.
+if (isAdministrative.value && preferences.value) {
+  const savedLocale = normalizeWebLocale(preferences.value.locale)
+  if (locale.value !== savedLocale) await setLocale(savedLocale)
+}
+
 watch(preferences, (value) => {
   if (!value) return
 
@@ -152,13 +180,18 @@ const DOCUMENT_TITLES: Record<string, string> = {
   '/sessions': 'Sessions',
   '/security': 'Authentication',
 }
-const documentTitle = computed(() => DOCUMENT_TITLES[route.path])
+const administrativeTitle = computed(() => {
+  if (!isAdministrative.value) return undefined
+  const section = getAdminSection(router.currentRoute.value.meta)
+  return t(section ? `admin.navigation.${section}` : 'admin.title')
+})
 
 useHead(() => ({
-  title: documentTitle.value,
+  title: administrativeTitle.value ?? DOCUMENT_TITLES[route.path],
+  bodyAttrs: isAdministrative.value ? { 'data-admin-theme': explicitAdminTheme.value } : {},
 }))
 
-const pageTitle = computed(() => PAGE_TITLES[route.path] ?? runtimeConfig.public.appName)
+const pageTitle = computed(() => administrativeTitle.value ?? PAGE_TITLES[route.path] ?? runtimeConfig.public.appName)
 const isProfileSectionRoute = computed(() => route.path.startsWith('/profile/'))
 
 const { settingsNavigationItems } = useProfileSettingsNavigation()
@@ -328,6 +361,7 @@ watch(
 
 onBeforeUnmount(() => {
   cancelProfileSettingsAnimation()
+  desktopNavigation?.removeEventListener('change', closeDrawerOnDesktop)
 
   if (alignmentTimeoutId !== null) {
     window.clearTimeout(alignmentTimeoutId)
@@ -347,7 +381,7 @@ function openMobileSidebar(): void {
 </script>
 
 <template>
-  <UDashboardGroup class="app-dashboard">
+  <UDashboardGroup class="app-dashboard" :class="{ 'is-administrative': isAdministrative }">
     <NavSidebar
       v-model:collapsed="collapsed"
       v-model:open="mobileOpen"
@@ -369,16 +403,20 @@ function openMobileSidebar(): void {
               variant="ghost"
               square
               class="min-h-11 min-w-11 desktop:hidden"
-              aria-label="Open navigation menu"
+              :aria-label="isAdministrative ? t('admin.navigation.open') : 'Open navigation menu'"
+              :aria-haspopup="isAdministrative ? 'dialog' : undefined"
               :disabled="!mounted"
               @click="openMobileSidebar"
             />
             <UDashboardSidebarCollapse
+              ref="desktopMenuButton"
               :icon="sidebarCollapseIcon"
               class="hidden desktop:flex"
               color="neutral"
               variant="ghost"
-              aria-label="Toggle navigation"
+              :aria-label="isAdministrative ? t('admin.navigation.toggle') : 'Toggle navigation'"
+              :aria-expanded="isAdministrative ? !collapsed : undefined"
+              :aria-controls="isAdministrative ? 'main' : undefined"
             />
           </template>
         </UDashboardNavbar>
@@ -454,6 +492,16 @@ html.dark .nav-sidebar {
     --atlas-light-nav-focus: color-mix(in srgb, var(--color-link-focus) 25%, transparent);
     --atlas-nav-transition: 150ms cubic-bezier(0.22, 1, 0.36, 1);
     --desktop-highlight-width: 154px;
+  }
+
+  html.light:not(.dark) .app-dashboard.is-administrative :deep(.nav-sidebar) {
+    --atlas-light-dashboard-hover: var(--color-navigation-hover);
+    --atlas-light-profile-hover: var(--color-navigation-hover);
+    --atlas-light-nav-selected: var(--color-navigation-hover);
+    --atlas-light-nav-text: var(--color-foreground-muted);
+    --atlas-light-nav-text-hover: var(--color-foreground);
+    --atlas-light-nav-icon: var(--color-foreground-subtle);
+    --atlas-light-nav-focus: var(--color-focus);
   }
 
   /* Shared desktop row geometry. */

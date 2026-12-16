@@ -1,4 +1,5 @@
 import { createAdminReader, type AdminContext, type AdminOperationAction } from '~/utils/admin-read'
+import { canAccessAdminSection, getAdminSection } from '~/utils/admin-sections'
 import { reloadForAccountChange } from '~/utils/reload-for-account-change'
 
 export default defineNuxtPlugin((app) => {
@@ -93,6 +94,8 @@ export default defineNuxtPlugin((app) => {
         return 0
       }
       if (expectedActor && result.actor_user_id !== expectedActor) return 403
+      const section = getAdminSection(router.resolve(path).meta)
+      if (section && !canAccessAdminSection(result, section)) return 403
       actor = result.actor_user_id
       admittedRoute.value = path
       context.value = result
