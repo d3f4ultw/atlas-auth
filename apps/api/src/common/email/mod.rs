@@ -37,6 +37,15 @@ use self::log::LogSender;
 use self::smtp::SmtpSender;
 pub use self::template::OutgoingEmail;
 
+/// Evidence available after one administrative SMTP attempt
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdministrativeSubmission {
+    Submitted,
+    TransientNonacceptance,
+    PermanentNonacceptance,
+    Unknown,
+}
+
 /// Errors produced while delivering an email.
 ///
 /// Messages are controlled and client-safe; they never contain
@@ -88,11 +97,10 @@ pub trait EmailSender {
     ) -> impl Future<Output = Result<(), EmailError>> + Send + 'a;
 }
 
-/// Provider-dispatched sender stored in `AppState`.
+/// Provider-dispatched sender stored in `AppState`
 ///
-/// `Clone` is required by Axum's `Router::with_state`; both concrete
-/// senders are cheap to clone (the SMTP transport wraps a pooled
-/// client behind an `Arc`).
+/// `Clone` is required by Axum's `Router::with_state`; the SMTP variant
+/// clones transport configuration while each send owns its connection
 #[derive(Debug, Clone)]
 pub enum DynEmailSender {
     /// No delivery configured — every send returns
@@ -100,12 +108,28 @@ pub enum DynEmailSender {
     Disabled,
     /// Development sender logging only non-secret delivery metadata.
     Log(LogSender),
-    /// Production sender delivering over SMTP. Boxed to keep the enum
-    /// small (`SmtpSender` holds a pooled transport + parsed mailbox).
+    /// Production sender delivering over SMTP, boxed to keep the enum small
+    /// The sender holds validated transport configuration and a parsed mailbox
     Smtp(Box<SmtpSender>),
 }
 
 impl DynEmailSender {
+    pub fn administrative_delivery_available(&self) -> bool {
+        matches!(self, Self::Smtp(_))
+    }
+
+    /// Separates definite SMTP rejection from an uncertain submission outcome
+    pub async fn submit_administrative(
+        &self,
+        email: OutgoingEmail,
+        message_id: &str,
+    ) -> AdministrativeSubmission {
+        match self {
+            Self::Disabled | Self::Log(_) => AdministrativeSubmission::PermanentNonacceptance,
+            Self::Smtp(sender) => sender.submit_administrative(email, message_id).await,
+        }
+    }
+
     /// Message returned when the provider is `disabled`.
     const DISABLED_MESSAGE: &'static str = "Email delivery is not configured.";
 

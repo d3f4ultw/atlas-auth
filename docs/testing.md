@@ -75,7 +75,7 @@ application behavior. Remove only task-owned resources after collecting evidence
 1. Web `/api/health`.
 2. API `/api/health`.
 3. API `/api/health/db`.
-4. API `/api/health/redis` when Redis is intentionally enabled.
+4. Redis health is outside the S04 path; S04 requires `REDIS_ENABLED=false`.
 5. Web → API service DNS or native host URL.
 6. BFF/API trust chain for an authenticated route.
 
@@ -96,6 +96,33 @@ trust.
 
 `EMAIL_PROVIDER=log` is development-only. Do not copy OAuth, SMTP, Turnstile,
 JWT, Auth.js, TOTP, or database secrets from production.
+
+Administrative recovery (C14) shares `PASSWORD_RESET_TOKEN_TTL_MINUTES` with
+public password reset. A value below 3 minutes makes C14 unavailable without
+changing the public reset lifetime; C15 email verification is unaffected.
+Three minutes is the smallest whole-minute setting above the worker's strict
+150-second send and recipient-use budget. The worker checks each token against
+authoritative database time and cancels it if 150 seconds or less remain.
+S04 requires `REDIS_ENABLED=false`; any other value is rejected before Redis
+connections are opened.
+
+Run the C14 boundary unit test and OpenAPI contract test directly:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml --lib \
+  administrative_recovery_ttl_boundary_matches_worker_send_and_use_budget
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_openapi s04_durable_mail_contract_and_public_dispatch_states
+```
+
+Run the ignored C14 HTTP acceptance regression only with a fresh isolated API
+database prepared as described in `native-setup.md`:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml --lib \
+  s04_http_acceptance_is_atomic_authorized_single_use_and_shared_with_public_reset_budget \
+  -- --ignored --test-threads=1
+```
 
 ## Cookie validation
 
@@ -282,6 +309,45 @@ advances immediately before the injected failure and survives transaction
 rollback, so setup can verify that the intended trigger fired; runtime has no
 direct marker access in closure mode. Remove those task-owned markers with their test triggers
 and functions.
+
+## S01 administrative API integration tests
+
+The PostgreSQL-backed S01 HTTP and OpenAPI integration cases are ignored by
+default and require explicit opt-in. The three database-independent S01 OpenAPI
+cases remain enabled in ordinary test runs. Ignored cases do not count as passed
+integration tests.
+
+Use native PostgreSQL 19 with `pgcrypto` in an explicitly authorized disposable
+loopback cluster and database. Apply the current canonical API migrations and
+prepare the distinct setup, owner and restricted runtime identities described in
+[isolated authentication closure mode](#isolated-authentication-closure-mode).
+Supply its isolation flags, role names, database name and private connection URLs
+through a protected environment; the fixture fails closed if they are absent or
+inconsistent. Never use a persistent or shared database, a real account, or an
+unrestricted runtime role. The setup and runtime connections must identify the
+same isolated database and loopback server, and the runtime role must satisfy
+the fixture's privilege checks.
+
+The HTTP suite also requires `S01_TEST_SERVER_LOG` to point to the private test
+server log. Configure the task-owned server log to include backend PID, SQLSTATE
+and statement text, and restrict the log to synthetic fixtures and task-owned
+access. Its controlled deadlock case expects `deadlock_timeout` of `10s` on
+setup connections and `1s` on runtime connections. Configure these only on the
+isolated server or its task-owned roles, without changing production privileges.
+
+After preparing the isolated resources, explicitly run the ignored cases with
+serial top-level execution:
+
+```bash
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_http s01_ -- --ignored --test-threads=1
+cargo test --locked --manifest-path apps/api/Cargo.toml \
+  --test rbac_admin_openapi s01_ -- --ignored --test-threads=1
+```
+
+The HTTP suite runs bounded concurrent and fault-injection scenarios against
+that isolated database. Inspect actual executed counts and failures, then remove
+only task-owned databases, identities, credentials, server processes and logs.
 
 ## Isolated authentication fault fixtures
 

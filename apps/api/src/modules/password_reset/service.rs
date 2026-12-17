@@ -29,7 +29,7 @@ use super::repository;
 
 const RESET_CODE_LEN: usize = 8;
 
-fn generate_reset_code() -> String {
+pub(super) fn generate_reset_code() -> String {
     let mut rng = OsRng;
     rand::distributions::Uniform::new(0u8, 10)
         .sample_iter(&mut rng)
@@ -38,7 +38,7 @@ fn generate_reset_code() -> String {
         .collect()
 }
 
-fn hash_reset_code(code: &str) -> String {
+pub(super) fn hash_reset_code(code: &str) -> String {
     let hash = Sha256::digest(code.as_bytes());
     hex::encode(hash)
 }
@@ -392,7 +392,7 @@ pub async fn verify_password_reset(
 
     // ── Identity-key / validity: exact match → matched row UUID;
     // identity-only lookup as fallback when no exact row resolves. ─────
-    let (reset_identity_key, valid) = if let Some(ref redis_client) = state.redis {
+    let (reset_identity_key, valid) = if let Some(redis_client) = state.redis.as_ref() {
         let mut conn = redis_client.clone();
         let key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::PasswordReset),
@@ -553,7 +553,8 @@ pub async fn confirm_password_reset(
 
     // ── Identity-key / validity: exact match → matched row UUID;
     // identity-only lookup as fallback when no exact row resolves. ─────
-    let (reset_identity_key, valid, transaction) = if let Some(ref redis_client) = state.redis {
+    let (reset_identity_key, valid, transaction) = if let Some(redis_client) = state.redis.as_ref()
+    {
         let mut conn = redis_client.clone();
         let key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::PasswordReset),

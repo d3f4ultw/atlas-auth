@@ -147,6 +147,7 @@ expected_api_tables() {
         _sqlx_migrations \
         administrative_action_proofs \
         administrative_audit_events \
+        administrative_email_intents \
         auth_challenges \
         email_change_tokens \
         email_outbox \
@@ -177,6 +178,10 @@ expected_api_indexes() {
         administrative_audit_events_correlation_id_idx \
         administrative_audit_events_happened_at_idx \
         administrative_audit_events_target_user_id_idx \
+        administrative_email_intents_claim_idx \
+        administrative_email_intents_failed_cleanup_idx \
+        administrative_email_intents_finalize_idx \
+        administrative_email_intents_lease_idx \
         auth_challenges_user_active_idx \
         auth_challenges_user_id_idx \
         email_change_tokens_lookup_idx \
@@ -707,7 +712,7 @@ assert_zero_application_rows() {
 assert_api_catalog() {
     assert_equal 'API pgcrypto extension count' 1 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_extension WHERE extname = 'pgcrypto'")"
-    assert_equal 'API foreign-key constraint count' 29 \
+    assert_equal 'API foreign-key constraint count' 32 \
         "$(psql_query api "SELECT count(*) FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace = 'public'::regnamespace")"
     assert_equal 'API required security/schema column count' 8 \
         "$(psql_query api "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND (table_name = 'users' AND column_name IN ('name','first_name','last_name','email_verification_generation','role') OR table_name = 'oauth_states' AND column_name IN ('browser_proof_hash','pkce_verifier_encrypted') OR table_name = 'email_verification_tokens' AND column_name = 'generation')")"
@@ -742,7 +747,7 @@ assert_fresh_catalog() {
     local expected_tables history_table history_count
 
     if [[ "$kind" == api ]]; then
-        expected_tables=22
+        expected_tables=23
         history_table=_sqlx_migrations
     else
         expected_tables=3

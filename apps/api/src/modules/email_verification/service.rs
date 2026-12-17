@@ -163,6 +163,14 @@ pub async fn send_verification(
         &locked_user,
         AppError::Authentication("invalid or expired session".into()),
     )?;
+    if locked_user.password_hash.is_none() {
+        return Err(AppError::Forbidden(
+            "cannot verify email: no local password set".into(),
+        ));
+    }
+    if locked_user.email_verified_at.is_some() {
+        return Err(AppError::Validation("email already verified".into()));
+    }
 
     let account_deliveries = repository::count_tokens_in_window(&mut *tx, user_id).await?;
     if account_deliveries >= MAX_ACCOUNT_DELIVERIES_PER_WINDOW {
@@ -176,7 +184,9 @@ pub async fn send_verification(
     }
 
     let generation = repository::allocate_generation(&mut *tx, user_id).await?;
-    let token_id = repository::insert_token(&mut *tx, user_id, &code_hash, generation).await?;
+    let token_id =
+        repository::insert_pending_delivery_token(&mut *tx, user_id, &code_hash, generation)
+            .await?;
     tx.commit().await?;
 
     // The transaction is committed BEFORE delivery — no database
@@ -185,22 +195,22 @@ pub async fn send_verification(
     // the provider-agnostic OutgoingEmail.  All template values are
     // owned Strings by this point — no borrows cross the send() await.
     let display_name = identity::display_name(
-        user.first_name.as_deref(),
-        user.last_name.as_deref(),
-        user.name.as_deref(),
+        locked_user.first_name.as_deref(),
+        locked_user.last_name.as_deref(),
+        locked_user.name.as_deref(),
     );
     let ctx = EmailVerificationContext {
-        user_email: &user.email,
+        user_email: &locked_user.email,
         user_name: display_name.as_deref(),
         verification_code: &raw_code,
         // expires_in_minutes: 15 must stay in sync with the
-        // `NOW() + INTERVAL '15 minutes'` in repository::insert_token.
+        // `NOW() + INTERVAL '15 minutes'` in the repository insert
         expires_in_minutes: 15,
         application_name: resolve_app_name(&state.config),
     };
     let (subject, plain_body, html_body) = render_verification_email(&ctx);
     let outgoing = OutgoingEmail {
-        to: user.email.clone(),
+        to: locked_user.email.clone(),
         subject,
         plain_body,
         html_body,
@@ -215,7 +225,8 @@ pub async fn send_verification(
         ));
     }
 
-    repository::finalize_token_delivery(&state.db, user_id, token_id).await?;
+    repository::finalize_token_delivery_for_generation(&state.db, user_id, token_id, generation)
+        .await?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -327,7 +338,7 @@ pub async fn verify_email(
         AppError::Authentication("invalid or expired session".into()),
     )?;
 
-    let token = repository::find_latest_active_for_update(&mut *tx, user_id).await?;
+    let token = select_verification_token(state, &mut tx, user_id, code).await?;
     let Some(token) = token else {
         tx.commit().await?;
         return Err(invalid_code_error());
@@ -552,7 +563,7 @@ async fn verify_challenge_with_expected_token(
             repository::find_active_for_update(&mut *tx, challenge.user_id, token_id, generation)
                 .await?
         }
-        None => repository::find_latest_active_for_update(&mut *tx, challenge.user_id).await?,
+        None => select_verification_token(state, &mut tx, challenge.user_id, code).await?,
     };
     let Some(token) = token else {
         tx.commit().await?;
@@ -795,8 +806,13 @@ pub async fn resend_via_challenge(
     }
 
     let generation = repository::allocate_generation(&mut *tx, challenge_user_id).await?;
-    let token_id =
-        repository::insert_token(&mut *tx, challenge_user_id, &code_hash, generation).await?;
+    let token_id = repository::insert_pending_delivery_token(
+        &mut *tx,
+        challenge_user_id,
+        &code_hash,
+        generation,
+    )
+    .await?;
     tx.commit().await?;
 
     let display_name = identity::display_name(
@@ -828,7 +844,13 @@ pub async fn resend_via_challenge(
         ));
     }
 
-    repository::finalize_token_delivery(&state.db, challenge_user_id, token_id).await?;
+    repository::finalize_token_delivery_for_generation(
+        &state.db,
+        challenge_user_id,
+        token_id,
+        generation,
+    )
+    .await?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -849,4 +871,34 @@ pub async fn resend_via_challenge(
     }
 
     Ok(())
+}
+
+/// Exact registration continuations keep their own lookup; ordinary verification
+/// may use a prior code until administrative submission finalization commits
+async fn select_verification_token(
+    state: &AppState,
+    connection: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    code: &str,
+) -> AppResult<Option<repository::EmailVerificationTokenRow>> {
+    if repository::administrative_dispatch_code_locked(&mut *connection, user_id).await? {
+        return Err(AppError::Validation(
+            "too many failed attempts. Try again later.".into(),
+        ));
+    }
+    let exact = tokens::sha256_hex(code);
+    let lower = is_ascii_hex_verification_code(code)
+        .then(|| tokens::sha256_hex(&code.to_ascii_lowercase()));
+    if let Some(token) = repository::find_matching_during_administrative_dispatch(
+        connection,
+        user_id,
+        &exact,
+        lower.as_deref(),
+        state.config.email_verification_hex_cutover_at,
+    )
+    .await?
+    {
+        return Ok(Some(token));
+    }
+    repository::find_latest_active_for_update(connection, user_id).await
 }

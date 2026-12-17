@@ -1127,7 +1127,7 @@ async fn expect_rejected(transaction: &mut Transaction<'_, Postgres>, statement:
 }
 
 #[tokio::test]
-async fn administrative_routes_remain_absent() {
+async fn future_administrative_routes_remain_absent() {
     let config = AppConfig {
         jwt_access_secret: JWT_SECRET.into(),
         email_provider: "disabled".into(),
@@ -1147,10 +1147,8 @@ async fn administrative_routes_remain_absent() {
     );
     for path in [
         "/admin",
-        "/admin/users",
         "/admin/roles",
         "/admin/sessions",
-        "/admin/audit",
         "/admin/confirm-access",
     ] {
         for method in [Method::GET, Method::POST] {
@@ -1172,6 +1170,50 @@ async fn administrative_routes_remain_absent() {
                 "unexpected route at {path}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn s04_administrative_mail_routes_require_bearer_and_private_responses() {
+    let config = AppConfig {
+        jwt_access_secret: JWT_SECRET.into(),
+        email_provider: "disabled".into(),
+        google_oauth_enabled: false,
+        turnstile_enabled: false,
+        ..AppConfig::default()
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .expect("unconnected fixture pool");
+    let state = AppState::new(
+        config,
+        pool,
+        None,
+        reqwest::Client::new(),
+        DynEmailSender::Disabled,
+    );
+    for suffix in ["password-recovery", "email-verification"] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "/admin/users/11111111-1111-4111-8111-111111111111/{suffix}"
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:4321".parse::<SocketAddr>().unwrap()));
+        let response = build_app(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            response.headers().get("www-authenticate").unwrap(),
+            "Bearer"
+        );
     }
 }
 
@@ -4366,10 +4408,15 @@ async fn race_actor_authority_change(fixture: &Fixture, change: ActorAuthorityCh
     gate.commit()
         .await
         .expect("commit isolated actor-authority change");
-    assert!(matches!(
-        request.await.expect("join actor-authority race"),
-        Err(AppError::Forbidden(_))
-    ));
+    let result = request.await.expect("join actor-authority race");
+    match change {
+        ActorAuthorityChange::Demotion => assert!(matches!(result, Err(AppError::Forbidden(_)))),
+        ActorAuthorityChange::SessionRevocation
+        | ActorAuthorityChange::Suspension
+        | ActorAuthorityChange::Disablement => {
+            assert!(matches!(result, Err(AppError::Authentication(_))))
+        }
+    }
 
     let (expected_role, expected_status, expected_revoked) = match change {
         ActorAuthorityChange::Demotion => ("user", "active", false),
@@ -5060,8 +5107,11 @@ async fn run_temporal_expiry_case(
         TemporalExpiry::None => {
             result.expect("live evidence must authorize after the lock wait");
         }
-        TemporalExpiry::Proof | TemporalExpiry::ActorSession => {
+        TemporalExpiry::Proof => {
             assert!(matches!(result, Err(AppError::Forbidden(_))));
+        }
+        TemporalExpiry::ActorSession => {
+            assert!(matches!(result, Err(AppError::Authentication(_))));
         }
     }
     assert_eq!(
@@ -5548,7 +5598,7 @@ async fn guarded_races_recheck_committed_authority_and_database_expiry() {
         .expect("commit isolated session revocation");
     assert!(matches!(
         revoked.await.expect("join session race"),
-        Err(AppError::Forbidden(_))
+        Err(AppError::Authentication(_))
     ));
     assert_eq!(
         state_of(&fixture.setup, revoke_target, revoke_proof.id()).await,

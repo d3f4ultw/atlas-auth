@@ -110,6 +110,75 @@ pub(crate) async fn list_accounts_in_scope(
     Ok(rows.into_iter().map(map_scoped_account).collect())
 }
 
+/// Return a page and its total from the same authorized statement snapshot
+pub(crate) async fn list_accounts_with_total_in_scope(
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
+    scope: TargetScope,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<ScopedAccount>, i64)> {
+    let scope = AccountScopeParameters::from_scope(scope);
+    let search = normalize_account_search(search);
+    let (limit, offset) = clamp_account_pagination(limit, offset);
+    let statement = format!(
+        "WITH scoped AS MATERIALIZED ( \
+             SELECT u.id, u.email, u.role, u.status, u.email_verified_at IS NOT NULL AS email_verified, u.created_at \
+             FROM public.users u{SCOPED_ACCOUNT_FILTER} \
+               AND ($5::text IS NULL OR strpos(lower(u.email), lower($5)) > 0) \
+         ), page AS ( \
+             SELECT * FROM scoped ORDER BY created_at DESC, id ASC LIMIT $6 OFFSET $7 \
+         ) \
+         SELECT page.id, page.email, page.role, page.status, page.email_verified, totals.total \
+         FROM (SELECT count(*) AS total FROM scoped) totals LEFT JOIN page ON TRUE \
+         ORDER BY page.created_at DESC, page.id ASC"
+    );
+    type PageRow = (
+        Option<Uuid>,
+        Option<String>,
+        Option<AssignedRole>,
+        Option<String>,
+        Option<bool>,
+        i64,
+    );
+    let rows = sqlx::query_as::<_, PageRow>(&statement)
+        .bind(scope.actor_id)
+        .bind(Uuid::nil())
+        .bind(scope.allowed_roles)
+        .bind(scope.allowed_statuses)
+        .bind(search)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(executor)
+        .await?;
+    let mut accounts = Vec::with_capacity(rows.len());
+    let mut total = None;
+    for (id, email, role, status, email_verified, count) in rows {
+        total = Some(count);
+        match (id, email, role, status, email_verified) {
+            (Some(id), Some(email), Some(role), Some(status), Some(email_verified)) => {
+                accounts.push(map_scoped_account((
+                    id,
+                    email,
+                    role,
+                    status,
+                    email_verified,
+                )));
+            }
+            (None, None, None, None, None) => {}
+            _ => {
+                return Err(AppError::Internal(
+                    "invalid scoped account projection".into(),
+                ))
+            }
+        }
+    }
+    Ok((
+        accounts,
+        total.ok_or_else(|| AppError::Internal("missing scoped account count".into()))?,
+    ))
+}
+
 /// Counts only accounts allowed by the supplied target scope and matching search
 pub(crate) async fn count_accounts_in_scope(
     executor: impl sqlx::Executor<'_, Database = Postgres>,
@@ -182,7 +251,7 @@ pub(crate) async fn find_account_authority(
     executor: impl sqlx::Executor<'_, Database = Postgres>,
     user_id: Uuid,
 ) -> AppResult<Option<AccountAuthority>> {
-    find_authority(executor, user_id, None)
+    find_authority(executor, user_id, None, false)
         .await
         .map_err(AppError::from)
 }
@@ -191,7 +260,7 @@ pub(super) async fn find_account_authority_raw(
     executor: impl sqlx::Executor<'_, Database = Postgres>,
     user_id: Uuid,
 ) -> Result<Option<AccountAuthority>, AuthorityError> {
-    find_authority(executor, user_id, None).await
+    find_authority(executor, user_id, None, false).await
 }
 
 /// Rechecks the actor, matching live session and trusted assurance in one snapshot
@@ -200,18 +269,23 @@ pub(crate) async fn find_live_actor_authority(
     user_id: Uuid,
     session_id: Uuid,
 ) -> AppResult<Option<AccountAuthority>> {
-    find_authority(executor, user_id, Some(session_id))
+    find_authority(executor, user_id, Some(session_id), false)
         .await
         .map_err(AppError::from)
 }
 
-async fn find_authority(
+/// Recheck read authority using actual database time after potential lock waits
+pub(crate) async fn find_live_actor_authority_for_read(
     executor: impl sqlx::Executor<'_, Database = Postgres>,
     user_id: Uuid,
-    session_id: Option<Uuid>,
-) -> Result<Option<AccountAuthority>, AuthorityError> {
-    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool)>(
-        "SELECT u.role, EXISTS (SELECT 1 FROM public.owner_assignment o WHERE o.user_id = u.id), \
+    session_id: Uuid,
+) -> AppResult<Option<AccountAuthority>> {
+    find_authority(executor, user_id, Some(session_id), true)
+        .await
+        .map_err(AppError::from)
+}
+
+const ACCOUNT_AUTHORITY_PROJECTION: &str = "u.role, EXISTS (SELECT 1 FROM public.owner_assignment o WHERE o.user_id = u.id), \
                 u.status, u.email_verified_at IS NOT NULL, \
                 u.password_hash IS NOT NULL AND u.password_hash <> '', \
                 (u.totp_enabled_at IS NOT NULL \
@@ -251,12 +325,72 @@ async fn find_authority(
                               ) \
                               AND local_origin.created_at <= clock_timestamp() \
                         ) \
-                ) AS local_origin_proven \
-         FROM public.users u WHERE u.id = $1 \
+                ) AS local_origin_proven ";
+
+/// Return the scoped detail and its eligibility facts from one statement snapshot
+pub(crate) async fn find_account_and_authority_in_scope(
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
+    scope: TargetScope,
+    target_id: Uuid,
+) -> AppResult<Option<(ScopedAccount, AccountAuthority)>> {
+    let scope = AccountScopeParameters::from_scope(scope);
+    let statement = format!(
+        "SELECT {ACCOUNT_AUTHORITY_PROJECTION}, u.email FROM public.users u{SCOPED_ACCOUNT_FILTER} AND u.id = $5 LIMIT 1"
+    );
+    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool, String)>(
+        &statement,
+    )
+    .bind(scope.actor_id)
+    .bind(Uuid::nil())
+    .bind(scope.allowed_roles)
+    .bind(scope.allowed_statuses)
+    .bind(target_id)
+    .fetch_optional(executor)
+    .await?;
+    row.map(
+        |(
+            assigned_role,
+            is_owner,
+            status,
+            email_verified,
+            has_local_password,
+            has_current_local_totp_proof,
+            local_origin_proven,
+            email,
+        )| {
+            let account = ScopedAccount {
+                user_id: target_id,
+                email,
+                assigned_role,
+                status: status.clone(),
+                email_verified,
+            };
+            let authority = AccountAuthority {
+                user_id: target_id,
+                role: resolve_role(assigned_role, is_owner)?,
+                status,
+                email_verified,
+                has_local_password,
+                has_current_local_totp_proof,
+                local_origin_proven,
+            };
+            Ok((account, authority))
+        },
+    )
+    .transpose()
+}
+
+async fn find_authority(
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+    read_clock: bool,
+) -> Result<Option<AccountAuthority>, AuthorityError> {
+    let statement = format!("SELECT {ACCOUNT_AUTHORITY_PROJECTION} FROM public.users u WHERE u.id = $1 \
            AND ($2::uuid IS NULL OR EXISTS ( \
                SELECT 1 FROM public.sessions s \
                WHERE s.id = $2 AND s.user_id = u.id \
-                 AND s.expires_at > NOW() AND s.revoked_at IS NULL \
+                 AND s.expires_at > CASE WHEN $3 THEN clock_timestamp() ELSE NOW() END AND s.revoked_at IS NULL \
                  AND u.totp_enabled_at IS NOT NULL \
                  AND u.totp_secret_encrypted IS NOT NULL \
                  AND u.totp_secret_encrypted <> '' \
@@ -267,16 +401,17 @@ async fn find_authority(
                  AND s.created_at >= u.totp_enabled_at \
                  AND s.created_at <= clock_timestamp() \
                  AND s.primary_authentication_verified_at <= s.second_factor_verified_at \
-                 AND s.second_factor_verified_at <= NOW() \
+                 AND s.second_factor_verified_at <= CASE WHEN $3 THEN clock_timestamp() ELSE NOW() END \
                  AND s.administrative_security_epoch >= 0 \
                  AND s.administrative_security_epoch = u.administrative_security_epoch \
-           ))",
-    )
-    .bind(user_id)
-    .bind(session_id)
-    .fetch_optional(executor)
-    .await
-    .map_err(AuthorityError::Database)?;
+           ))");
+    let row = sqlx::query_as::<_, (AssignedRole, bool, String, bool, bool, bool, bool)>(&statement)
+        .bind(user_id)
+        .bind(session_id)
+        .bind(read_clock)
+        .fetch_optional(executor)
+        .await
+        .map_err(AuthorityError::Database)?;
 
     row.map(
         |(

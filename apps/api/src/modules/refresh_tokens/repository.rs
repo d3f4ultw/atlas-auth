@@ -115,11 +115,20 @@ pub async fn revoke_all_tokens_for_session(
     executor: impl Executor<'_, Database = sqlx::Postgres>,
     session_id: Uuid,
 ) -> AppResult<()> {
+    revoke_all_tokens_for_session_raw(executor, session_id)
+        .await
+        .map_err(AppError::from)
+}
+
+/// Preserve SQLSTATE for guarded operations that can retry acknowledged rollbacks
+pub(crate) async fn revoke_all_tokens_for_session_raw(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    session_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE refresh_tokens SET revoked_at = NOW() WHERE session_id = $1")
         .bind(session_id)
         .execute(executor)
-        .await
-        .map_err(AppError::from)?;
+        .await?;
     Ok(())
 }
 
