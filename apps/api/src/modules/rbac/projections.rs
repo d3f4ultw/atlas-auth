@@ -100,7 +100,7 @@ fn project_session(row: SessionProjectionRow) -> Option<SessionProjectionItem> {
     })
 }
 
-fn coarse_device_category(user_agent: Option<&str>) -> CoarseDeviceCategory {
+pub(super) fn coarse_device_category(user_agent: Option<&str>) -> CoarseDeviceCategory {
     let Some(user_agent) = user_agent.filter(|value| !value.is_empty()) else {
         return CoarseDeviceCategory::Unknown;
     };
@@ -119,7 +119,7 @@ fn coarse_device_category(user_agent: Option<&str>) -> CoarseDeviceCategory {
 }
 
 pub(crate) async fn list_target_sessions(
-    pool: &PgPool,
+    executor: impl sqlx::Executor<'_, Database = Postgres>,
     scope: TargetScope,
     target_id: Uuid,
     page: ProjectionPageRequest,
@@ -159,7 +159,7 @@ pub(crate) async fn list_target_sessions(
     .bind(allowed_statuses)
     .bind(page.fetch_limit())
     .bind(page.offset)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
 
     let mut items: Vec<_> = rows.into_iter().filter_map(project_session).collect();

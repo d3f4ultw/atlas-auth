@@ -21,8 +21,25 @@ use utoipa::{Modify, OpenApi};
         (name = "email-verification", description = "Email verification flow"),
         (name = "security-events", description = "Security audit log"),
         (name = "health", description = "Health check endpoints"),
+        (name = "admin", description = "Administrative endpoints"),
     ),
     paths(
+        crate::modules::rbac::admin_http::operation_reference_handler,
+        crate::modules::rbac::admin_http::confirmation_handler,
+        crate::modules::rbac::admin_http::password_recovery_handler,
+        crate::modules::rbac::admin_http::email_verification_handler,
+        crate::modules::rbac::admin_http::change_role_handler,
+        crate::modules::rbac::admin_http::suspend_handler,
+        crate::modules::rbac::admin_http::disable_handler,
+        crate::modules::rbac::admin_http::reactivate_handler,
+        crate::modules::rbac::admin_http::revoke_managed_session_handler,
+        crate::modules::rbac::admin_http::manageable_sessions_handler,
+        crate::modules::rbac::admin_http::operation_handler,
+        crate::modules::rbac::admin_http::context_handler,
+        crate::modules::rbac::admin_http::users_handler,
+        crate::modules::rbac::admin_http::user_handler,
+        crate::modules::rbac::admin_http::sessions_handler,
+        crate::modules::rbac::admin_http::audit_handler,
         // ── Health (4) ────────────────────────────────────────────────
         crate::modules::health::health,
         crate::modules::health::api_health,
@@ -81,6 +98,71 @@ use utoipa::{Modify, OpenApi};
     ),
     components(
         schemas(
+            crate::modules::rbac::admin_http::ExpectedTargetInput,
+            crate::modules::rbac::admin_http::RoleParameters,
+            crate::modules::rbac::admin_http::EmptyParameters,
+            crate::modules::rbac::admin_http::SessionParameters,
+            crate::modules::rbac::admin_http::ChangeRoleAction,
+            crate::modules::rbac::admin_http::RevokeSessionAction,
+            crate::modules::rbac::admin_http::UnsupportedEmptyAction,
+            crate::modules::rbac::admin_http::RoleConfirmationInput,
+            crate::modules::rbac::admin_http::SessionConfirmationInput,
+            crate::modules::rbac::admin_http::EmptyConfirmationInput,
+            crate::modules::rbac::admin_http::ConfirmationInput,
+            crate::modules::rbac::admin_http::OperationReferenceInput,
+            crate::modules::rbac::admin_http::RoleReferencePrepareInput,
+            crate::modules::rbac::admin_http::SessionReferencePrepareInput,
+            crate::modules::rbac::admin_http::EmptyReferencePrepareInput,
+            crate::modules::rbac::admin_http::OperationReferenceRequest,
+            crate::modules::rbac::admin_http::OperationReferenceResult,
+            crate::modules::rbac::admin_http::OperationReferenceResponse,
+            crate::modules::rbac::admin_http::ProofInput,
+            crate::modules::rbac::admin_http::RoleChangeInput,
+            crate::modules::rbac::admin_http::MutationInput,
+            crate::modules::rbac::admin_http::ConfirmationResult,
+            crate::modules::rbac::admin_http::OperationOutcome,
+            crate::modules::rbac::admin_http::OperationResult,
+            crate::modules::rbac::admin_http::DispatchState,
+            crate::modules::rbac::admin_http::DurableAcceptance,
+            crate::modules::rbac::admin_http::EmailAcceptance,
+            crate::modules::rbac::admin_http::EmailAcceptanceResponse,
+            crate::modules::rbac::admin_http::ConfirmationResponse,
+            crate::modules::rbac::admin_http::OperationResponse,
+            crate::modules::rbac::admin_http::AdminSessionAssurance,
+            crate::modules::rbac::admin_http::AdminSuccessStatus,
+            crate::modules::rbac::admin_http::AdminFailureStatus,
+            crate::modules::rbac::admin_http::AdminErrorCode,
+            crate::modules::rbac::admin_http::AssignedRole,
+            crate::modules::rbac::admin_http::EffectiveRole,
+            crate::modules::rbac::admin_http::AuditRoleSnapshot,
+            crate::modules::rbac::admin_http::AccountStatus,
+            crate::modules::rbac::admin_http::AdminCapability,
+            crate::modules::rbac::admin_http::AdminOperation,
+            crate::modules::rbac::admin_http::AdminContext,
+            crate::modules::rbac::admin_http::AdminAccount,
+            crate::modules::rbac::admin_http::UsersPage,
+            crate::modules::rbac::admin_http::AdminUserDetail,
+            crate::modules::rbac::admin_http::DeviceCategory,
+            crate::modules::rbac::admin_http::SessionState,
+            crate::modules::rbac::admin_http::SessionView,
+            crate::modules::rbac::admin_http::SessionPage,
+            crate::modules::rbac::admin_http::ManageableSessionView,
+            crate::modules::rbac::admin_http::ManageableSessionPage,
+            crate::modules::rbac::admin_http::ManageableSessionsResponse,
+            crate::modules::rbac::admin_http::AuditActorKind,
+            crate::modules::rbac::admin_http::AuditAction,
+            crate::modules::rbac::admin_http::AuditOutcome,
+            crate::modules::rbac::admin_http::AuditReason,
+            crate::modules::rbac::admin_http::AuditIdentity,
+            crate::modules::rbac::admin_http::AuditView,
+            crate::modules::rbac::admin_http::AuditPage,
+            crate::modules::rbac::admin_http::ContextResponse,
+            crate::modules::rbac::admin_http::UsersResponse,
+            crate::modules::rbac::admin_http::UserResponse,
+            crate::modules::rbac::admin_http::SessionsResponse,
+            crate::modules::rbac::admin_http::AuditResponse,
+            crate::modules::rbac::admin_http::AdminErrorDetail,
+            crate::modules::rbac::admin_http::AdminErrorResponse,
             // ── Wrapper schemas (openapi::dto) ────────────────────────
             crate::modules::openapi::dto::LoginApiResponse,
             crate::modules::openapi::dto::RefreshApiResponse,
@@ -169,9 +251,45 @@ use utoipa::{Modify, OpenApi};
             crate::modules::security_events::dto::SecurityEventListResponse,
         )
     ),
-    modifiers(&SecurityAddon),
+    modifiers(&SecurityAddon, &AdministrativeQueryDefaults),
 )]
 pub struct ApiDoc;
+
+/// Supplies machine-readable defaults for the administrative page parameters
+struct AdministrativeQueryDefaults;
+
+impl Modify for AdministrativeQueryDefaults {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{schema::Schema, RefOr};
+
+        for path in [
+            "/admin/users",
+            "/admin/users/{user_id}/sessions",
+            "/admin/users/{user_id}/manageable-sessions",
+            "/admin/audit",
+        ] {
+            let Some(parameters) = openapi
+                .paths
+                .paths
+                .get_mut(path)
+                .and_then(|item| item.get.as_mut())
+                .and_then(|operation| operation.parameters.as_mut())
+            else {
+                continue;
+            };
+            for parameter in parameters {
+                let default = match parameter.name.as_str() {
+                    "limit" => 20,
+                    "offset" => 0,
+                    _ => continue,
+                };
+                if let Some(RefOr::T(Schema::Object(schema))) = parameter.schema.as_mut() {
+                    schema.default = Some(default.into());
+                }
+            }
+        }
+    }
+}
 
 /// Registers the JWT Bearer security scheme so that `#[utoipa::path]`
 /// annotations can reference `bearer_auth` in their `security` attribute.
@@ -220,6 +338,22 @@ mod tests {
 
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
+            "POST /admin/operation-references",
+            "POST /admin/confirmations",
+            "POST /admin/users/{user_id}/password-recovery",
+            "POST /admin/users/{user_id}/email-verification",
+            "PATCH /admin/users/{user_id}/role",
+            "POST /admin/users/{user_id}/suspend",
+            "POST /admin/users/{user_id}/disable",
+            "POST /admin/users/{user_id}/reactivate",
+            "POST /admin/users/{user_id}/sessions/{management_id}/revoke",
+            "GET /admin/users/{user_id}/manageable-sessions",
+            "GET /admin/operations/{operation_id}",
+            "GET /admin/context",
+            "GET /admin/users",
+            "GET /admin/users/{user_id}",
+            "GET /admin/users/{user_id}/sessions",
+            "GET /admin/audit",
             "GET /health",
             "GET /api/health",
             "GET /api/health/db",

@@ -226,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
         google_oidc,
     );
     tokio::spawn(api::modules::registration::worker_loop(state.clone()));
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -237,13 +237,37 @@ async fn main() -> anyhow::Result<()> {
         .context("listener has no local address")?;
     tracing::info!(%local_addr, "listening");
 
-    axum::serve(
+    let (mail_shutdown, mail_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut mail_worker = tokio::spawn(api::administrative_email_worker(
+        state.clone(),
+        mail_shutdown_rx,
+    ));
+
+    let shutdown_mail = mail_shutdown.clone();
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_mail.send(true);
+    })
     .await
-    .context("axum::serve terminated unexpectedly")?;
+    .context("axum::serve terminated unexpectedly");
+
+    let _ = mail_shutdown.send(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(55), &mut mail_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!(
+            category = "administrative_email_worker_stopped",
+            "administrative email worker stopped unexpectedly"
+        ),
+        Err(_) => {
+            mail_worker.abort();
+            let _ = mail_worker.await;
+        }
+    }
+    serve_result?;
 
     Ok(())
 }

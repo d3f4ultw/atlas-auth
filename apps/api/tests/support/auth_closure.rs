@@ -22,6 +22,34 @@ fn isolated_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn isolated_role(value: &str) -> bool {
+    const CANONICAL_S04_ROLES: [&str; 3] =
+        ["atlas_auth_migrator", "atlas_auth_owner", "atlas_auth_dev"];
+
+    CANONICAL_S04_ROLES.contains(&value) || isolated_name(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::isolated_role;
+
+    #[test]
+    fn canonical_s04_roles_are_explicitly_allowlisted() {
+        for role in [
+            "atlas_auth_migrator",
+            "atlas_auth_owner",
+            "atlas_auth_dev",
+            "aa_rbac_closure_s04_setup",
+        ] {
+            assert!(isolated_role(role), "expected isolated role {role}");
+        }
+
+        for role in ["atlas_auth", "atlas_auth_prod", "atlas_auth_dev_extra"] {
+            assert!(!isolated_role(role), "unexpectedly accepted role {role}");
+        }
+    }
+}
+
 fn options(key: &str, expected_db: &str, expected_user: &str) -> (PgConnectOptions, String, u16) {
     let raw = required(key);
     let parsed = Url::parse(&raw).unwrap_or_else(|_| panic!("invalid isolated test URL"));
@@ -149,9 +177,9 @@ async fn closure_pools_for_env(
     assert!(
         isolated_name(&database)
             && database_matches_case
-            && isolated_name(&setup_role)
-            && isolated_name(&owner_role)
-            && isolated_name(&runtime_role),
+            && isolated_role(&setup_role)
+            && isolated_role(&owner_role)
+            && isolated_role(&runtime_role),
         "invalid isolated test identity"
     );
     assert!(

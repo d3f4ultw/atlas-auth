@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import type { CredentialsProvider as CredentialsProviderFn } from 'next-auth/providers/credentials'
 import CredentialsProviderImport from 'next-auth/providers/credentials'
 import { NuxtAuthHandler } from '#auth'
@@ -42,6 +43,25 @@ export interface AuthJwtPayload {
 }
 
 const authSecret = getRequiredServerSecret()
+
+function adminSessionContinuity(accessToken: unknown): string | undefined {
+  if (typeof accessToken !== 'string') return
+  const parts = accessToken.split('.')
+  if (parts.length !== 3 || !parts[1]) return
+  try {
+    // Read only the session ID from the BFF-held token in the authenticated cookie
+    // Rust remains responsible for token verification and authorization
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+    const sid: unknown = claims?.sid
+    if (typeof sid !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sid)) return
+    return createHmac('sha256', authSecret)
+      .update('admin-operation-session:')
+      .update(sid.toLowerCase())
+      .digest('base64url')
+  } catch {
+    return undefined
+  }
+}
 
 export default NuxtAuthHandler({
   // Auth.js secret for signing/sealing the session cookie.
@@ -111,8 +131,7 @@ export default NuxtAuthHandler({
     },
 
     async session({ session, token }) {
-      // Expose ONLY safe, non-sensitive user fields to the client.
-      // accessToken / refreshToken are deliberately omitted here.
+      // Expose the safe user fields and an opaque session continuity marker
       const user = token.user as AuthJwtUser | undefined
       if (user) {
         const sessionUser: {
@@ -128,7 +147,12 @@ export default NuxtAuthHandler({
           firstName: user.firstName,
           lastName: user.lastName,
         }
-        session.user = sessionUser
+        const tokens = token.tokens as AuthJwtTokens | undefined
+        return {
+          ...session,
+          user: sessionUser,
+          adminSessionContinuity: adminSessionContinuity(tokens?.accessToken),
+        }
       }
       return session
     },

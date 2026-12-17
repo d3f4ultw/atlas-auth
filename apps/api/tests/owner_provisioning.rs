@@ -2786,8 +2786,7 @@ async fn real_owner_self_service_authentication_password_and_sessions() {
     let authenticated_database = env::var("RBAC_TEST_OWNER_AUTHENTICATED_DATABASE_NAME")
         .expect("explicit authenticated database name required to check isolation");
     assert_ne!(
-        self_service_database,
-        authenticated_database,
+        self_service_database, authenticated_database,
         "Owner self-service and authenticated CLI tests require distinct databases"
     );
 

@@ -230,7 +230,11 @@ async fn public_auth_projection_and_router_remain_unchanged() {
         DynEmailSender::Disabled,
     );
     let router = build_app(state);
-    for path in ["/admin", "/admin/users", "/admin/audit"] {
+    for (path, expected) in [
+        ("/admin", StatusCode::NOT_FOUND),
+        ("/admin/users", StatusCode::UNAUTHORIZED),
+        ("/admin/audit", StatusCode::UNAUTHORIZED),
+    ] {
         let mut request = Request::builder()
             .uri(path)
             .body(Body::empty())
@@ -245,7 +249,7 @@ async fn public_auth_projection_and_router_remain_unchanged() {
             .oneshot(request)
             .await
             .expect("invoke router");
-        assert_eq!(response.status(), StatusCode::NOT_FOUND, "path {path}");
+        assert_eq!(response.status(), expected, "path {path}");
     }
 }
 
