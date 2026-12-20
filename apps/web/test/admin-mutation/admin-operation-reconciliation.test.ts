@@ -122,6 +122,73 @@ test('a delayed pending status cannot replace an ordinary committed receipt', as
   }
 })
 
+test('a delayed durable email acceptance cannot replace a newer submitted C08 dispatch receipt', async () => {
+  const effect = deferred<unknown>()
+  const submitted = { operation_id: operationId, outcome: 'committed', dispatch_state: 'submitted' }
+  const emailImpact = { ...impact, action: 'send_password_recovery_email' as const }
+  const { operations, invalidated } = fixture({ fetchStatus: async () => submitted })
+  let sends = 0
+  try {
+    const submission = operations.submit(operationId, emailImpact, () => {
+      sends++
+      return effect.promise
+    }, 2)
+    await turn()
+
+    assert.deepEqual(await operations.retryStatus(operationId), submitted)
+    effect.resolve({ operation_id: operationId, acceptance: 'durable', dispatch_state: 'pending' })
+
+    const result = await submission
+    assert.deepEqual(operations.operations.value[0]?.status, submitted)
+    assert.equal(operations.operations.value[0]?.phase, 'resolved')
+    assert.deepEqual(result, submitted)
+    assert.equal(sends, 1)
+    assert.deepEqual(invalidated, [emailImpact])
+    assert.equal(operations.pending.value, null)
+  } finally {
+    operations.clearSession()
+  }
+})
+
+test('an ambiguous email rejection returns an already committed C08 receipt', async () => {
+  const effect = deferred<unknown>()
+  const submitted = { operation_id: operationId, outcome: 'committed', dispatch_state: 'submitted' }
+  const emailImpact = { ...impact, action: 'send_password_recovery_email' as const }
+  const { operations } = fixture({ fetchStatus: async () => submitted })
+  try {
+    const submission = operations.submit(operationId, emailImpact, () => effect.promise, 2)
+    await turn()
+
+    assert.deepEqual(await operations.retryStatus(operationId), submitted)
+    effect.reject({ code: 'ADMIN_OUTCOME_UNKNOWN', status: 503 })
+
+    assert.deepEqual(await submission, submitted)
+    assert.deepEqual(operations.operations.value[0]?.status, submitted)
+    assert.equal(operations.operations.value[0]?.phase, 'resolved')
+  } finally {
+    operations.clearSession()
+  }
+})
+
+test('an invalid effect response returns an already committed C08 receipt', async () => {
+  const effect = deferred<unknown>()
+  const committedReceipt = committed(operationId)
+  const { operations } = fixture({ fetchStatus: async () => committedReceipt })
+  try {
+    const submission = operations.submit(operationId, impact, () => effect.promise, 2)
+    await turn()
+
+    assert.deepEqual(await operations.retryStatus(operationId), committedReceipt)
+    effect.resolve({ operation_id: operationId, acceptance: 'invalid', dispatch_state: 'pending' })
+
+    assert.deepEqual(await submission, committedReceipt)
+    assert.deepEqual(operations.operations.value[0]?.status, committedReceipt)
+    assert.equal(operations.operations.value[0]?.phase, 'resolved')
+  } finally {
+    operations.clearSession()
+  }
+})
+
 test('registered operations stay independent, preserve only ID continuity locally, and invalidate each commit once', async () => {
   const { operations, persisted, invalidated } = fixture()
   const a = deferred<unknown>()
