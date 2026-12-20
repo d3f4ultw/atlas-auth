@@ -7450,3 +7450,9 @@ async fn s03_preeffect_races(
         );
     }
 }
+
+#[path = "support/b02a_lifecycle.rs"]
+mod b02a_lifecycle;
+
+#[path = "support/b02b_lifecycle.rs"]
+mod b02b_lifecycle;

@@ -23,15 +23,28 @@ use crate::{
 
 use super::{
     operation::{ExpectedTarget, MutationError, SensitiveOperation},
-    transaction::{lock_scope, lock_scope_for_expected, lock_scope_for_issuance, LockedScope},
+    transaction::{
+        lock_scope, lock_scope_for_expected, lock_scope_for_issuance, recheck_registered_issuance,
+        LockedScope,
+    },
 };
 
 const CONFIRMATION_SECONDS: i64 = 300;
 const OPERATION_REFERENCE_SECONDS: i64 = 300;
 const OPERATION_REFERENCE_KEY_DOMAIN: &[u8] = b"atlas-auth:admin-operation-reference:key:v1";
+const OPERATION_REFERENCE_V2_KEY_DOMAIN: &[u8] = b"atlas-auth:admin-operation-reference:key:v2";
+const OPERATION_INTENT_FINGERPRINT_KEY_DOMAIN: &[u8] =
+    b"atlas-auth:admin-operation-intent-fingerprint:key:v2";
 
 /// A prepared reference authenticates intent and carries no action authority
 pub(crate) struct OperationReference {
+    pub(crate) registered: bool,
+    pub(crate) operation_id: Uuid,
+    pub(crate) expires_at: DateTime<Utc>,
+    pub(crate) tag: String,
+}
+
+pub(crate) struct VersionedOperationReference {
     pub(crate) operation_id: Uuid,
     pub(crate) expires_at: DateTime<Utc>,
     pub(crate) tag: String,
@@ -48,12 +61,7 @@ struct ReferenceIntent<'a> {
 }
 
 impl ReferenceIntent<'_> {
-    fn tag(&self, secret: &[u8], operation_id: Uuid, expires_at: DateTime<Utc>) -> String {
-        let key = crypto::hmac_sha256(secret, OPERATION_REFERENCE_KEY_DOMAIN);
-        let mut message = Vec::new();
-        message.extend_from_slice(operation_id.as_bytes());
-        message.extend_from_slice(&expires_at.timestamp().to_be_bytes());
-        message.extend_from_slice(&expires_at.timestamp_subsec_nanos().to_be_bytes());
+    fn append_binding(&self, message: &mut Vec<u8>) {
         message.extend_from_slice(self.actor_id.as_bytes());
         message.extend_from_slice(self.session_id.as_bytes());
         message.extend_from_slice(&self.security_epoch.to_be_bytes());
@@ -69,6 +77,15 @@ impl ReferenceIntent<'_> {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
             message.extend_from_slice(field.as_bytes());
         }
+    }
+
+    fn tag(&self, secret: &[u8], operation_id: Uuid, expires_at: DateTime<Utc>) -> String {
+        let key = crypto::hmac_sha256(secret, OPERATION_REFERENCE_KEY_DOMAIN);
+        let mut message = Vec::new();
+        message.extend_from_slice(operation_id.as_bytes());
+        message.extend_from_slice(&expires_at.timestamp().to_be_bytes());
+        message.extend_from_slice(&expires_at.timestamp_subsec_nanos().to_be_bytes());
+        self.append_binding(&mut message);
         hex::encode(crypto::hmac_sha256(&key, &message))
     }
 
@@ -88,6 +105,30 @@ impl ReferenceIntent<'_> {
             return Err(invalid_operation_reference());
         }
         Ok(())
+    }
+
+    fn lifecycle_fingerprint(&self, secret: &[u8]) -> [u8; 32] {
+        let key = crypto::hmac_sha256(secret, OPERATION_INTENT_FINGERPRINT_KEY_DOMAIN);
+        let mut message = Vec::new();
+        self.append_binding(&mut message);
+        crypto::hmac_sha256(&key, &message)
+    }
+
+    fn versioned_tag(
+        &self,
+        secret: &[u8],
+        operation_id: Uuid,
+        expires_at: DateTime<Utc>,
+        fingerprint: &[u8; 32],
+    ) -> String {
+        let key = crypto::hmac_sha256(secret, OPERATION_REFERENCE_V2_KEY_DOMAIN);
+        let mut message = Vec::with_capacity(1 + 16 + 8 + 4 + fingerprint.len());
+        message.push(2);
+        message.extend_from_slice(operation_id.as_bytes());
+        message.extend_from_slice(&expires_at.timestamp().to_be_bytes());
+        message.extend_from_slice(&expires_at.timestamp_subsec_nanos().to_be_bytes());
+        message.extend_from_slice(fingerprint);
+        hex::encode(crypto::hmac_sha256(&key, &message))
     }
 }
 
@@ -258,15 +299,31 @@ async fn issue_proof(
     primary: VerifiedPrimary,
     totp_verified_at: DateTime<Utc>,
     reference: Option<&OperationReference>,
+    registered_scope: Option<&LockedScope>,
 ) -> Result<IssuedActionProof, MutationError> {
-    let scope = lock_scope_for_issuance(
-        tx,
-        primary.actor_id,
-        primary.session_id,
-        primary.target_id,
-        operation,
-    )
-    .await?;
+    let legacy_scope;
+    let scope = if let Some(scope) = registered_scope {
+        recheck_registered_issuance(
+            tx,
+            primary.actor_id,
+            primary.session_id,
+            primary.target_id,
+            operation,
+            scope.actor_epoch,
+        )
+        .await?;
+        scope
+    } else {
+        legacy_scope = lock_scope_for_issuance(
+            tx,
+            primary.actor_id,
+            primary.session_id,
+            primary.target_id,
+            operation,
+        )
+        .await?;
+        &legacy_scope
+    };
     let now = database_time(tx).await?;
     if reference.is_some_and(|reference| reference.expires_at <= now) {
         return Err(invalid_operation_reference());
@@ -288,7 +345,11 @@ async fn issue_proof(
         None => allocate_proof_id(tx).await?,
     };
     let secret = tokens::generate_refresh_token();
-    let secret_hash = tokens::hash_refresh_token(&secret);
+    let secret_hash = if reference.is_some_and(|reference| reference.registered) {
+        super::lifecycle_repository::registered_proof_hash(&secret)
+    } else {
+        tokens::hash_refresh_token(&secret)
+    };
     let inserted = sqlx::query(
         "INSERT INTO public.administrative_action_proofs \
          (id, secret_hash, actor_user_id, actor_session_id, target_user_id, action, \
@@ -321,14 +382,29 @@ async fn issue_proof(
         return Err(MutationError::OperationConflict);
     }
     inserted.map_err(AppError::from)?;
-    let final_scope = lock_scope_for_issuance(
-        tx,
-        primary.actor_id,
-        primary.session_id,
-        primary.target_id,
-        operation,
-    )
-    .await?;
+    let final_legacy_scope;
+    let final_scope = if let Some(scope) = registered_scope {
+        recheck_registered_issuance(
+            tx,
+            primary.actor_id,
+            primary.session_id,
+            primary.target_id,
+            operation,
+            scope.actor_epoch,
+        )
+        .await?;
+        scope
+    } else {
+        final_legacy_scope = lock_scope_for_issuance(
+            tx,
+            primary.actor_id,
+            primary.session_id,
+            primary.target_id,
+            operation,
+        )
+        .await?;
+        &final_legacy_scope
+    };
     let final_time = database_time(tx).await?;
     if reference.is_some_and(|reference| reference.expires_at <= final_time) {
         return Err(invalid_operation_reference());
@@ -342,7 +418,14 @@ async fn issue_proof(
     Ok(IssuedActionProof {
         id,
         secret,
-        expires_at: effective_expiration(primary.verified_at, totp_verified_at),
+        expires_at: {
+            let proof_expiration = effective_expiration(primary.verified_at, totp_verified_at);
+            reference
+                .filter(|reference| reference.registered)
+                .map_or(proof_expiration, |reference| {
+                    proof_expiration.min(reference.expires_at)
+                })
+        },
     })
 }
 
@@ -423,6 +506,73 @@ pub(crate) async fn prepare_operation_reference(
     let tag = intent.tag(state.jwt_access_secret.as_bytes(), operation_id, expires_at);
     tx.commit().await.map_err(AppError::from)?;
     Ok(OperationReference {
+        registered: false,
+        operation_id,
+        expires_at,
+        tag,
+    })
+}
+
+pub(crate) async fn prepare_registered_operation_reference(
+    state: &AppState,
+    connection: &mut PgConnection,
+    access_token: &str,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    expected: &ExpectedTarget,
+) -> Result<VersionedOperationReference, MutationError> {
+    validate_intent(state, operation, expected)?;
+    let claims = super::operation::authenticated_claims(state, access_token)?;
+    let mut tx = begin_bounded(connection).await?;
+    let scope = lock_scope_for_expected(
+        &mut tx, claims.sub, claims.sid, target_id, operation, expected,
+    )
+    .await?;
+    let operation_id = Uuid::new_v4();
+    let intent = ReferenceIntent {
+        actor_id: claims.sub,
+        session_id: claims.sid,
+        security_epoch: scope.actor_epoch,
+        target_id,
+        operation,
+        expected,
+    };
+    let fingerprint = intent.lifecycle_fingerprint(state.jwt_access_secret.as_bytes());
+    let registration = super::lifecycle_repository::NewLifecycleRecord {
+        operation_id,
+        actor_user_id: claims.sub,
+        actor_session_id: claims.sid,
+        administrative_security_epoch: scope.actor_epoch,
+        target_user_id: target_id,
+        action: operation.action_tag(),
+        intent_fingerprint: fingerprint,
+    };
+    use super::lifecycle_repository::RegistrationError;
+    let expires_at =
+        match super::lifecycle_repository::register_prepared(&mut tx, &registration).await {
+            Ok(expires_at) => expires_at,
+            Err(RegistrationError::Conflict) => return Err(MutationError::OperationConflict),
+            Err(RegistrationError::RateLimited) => {
+                // Preserve bounded maintenance progress even when this request cannot register
+                tx.commit()
+                    .await
+                    .map_err(|_| MutationError::OutcomeUnknown)?;
+                return Err(MutationError::App(AppError::RateLimited));
+            }
+            Err(RegistrationError::Database(error)) => {
+                return Err(MutationError::App(AppError::from(error)));
+            }
+        };
+    let tag = intent.versioned_tag(
+        state.jwt_access_secret.as_bytes(),
+        operation_id,
+        expires_at,
+        &fingerprint,
+    );
+    tx.commit()
+        .await
+        .map_err(|_| MutationError::OutcomeUnknown)?;
+    Ok(VersionedOperationReference {
         operation_id,
         expires_at,
         tag,
@@ -459,11 +609,36 @@ pub(crate) async fn confirm_local_for_role(
             operation,
             expected,
         };
-        intent.validate(
-            state.jwt_access_secret.as_bytes(),
-            reference,
-            database_time(&mut tx).await?,
-        )?;
+        let signing_key = state.jwt_access_secret.as_bytes();
+        if reference.registered {
+            use super::lifecycle_repository::{lock_registered, LifecycleStatus};
+            let fingerprint = intent.lifecycle_fingerprint(signing_key);
+            let expected_tag = intent.versioned_tag(
+                signing_key,
+                reference.operation_id,
+                reference.expires_at,
+                &fingerprint,
+            );
+            if !tokens::constant_time_eq(&expected_tag, &reference.tag) {
+                return Err(invalid_operation_reference());
+            }
+            let registered = lock_registered(&mut tx, actor_id, session_id, reference.operation_id)
+                .await
+                .map_err(AppError::from)?
+                .ok_or_else(invalid_operation_reference)?;
+            if registered.status != LifecycleStatus::Prepared
+                || registered.target_user_id != target_id
+                || registered.action != operation.action_tag()
+                || registered.administrative_security_epoch != scope.actor_epoch
+                || registered.intent_fingerprint.as_slice() != fingerprint
+                || registered.expires_at != reference.expires_at
+                || registered.expires_at <= database_time(&mut tx).await?
+            {
+                return Err(invalid_operation_reference());
+            }
+        } else {
+            intent.validate(signing_key, reference, database_time(&mut tx).await?)?;
+        }
         ensure_reference_available(&mut tx, reference.operation_id).await?;
     }
     let user = users::repository::find_user_by_id(&mut *tx, actor_id)
@@ -499,6 +674,9 @@ pub(crate) async fn confirm_local_for_role(
         primary,
         factor_verified_at,
         operation_reference,
+        operation_reference
+            .filter(|reference| reference.registered)
+            .map(|_| &scope),
     )
     .await?;
     tx.commit()
@@ -547,7 +725,7 @@ pub(crate) async fn confirm_local(
     );
     verify_totp(state, &mut tx, &user, totp_code).await?;
     let factor_verified_at = database_time(&mut tx).await?;
-    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None)
+    let proof = issue_proof(&mut tx, operation, primary, factor_verified_at, None, None)
         .await
         .map_err(|error| match error {
             MutationError::App(error) => error,
@@ -618,6 +796,7 @@ mod tests {
         let operation_id = Uuid::new_v4();
         let key = b"synthetic reference test key";
         let reference = OperationReference {
+            registered: false,
             operation_id,
             expires_at,
             tag: intent.tag(key, operation_id, expires_at),

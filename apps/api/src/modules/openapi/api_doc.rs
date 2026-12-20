@@ -25,7 +25,9 @@ use utoipa::{Modify, OpenApi};
     ),
     paths(
         crate::modules::rbac::admin_http::operation_reference_handler,
+        crate::modules::rbac::admin_http::operation_reference_v2_handler,
         crate::modules::rbac::admin_http::confirmation_handler,
+        crate::modules::rbac::admin_http::confirmation_v2_handler,
         crate::modules::rbac::admin_http::password_recovery_handler,
         crate::modules::rbac::admin_http::email_verification_handler,
         crate::modules::rbac::admin_http::change_role_handler,
@@ -35,6 +37,8 @@ use utoipa::{Modify, OpenApi};
         crate::modules::rbac::admin_http::revoke_managed_session_handler,
         crate::modules::rbac::admin_http::manageable_sessions_handler,
         crate::modules::rbac::admin_http::operation_handler,
+        crate::modules::rbac::admin_http::operation_ledger_handler,
+        crate::modules::rbac::admin_http::resolve_operation_handler,
         crate::modules::rbac::admin_http::context_handler,
         crate::modules::rbac::admin_http::users_handler,
         crate::modules::rbac::admin_http::user_handler,
@@ -116,12 +120,21 @@ use utoipa::{Modify, OpenApi};
             crate::modules::rbac::admin_http::OperationReferenceRequest,
             crate::modules::rbac::admin_http::OperationReferenceResult,
             crate::modules::rbac::admin_http::OperationReferenceResponse,
+            crate::modules::rbac::admin_http::OperationReferenceV2Result,
+            crate::modules::rbac::admin_http::OperationReferenceV2Response,
             crate::modules::rbac::admin_http::ProofInput,
             crate::modules::rbac::admin_http::RoleChangeInput,
             crate::modules::rbac::admin_http::MutationInput,
             crate::modules::rbac::admin_http::ConfirmationResult,
             crate::modules::rbac::admin_http::OperationOutcome,
             crate::modules::rbac::admin_http::OperationResult,
+            crate::modules::rbac::admin_http::VersionedOperationStatus,
+            crate::modules::rbac::admin_http::VersionedOperationResponse,
+            crate::modules::rbac::admin_http::OperationRegistrationStatus,
+            crate::modules::rbac::admin_http::OperationLedgerCursor,
+            crate::modules::rbac::admin_http::OperationLedgerItem,
+            crate::modules::rbac::admin_http::OperationLedgerPage,
+            crate::modules::rbac::admin_http::OperationLedgerResponse,
             crate::modules::rbac::admin_http::DispatchState,
             crate::modules::rbac::admin_http::DurableAcceptance,
             crate::modules::rbac::admin_http::EmailAcceptance,
@@ -251,7 +264,11 @@ use utoipa::{Modify, OpenApi};
             crate::modules::security_events::dto::SecurityEventListResponse,
         )
     ),
-    modifiers(&SecurityAddon, &AdministrativeQueryDefaults),
+    modifiers(
+        &SecurityAddon,
+        &AdministrativeQueryDefaults,
+        &AdministrativeOperationResponseUnion
+    ),
 )]
 pub struct ApiDoc;
 
@@ -267,6 +284,7 @@ impl Modify for AdministrativeQueryDefaults {
             "/admin/users/{user_id}/sessions",
             "/admin/users/{user_id}/manageable-sessions",
             "/admin/audit",
+            "/admin/operations",
         ] {
             let Some(parameters) = openapi
                 .paths
@@ -279,6 +297,7 @@ impl Modify for AdministrativeQueryDefaults {
             };
             for parameter in parameters {
                 let default = match parameter.name.as_str() {
+                    "limit" if path == "/admin/operations" => 50,
                     "limit" => 20,
                     "offset" => 0,
                     _ => continue,
@@ -288,6 +307,38 @@ impl Modify for AdministrativeQueryDefaults {
                 }
             }
         }
+    }
+}
+
+struct AdministrativeOperationResponseUnion;
+
+impl Modify for AdministrativeOperationResponseUnion {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{
+            schema::{AnyOf, Ref, Schema},
+            RefOr,
+        };
+
+        let Some(RefOr::T(response)) = openapi
+            .paths
+            .paths
+            .get_mut("/admin/operations/{operation_id}")
+            .and_then(|path| path.get.as_mut())
+            .and_then(|operation| operation.responses.responses.get_mut("200"))
+        else {
+            return;
+        };
+        let Some(media_type) = response.content.get_mut("application/json") else {
+            return;
+        };
+        let mut any_of = AnyOf::with_capacity(2);
+        any_of
+            .items
+            .push(Ref::from_schema_name("OperationResponse").into());
+        any_of
+            .items
+            .push(Ref::from_schema_name("VersionedOperationResponse").into());
+        media_type.schema = Some(Schema::AnyOf(any_of).into());
     }
 }
 

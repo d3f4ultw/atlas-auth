@@ -23,6 +23,10 @@ export interface AdminOperationReference {
   tag: string
 }
 
+export interface AdminOperationReferenceV2 extends AdminOperationReference {
+  version: 2
+}
+
 export interface AdminConfirmationCredentials {
   password: string
   totp_code: string
@@ -126,6 +130,16 @@ export function parseAdminOperationReference(value: unknown): AdminOperationRefe
   return { operation_id: value.operation_id.toLowerCase(), expires_at: value.expires_at, tag: value.tag }
 }
 
+export function parseAdminOperationReferenceV2(value: unknown): AdminOperationReferenceV2 | null {
+  if (!hasExactKeys(value, ['version', 'operation_id', 'expires_at', 'tag']) || value.version !== 2) return null
+  const reference = parseAdminOperationReference({
+    operation_id: value.operation_id,
+    expires_at: value.expires_at,
+    tag: value.tag,
+  })
+  return reference ? { version: 2, ...reference } : null
+}
+
 export function parseAdminConfirmationCredentials(value: unknown): AdminConfirmationCredentials | null {
   if (!hasExactKeys(value, ['password', 'totp_code'])
     || typeof value.password !== 'string' || value.password.length < 1 || value.password.length > 1024
@@ -144,6 +158,7 @@ export function parseAdminAccountMutation(
   action: AdminAccountMutationAction,
   targetId: string | undefined,
   value: unknown,
+  version?: 2,
 ) {
   const fields = ['operation_reference', 'expected_target', 'confirmation']
   if (action === 'change_role') fields.push('previous_role', 'new_role')
@@ -157,13 +172,14 @@ export function parseAdminAccountMutation(
       ? { previous_role: value.previous_role, new_role: value.new_role }
       : {},
   })
-  return parseAdminMutationSubmission(intent, value)
+  return parseAdminMutationSubmission(intent, value, version)
 }
 
 export function parseAdminSessionRevocation(
   targetId: string | undefined,
   managementId: string | undefined,
   value: unknown,
+  version?: 2,
 ) {
   if (!hasExactKeys(value, ['operation_reference', 'expected_target', 'confirmation'])) return null
 
@@ -173,13 +189,14 @@ export function parseAdminSessionRevocation(
     expected_target: value.expected_target,
     parameters: { management_id: managementId },
   })
-  return parseAdminMutationSubmission(intent, value)
+  return parseAdminMutationSubmission(intent, value, version)
 }
 
 export function parseAdminEmailMutation(
   action: AdminEmailMutationAction,
   targetId: string | undefined,
   value: unknown,
+  version?: 2,
 ) {
   if (!hasExactKeys(value, ['operation_reference', 'expected_target', 'confirmation'])) return null
 
@@ -189,13 +206,20 @@ export function parseAdminEmailMutation(
     expected_target: value.expected_target,
     parameters: {},
   })
-  return parseAdminMutationSubmission(intent, value)
+  return parseAdminMutationSubmission(intent, value, version)
 }
 
-function parseAdminMutationSubmission(intent: AdminMutationIntent | null, value: RecordValue) {
-  const reference = parseAdminOperationReference(value.operation_reference)
+function parseAdminMutationSubmission(intent: AdminMutationIntent | null, value: RecordValue, version?: 2) {
+  const reference = version === 2
+    ? parseAdminOperationReferenceV2(value.operation_reference)
+    : parseAdminOperationReference(value.operation_reference)
   const credentials = parseAdminConfirmationCredentials(value.confirmation)
-  return intent && reference && credentials ? { intent, reference, credentials } : null
+  const normalizedReference = reference && version === 2
+    ? { operation_id: reference.operation_id, expires_at: reference.expires_at, tag: reference.tag }
+    : reference
+  return intent && normalizedReference && credentials
+    ? { intent, reference: normalizedReference, credentials }
+    : null
 }
 
 export function parseAdminMutationResult(value: unknown): AdminMutationResult | null {

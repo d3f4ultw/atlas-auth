@@ -3,21 +3,32 @@ import type { AdminOperationAction, AdminReads, PageQuery } from '~/utils/admin-
 
 export function useAdminContext() {
   const admin = useNuxtApp().$admin
-  return { context: readonly(admin.context), invalidate: admin.clear }
+  return {
+    context: readonly(admin.context),
+    revalidationPending: readonly(admin.revalidationPending),
+    revalidationInterrupted: readonly(admin.revalidationInterrupted),
+    markRevalidationInterrupted: admin.markRevalidationInterrupted,
+    clearRevalidationInterrupted: admin.clearRevalidationInterrupted,
+    invalidate: admin.clear,
+  }
 }
 
 type Input<T> = MaybeRefOrGetter<T>
 type Resource = Exclude<keyof AdminReads, 'context'>
 type Snapshot<T> = { data: T | null, error: number | null }
 
-function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params: Input<PageQuery>) {
+function useAdminRead<K extends Resource>(
+  kind: K, target: Input<string>, params: Input<PageQuery>, enabled: Input<boolean> = true,
+) {
   const app = useNuxtApp()
   const admin = app.$admin
   const ownerRoute = admin.admittedRoute.value
   const { handleSessionLoss } = useAuthSessionLoss()
-  // Vue IDs are stable through hydration and keep personal search terms out of payload keys
-  const key = 'admin-read:' + kind + ':' + useId()
-  const snapshot = useState<Snapshot<AdminReads[K]> | null>(key, () => null)
+  const manageable = kind === 'manageableSessions'
+  // Keep management selectors out of the hydration payload
+  const snapshot = manageable
+    ? shallowRef<Snapshot<AdminReads[K]> | null>(null)
+    : useState<Snapshot<AdminReads[K]> | null>('admin-read:' + kind + ':' + useId(), () => null)
   const pending = ref(false)
   let sequence = 0
   let requestKey: string | undefined
@@ -32,10 +43,18 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
   })
 
   const args = computed(() => [toValue(target), { ...toValue(params) }] as const)
+  const managingActor = computed(() => {
+    if (!import.meta.client || !ownerRoute || ownerRoute !== admin.admittedRoute.value || !toValue(enabled)) return
+    const context = admin.context.value
+    if ((context?.effective_role === 'owner' || context?.effective_role === 'admin')
+      && context.capabilities.includes('revoke_third_party_sessions')
+      && context.available_operations.includes('revoke_session')) return context.actor_user_id
+  })
+
   async function refresh() {
     invalidate()
     const context = admin.context.value
-    if (!context || ownerRoute !== admin.admittedRoute.value) return
+    if (!context || ownerRoute !== admin.admittedRoute.value || (manageable && !managingActor.value)) return
     const current = sequence
     const signal = admin.signal()
     const [id, query] = args.value
@@ -76,10 +95,17 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
   }
 
   watch(args, refresh, { flush: 'sync' })
-  watch(admin.context, (next, previous) => {
-    if (next && (!previous || previous.actor_user_id !== next.actor_user_id)
-      && ownerRoute === admin.admittedRoute.value) void refresh()
-  })
+  if (manageable) {
+    watch(managingActor, () => {
+      if (requestKey) admin.requests.delete(requestKey)
+      void refresh()
+    }, { flush: 'sync' })
+  } else {
+    watch(admin.context, (next, previous) => {
+      if (next && (!previous || previous.actor_user_id !== next.actor_user_id)
+        && ownerRoute === admin.admittedRoute.value) void refresh()
+    })
+  }
   const unregisterRead = admin.registerRead((impact?: { action: AdminOperationAction, targetId: string }, phase?: 'evict' | 'refresh') => {
     const [id, query] = args.value
     const targetMatches = Boolean(impact && id === impact.targetId)
@@ -93,7 +119,7 @@ function useAdminRead<K extends Resource>(kind: K, target: Input<string>, params
       || (kind === 'sessions' && targetMatches && Boolean(impact.action === 'suspend_account'
         || impact.action === 'disable_account' || impact.action === 'reactivate_account'
         || impact.action === 'revoke_session'))
-      || (kind === 'manageableSessions' && targetMatches && impact.action === 'revoke_session')
+      || (manageable && targetMatches && Boolean(accountChange || impact.action === 'revoke_session'))
     if (!matches) return undefined
     if (phase === 'evict') {
       if (requestKey) admin.requests.delete(requestKey)
@@ -121,8 +147,8 @@ export function useAdminUser(id: Input<string>) {
 export function useAdminSessions(id: Input<string>, query: Input<PageQuery> = {}) {
   return useAdminRead('sessions', id, query)
 }
-export function useAdminManageableSessions(id: Input<string>, query: Input<PageQuery> = {}) {
-  return useAdminRead('manageableSessions', id, query)
+export function useAdminManageableSessions(id: Input<string>, query: Input<PageQuery> = {}, enabled: Input<boolean> = true) {
+  return useAdminRead('manageableSessions', id, query, enabled)
 }
 export function useAdminAudit(query: Input<PageQuery & { target_user_id?: string }> = {}) {
   return useAdminRead('audit', '', query)

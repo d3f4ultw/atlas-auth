@@ -7,6 +7,8 @@ export default defineNuxtPlugin((app) => {
   const { handleSessionLoss } = useAuthSessionLoss()
   const context = useState<AdminContext | null>('admin-context', () => null)
   const admittedRoute = useState<string | null>('admin-route', () => null)
+  const revalidationPending = useState('admin-revalidation-pending', () => false)
+  const revalidationInterrupted = useState('admin-revalidation-interrupted', () => false)
   const read = createAdminReader()
   const generation = ref(0)
   const requests = new Map<string, Promise<unknown>>()
@@ -16,9 +18,14 @@ export default defineNuxtPlugin((app) => {
   let controller = new AbortController()
   let actor = context.value?.actor_user_id
   let navigationAuthorization: symbol | undefined
+  let verificationAttempt: symbol | undefined
   let operationContextCheck: Promise<void> = Promise.resolve()
 
-  function clear() {
+  function clearState(preserveRevalidationPending = false) {
+    if (!preserveRevalidationPending) {
+      verificationAttempt = undefined
+      revalidationPending.value = false
+    }
     generation.value++
     controller.abort()
     controller = new AbortController()
@@ -26,6 +33,18 @@ export default defineNuxtPlugin((app) => {
     context.value = null
     requests.clear()
     app.runWithContext(() => clearNuxtState(key => key.startsWith('admin-read:')))
+  }
+
+  function clear() {
+    clearState()
+  }
+
+  function markRevalidationInterrupted() {
+    revalidationInterrupted.value = true
+  }
+
+  function clearRevalidationInterrupted() {
+    revalidationInterrupted.value = false
   }
 
   function invalidateOperation(impact?: { action: AdminOperationAction, targetId: string }) {
@@ -81,8 +100,8 @@ export default defineNuxtPlugin((app) => {
     return () => activeReads.delete(invalidate)
   }
 
-  async function authorize(path: string, expectedActor?: string): Promise<0 | 200 | 401 | 403 | 503 | 'guest'> {
-    clear()
+  async function authorize(path: string, expectedActor?: string, preserveRevalidationPending = false): Promise<0 | 200 | 401 | 403 | 503 | 'guest'> {
+    clearState(preserveRevalidationPending)
     const { signal } = controller
     try {
       const result = await read('context', '', {}, signal)
@@ -139,6 +158,7 @@ export default defineNuxtPlugin((app) => {
   if (import.meta.client) {
     let recoveryPending = false
     router.beforeEach(to => {
+      if (to.path !== router.currentRoute.value.path) clearRevalidationInterrupted()
       if (![to.meta.middleware].flat().includes('admin')) clear()
     })
     let verifying: AbortSignal | undefined
@@ -150,15 +170,25 @@ export default defineNuxtPlugin((app) => {
       }
       const path = router.currentRoute.value.path
       if (admittedRoute.value && admittedRoute.value !== path) return
-      const result = authorize(path)
+      const attempt = Symbol()
+      verificationAttempt = attempt
+      revalidationPending.value = true
+      const result = authorize(path, undefined, true)
       const active = controller.signal
       verifying = active
-      const status = await result
-      if (active.aborted) return
-      verifying = undefined
-      if (status === 401) return app.runWithContext(handleSessionLoss)
-      if (status && status !== 200) {
-        await app.runWithContext(() => navigateTo(status === 'guest' ? '/login' : '/', { replace: true }))
+      try {
+        const status = await result
+        if (active.aborted) return
+        if (verifying === active) verifying = undefined
+        if (status === 401) return app.runWithContext(handleSessionLoss)
+        if (status && status !== 200) {
+          await app.runWithContext(() => navigateTo(status === 'guest' ? '/login' : '/', { replace: true }))
+        }
+      } finally {
+        if (verificationAttempt === attempt) {
+          verificationAttempt = undefined
+          revalidationPending.value = false
+        }
       }
     }
     window.addEventListener('pagehide', () => { if (isAdmin()) clear() })
@@ -176,6 +206,8 @@ export default defineNuxtPlugin((app) => {
     })
   }
 
-  return { provide: { admin: { context, admittedRoute, generation, requests, read, clear, authorize: authorizeNavigation,
+  return { provide: { admin: { context, admittedRoute, revalidationPending, generation,
+    requests, read, clear, authorize: authorizeNavigation,
+    revalidationInterrupted, markRevalidationInterrupted, clearRevalidationInterrupted,
     handleSessionLoss, signal: () => controller.signal, invalidateOperation, registerRead, revalidateSession } } }
 })
