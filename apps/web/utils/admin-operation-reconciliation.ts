@@ -717,6 +717,12 @@ export function createAdminOperationReconciliation(options: ReconciliationOption
   }
 
   function finishSubmission(operationId: string, status: AdminOperationStatus): AdminOperationStatus {
+    const current = getEntry(operationId)?.status
+    // An effect receipt can arrive after C08 has settled the outcome or reported mail dispatch
+    if (current?.outcome === 'not_executed'
+      || (current?.outcome === 'committed' && (status.outcome !== 'committed' || current.dispatch_state))) {
+      return current
+    }
     publishStatus(operationId, status)
     return status
   }
@@ -759,11 +765,10 @@ export function createAdminOperationReconciliation(options: ReconciliationOption
       const definitive = Boolean(failure.code && failure.status !== undefined
         && definitiveDenials.get(failure.code) === failure.status)
       if (version === 2) {
-        const current = getEntry(operationId)
-        if (current) publishStatus(operationId, unknown(operationId))
+        const status = finishSubmission(operationId, unknown(operationId))
         void reconcileOne(operationId)
         if (confirmationUnavailable || definitive) throw error
-        return unknown(operationId)
+        return status
       }
       if (confirmationUnavailable || definitive) {
         removeEntry(operationId)
