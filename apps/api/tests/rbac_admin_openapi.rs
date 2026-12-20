@@ -106,11 +106,15 @@ fn s01_openapi_paths_parameters_errors_and_schema_parity() {
             .map(|(path, _, _)| *path)
             .chain([
                 "/admin/confirmations",
+                "/admin/confirmations/v2",
                 "/admin/operation-references",
+                "/admin/operation-references/v2",
+                "/admin/operations",
                 "/admin/users/{user_id}/password-recovery",
                 "/admin/users/{user_id}/email-verification",
                 "/admin/users/{user_id}/role",
                 "/admin/operations/{operation_id}",
+                "/admin/operations/{operation_id}/resolve",
                 "/admin/users/{user_id}/suspend",
                 "/admin/users/{user_id}/disable",
                 "/admin/users/{user_id}/reactivate",
@@ -1091,10 +1095,21 @@ fn s02_openapi_mutation_contracts_and_stage_boundary() {
             .unwrap()
             .iter()
             .any(|item| item.get("bearer_auth").is_some()));
-        assert_eq!(
-            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-            format!("#/components/schemas/{response}")
-        );
+        let response_schema =
+            &operation["responses"]["200"]["content"]["application/json"]["schema"];
+        let expected = format!("#/components/schemas/{response}");
+        if path == "/admin/operations/{operation_id}" {
+            assert!(
+                response_schema["anyOf"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|variant| variant["$ref"] == expected),
+                "the legacy C08 response remains an exact documented variant"
+            );
+        } else {
+            assert_eq!(response_schema["$ref"], expected);
+        }
         if let Some(request) = request {
             assert_eq!(
                 operation["requestBody"]["content"]["application/json"]["schema"]["$ref"],
@@ -1368,4 +1383,106 @@ fn s04_durable_mail_contract_and_public_dispatch_states() {
         &["operation_id", "acceptance", "dispatch_state"],
     );
     assert!(!requires(schema(&doc, "OperationResult"), "dispatch_state"));
+}
+
+#[test]
+fn b02a_openapi_documents_versioned_preparation_and_owned_recovery() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for (path, method) in [
+        ("/admin/operation-references/v2", "post"),
+        ("/admin/operations", "get"),
+        ("/admin/operations/{operation_id}", "get"),
+    ] {
+        let operation = &doc["paths"][path][method];
+        assert!(operation["security"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.get("bearer_auth").is_some()));
+        assert!(operation["responses"]["200"]["content"]["application/json"]["schema"].is_object());
+        for status in ["400", "401", "403", "503"] {
+            assert_eq!(
+                operation["responses"][status]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/AdminErrorResponse"
+            );
+        }
+    }
+    let receipt = &doc["paths"]["/admin/operations/{operation_id}"]["get"];
+    let alternatives = receipt["responses"]["200"]["content"]["application/json"]["schema"]
+        ["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| variant["$ref"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        alternatives,
+        [
+            "#/components/schemas/OperationResponse",
+            "#/components/schemas/VersionedOperationResponse",
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        schema(&doc, "VersionedOperationStatus")["oneOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let prepare = &doc["paths"]["/admin/operation-references/v2"]["post"];
+    assert_eq!(
+        prepare["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/OperationReferenceRequest"
+    );
+    assert!(prepare["responses"]["409"].is_object());
+    assert!(prepare["responses"]["429"].is_object());
+    let list = &doc["paths"]["/admin/operations"]["get"];
+    let parameters = list["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        parameters,
+        [
+            "version",
+            "view",
+            "limit",
+            "after_registered_at",
+            "after_operation_id"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(
+        doc["paths"]["/admin/operations"].get("post").is_none(),
+        "M1 does not add terminal resolution"
+    );
+}
+
+#[test]
+fn b02b_openapi_versioned_confirmation_and_resolution_are_explicit() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let confirm = &doc["paths"]["/admin/confirmations/v2"]["post"];
+    assert_eq!(
+        confirm["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ConfirmationInput"
+    );
+    let resolve = &doc["paths"]["/admin/operations/{operation_id}/resolve"]["post"];
+    assert_eq!(
+        resolve["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/VersionedOperationResponse"
+    );
+    assert!(resolve.get("requestBody").is_none());
+    for endpoint in [confirm, resolve] {
+        assert!(endpoint["security"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.get("bearer_auth").is_some()));
+        assert!(endpoint["responses"]["503"].is_object());
+    }
 }

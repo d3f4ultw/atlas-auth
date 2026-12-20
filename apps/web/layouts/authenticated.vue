@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute } from '#imports'
+import AdminOperationStatusPanel from '~/components/admin/AdminOperationStatusPanel.vue'
 import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
 import { getAdminSection } from '~/utils/admin-sections'
 
 const runtimeConfig = useRuntimeConfig()
 const route = useRoute()
 const router = useRouter()
-const { context: adminContext, admittedRoute } = useNuxtApp().$admin
+const { context: adminContext, admittedRoute, revalidationInterrupted } = useNuxtApp().$admin
 const isAdministrative = computed(() => [router.currentRoute.value.meta.middleware].flat().includes('admin'))
+const isAdminUserDetail = computed(() => route.path.startsWith('/admin/users/'))
 const showPage = computed(() => !isAdministrative.value
   || (!!adminContext.value && admittedRoute.value === router.currentRoute.value.path))
 const { refresh } = useAuth()
@@ -188,6 +190,7 @@ const administrativeTitle = computed(() => {
 
 useHead(() => ({
   title: administrativeTitle.value ?? DOCUMENT_TITLES[route.path],
+  htmlAttrs: isAdministrative.value ? { lang: normalizeWebLocale(locale.value) } : {},
   bodyAttrs: isAdministrative.value ? { 'data-admin-theme': explicitAdminTheme.value } : {},
 }))
 
@@ -448,6 +451,18 @@ function openMobileSidebar(): void {
 
       <template #body>
         <div class="mx-auto w-full max-w-6xl px-4 py-6 desktop:px-8 desktop:py-8">
+          <p
+            v-if="isAdminUserDetail && revalidationInterrupted"
+            data-testid="admin-user-revalidation-retry-notice"
+            role="status"
+            aria-live="polite"
+            class="mb-6 border border-[var(--color-border)] rounded-md px-5 py-3 text-sm text-[var(--color-warning-foreground)]"
+          >
+            {{ t('admin.users.detail.revalidationRetry') }}
+          </p>
+          <ClientOnly v-if="isAdministrative && showPage">
+            <AdminOperationStatusPanel />
+          </ClientOnly>
           <slot v-if="showPage" />
         </div>
       </template>

@@ -10,17 +10,21 @@ import {
   parseAdminMutationIntent,
   parseAdminMutationResult,
   parseAdminOperationReference,
+  parseAdminOperationReferenceV2,
   type AdminActionProof,
   type AdminConfirmationCredentials,
   type AdminMutationIntent,
   type AdminMutationResult,
   type AdminOperationReference,
+  type AdminOperationReferenceV2,
 } from './admin-mutation-contract'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
 import { withTokenRefresh } from './withTokenRefresh'
 
 const OPERATION_REFERENCES_PATH = '/admin/operation-references'
+const OPERATION_REFERENCES_V2_PATH = '/admin/operation-references/v2'
 const CONFIRMATIONS_PATH = '/admin/confirmations'
+const CONFIRMATIONS_V2_PATH = '/admin/confirmations/v2'
 const UPSTREAM_TIMEOUT_MS = 15_000
 
 export class AdminMutationFailure extends Error {
@@ -40,21 +44,24 @@ export class AdminMutationFailure extends Error {
 }
 
 export interface AdminMutationClient {
-  prepare(intent: AdminMutationIntent): Promise<AdminOperationReference>
+  prepare(intent: AdminMutationIntent, version?: 2): Promise<AdminOperationReference | AdminOperationReferenceV2>
   executeAccountMutation(
     intent: AdminMutationIntent,
     reference: AdminOperationReference,
     credentials: AdminConfirmationCredentials,
+    version?: 2,
   ): Promise<AdminMutationResult>
   executeSessionRevocation(
     intent: AdminMutationIntent,
     reference: AdminOperationReference,
     credentials: AdminConfirmationCredentials,
+    version?: 2,
   ): Promise<AdminMutationResult>
   executeEmailMutation(
     intent: AdminMutationIntent,
     reference: AdminOperationReference,
     credentials: AdminConfirmationCredentials,
+    version?: 2,
   ): Promise<AdminMutationResult>
   withConfirmation(
     intent: AdminMutationIntent,
@@ -64,6 +71,7 @@ export interface AdminMutationClient {
       proof: AdminActionProof,
       session: Readonly<AuthSession>,
     ) => Promise<AdminMutationResult>,
+    version?: 2,
   ): Promise<AdminMutationResult>
 }
 
@@ -110,7 +118,7 @@ type RustEffectRequest =
   | { path: `/admin/users/${string}/${(typeof emailEffects)[keyof typeof emailEffects]}`; method: 'POST'; effect: true; successStatus: 202 }
 
 type RustMutationRequest =
-  | { path: typeof OPERATION_REFERENCES_PATH | typeof CONFIRMATIONS_PATH; method: 'POST'; effect?: false }
+  | { path: typeof OPERATION_REFERENCES_PATH | typeof OPERATION_REFERENCES_V2_PATH | typeof CONFIRMATIONS_PATH | typeof CONFIRMATIONS_V2_PATH; method: 'POST'; effect?: false }
   | RustEffectRequest
 
 function authFailure(error: unknown): AdminMutationFailure | undefined {
@@ -213,6 +221,7 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
     reference: AdminOperationReference,
     credentials: AdminConfirmationCredentials,
     request: RustEffectRequest,
+    version?: 2,
   ) {
     return client.withConfirmation(intent, reference, credentials, async (proof) => {
       const payload = {
@@ -237,28 +246,28 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
       } catch (error) {
         throw authFailure(error) ?? (error instanceof AdminMutationFailure ? error : safeFailure())
       }
-    })
+    }, version)
   }
 
   const client: AdminMutationClient = {
-    async prepare(intent) {
+    async prepare(intent, version) {
       const checkedIntent = parseAdminMutationIntent(intent)
       if (!checkedIntent) throw new AdminMutationFailure(400, 'ADMIN_INVALID_REQUEST')
       try {
         return await withCurrentToken(token => requestRust(
           event,
-          { path: OPERATION_REFERENCES_PATH, method: 'POST' },
+          { path: version === 2 ? OPERATION_REFERENCES_V2_PATH : OPERATION_REFERENCES_PATH, method: 'POST' },
           checkedIntent,
           token,
           undefined,
-          parseAdminOperationReference,
+          version === 2 ? parseAdminOperationReferenceV2 : parseAdminOperationReference,
         ))
       } catch (error) {
         throw authFailure(error) ?? (error instanceof AdminMutationFailure ? error : safeFailure())
       }
     },
 
-    async executeAccountMutation(intent, reference, credentials) {
+    async executeAccountMutation(intent, reference, credentials, version) {
       const checked = parseAdminMutationIntent(intent)
       if (!checked || !(checked.action in accountEffects)) {
         throw new AdminMutationFailure(400, 'ADMIN_INVALID_REQUEST')
@@ -269,10 +278,10 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
         method: effect.method,
         effect: true,
         successStatus: 200,
-      })
+      }, version)
     },
 
-    async executeSessionRevocation(intent, reference, credentials) {
+    async executeSessionRevocation(intent, reference, credentials, version) {
       const checked = parseAdminMutationIntent(intent)
       if (checked?.action !== 'revoke_session') throw new AdminMutationFailure(400, 'ADMIN_INVALID_REQUEST')
       return executeEffect(checked, reference, credentials, {
@@ -280,10 +289,10 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
         method: 'POST',
         effect: true,
         successStatus: 200,
-      })
+      }, version)
     },
 
-    async executeEmailMutation(intent, reference, credentials) {
+    async executeEmailMutation(intent, reference, credentials, version) {
       const checked = parseAdminMutationIntent(intent)
       if (checked?.action !== 'send_password_recovery_email' && checked?.action !== 'resend_email_verification') {
         throw new AdminMutationFailure(400, 'ADMIN_INVALID_REQUEST')
@@ -293,10 +302,10 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
         method: 'POST',
         effect: true,
         successStatus: 202,
-      })
+      }, version)
     },
 
-    async withConfirmation(intent, reference, credentials, useProof) {
+    async withConfirmation(intent, reference, credentials, useProof, version) {
       const checkedIntent = parseAdminMutationIntent(intent)
       const checkedReference = parseAdminOperationReference(reference)
       const checkedCredentials = parseAdminConfirmationCredentials(credentials)
@@ -309,7 +318,7 @@ export async function createAdminMutationClient(event: H3Event): Promise<AdminMu
       try {
         proof = await withCurrentToken(token => requestRust(
           event,
-          { path: CONFIRMATIONS_PATH, method: 'POST' },
+          { path: version === 2 ? CONFIRMATIONS_V2_PATH : CONFIRMATIONS_PATH, method: 'POST' },
           { ...checkedIntent, ...checkedCredentials, operation_reference: checkedReference },
           token,
           operationId,

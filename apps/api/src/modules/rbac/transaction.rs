@@ -188,6 +188,29 @@ pub(super) async fn lock_scope_for_issuance(
     .map_err(GuardedError::into_mutation)
 }
 
+/// Recheck issuance liveness without acquiring authority or target row locks
+pub(super) async fn recheck_registered_issuance(
+    transaction: &mut Transaction<'_, Postgres>,
+    actor_id: Uuid,
+    session_id: Uuid,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+    epoch: i64,
+) -> Result<(), MutationError> {
+    recheck_liveness(
+        transaction,
+        actor_id,
+        session_id,
+        target_id,
+        operation,
+        epoch,
+        None,
+        true,
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
+}
+
 async fn lock_scope_checked(
     transaction: &mut Transaction<'_, Postgres>,
     actor_id: Uuid,
@@ -493,6 +516,7 @@ struct GuardedTransaction<'pool> {
     operation: SensitiveOperation,
     proof_id: Uuid,
     revoked_session_at: Option<chrono::DateTime<chrono::Utc>>,
+    registered_operation: bool,
 }
 
 impl<'pool> GuardedTransaction<'pool> {
@@ -610,7 +634,7 @@ impl<'pool> GuardedTransaction<'pool> {
                 .map_err(GuardedError::Rollback)?;
             return Err(GuardedError::ProofInvalid);
         }
-        let checked: GuardedResult<LockedScope> = async {
+        let checked: GuardedResult<(LockedScope, bool)> = async {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *transaction)
                 .await?;
@@ -633,6 +657,41 @@ impl<'pool> GuardedTransaction<'pool> {
             )
             .await?;
 
+            // Authority and target rows precede the lifecycle row in the lock order
+            let lifecycle = super::lifecycle_repository::lock_registered(
+                &mut transaction,
+                actor_id,
+                actor_session_id,
+                proof_id,
+            )
+            .await?;
+            let registered_operation = if let Some(record) = lifecycle {
+                if record.operation_id != proof_id
+                    || record.actor_user_id != actor_id
+                    || record.actor_session_id != actor_session_id
+                    || record.target_user_id != target_id
+                    || record.action != operation.action_tag()
+                    || record.administrative_security_epoch != scope.actor_epoch
+                {
+                    return Err(GuardedError::ProofInvalid);
+                }
+                if record.status != super::lifecycle_repository::LifecycleStatus::Prepared {
+                    return Err(GuardedError::OperationConflict);
+                }
+                let reference_is_fresh: bool = sqlx::query_scalar(
+                    "SELECT $1::timestamptz > clock_timestamp()",
+                )
+                .bind(record.expires_at)
+                .fetch_one(&mut *transaction)
+                .await?;
+                if !reference_is_fresh {
+                    return Err(GuardedError::ProofExpired);
+                }
+                true
+            } else {
+                false
+            };
+
             let proof = sqlx::query_as::<_, ProofBinding>(
                 "SELECT secret_hash, actor_user_id, actor_session_id, target_user_id, action, \
                     parameters_digest, target_state_digest, administrative_security_epoch \
@@ -642,7 +701,11 @@ impl<'pool> GuardedTransaction<'pool> {
             .fetch_optional(&mut *transaction)
             .await?
             .ok_or(GuardedError::ProofInvalid)?;
-            let supplied_hash = tokens::hash_refresh_token(proof_secret);
+            let supplied_hash = if registered_operation {
+                super::lifecycle_repository::registered_proof_hash(proof_secret)
+            } else {
+                tokens::hash_refresh_token(proof_secret)
+            };
             if !tokens::constant_time_eq(&proof.secret_hash, &supplied_hash)
                 || proof.actor_user_id != actor_id
                 || proof.actor_session_id != actor_session_id
@@ -700,11 +763,11 @@ impl<'pool> GuardedTransaction<'pool> {
                 return Err(GuardedError::ProofExpired);
             }
 
-            Ok(scope)
+            Ok((scope, registered_operation))
         }
         .await;
-        let scope = match checked {
-            Ok(scope) => scope,
+        let (scope, registered_operation) = match checked {
+            Ok(checked) => checked,
             Err(error) => {
                 transaction
                     .rollback()
@@ -723,6 +786,7 @@ impl<'pool> GuardedTransaction<'pool> {
             operation,
             proof_id,
             revoked_session_at: None,
+            registered_operation,
         })
     }
 }
@@ -1061,6 +1125,15 @@ async fn run_guarded_for_principal<E: GuardedEffect>(
             #[cfg(test)]
             inject_retry_fault(effect.test_control(), attempt, &mut guard.transaction).await?;
             recheck_before_commit(&mut guard).await?;
+            if guard.registered_operation
+                && !super::lifecycle_repository::mark_committed(
+                    &mut guard.transaction,
+                    guard.proof_id,
+                )
+                .await?
+            {
+                return Err(GuardedError::OperationConflict);
+            }
             Ok(event)
         }
         .await;
@@ -1124,6 +1197,8 @@ struct ChangeRoleEffect<'a> {
     expected: &'a ExpectedTarget,
     operation_id: Uuid,
     identity_checked: &'a AtomicBool,
+    #[cfg(test)]
+    control: Option<&'a TestRetryControl>,
 }
 
 impl sealed::Sealed for ChangeRoleEffect<'_> {}
@@ -1142,6 +1217,11 @@ impl GuardedEffect for ChangeRoleEffect<'_> {
 
     fn identity_marker(&self) -> Option<&AtomicBool> {
         Some(self.identity_checked)
+    }
+
+    #[cfg(test)]
+    fn test_control(&self) -> Option<&TestRetryControl> {
+        self.control
     }
 
     async fn apply(
@@ -1202,6 +1282,52 @@ pub(crate) async fn change_role(
         expected,
         operation_id,
         identity_checked,
+        #[cfg(test)]
+        control: None,
+    };
+    run_guarded_for_principal(
+        GuardedPrincipal::Borrowed {
+            state,
+            connection,
+            access_token,
+        },
+        target_id,
+        proof_id,
+        proof_secret,
+        &effect,
+    )
+    .await
+    .map_err(GuardedError::into_mutation)
+}
+
+#[cfg(test)]
+pub(crate) async fn change_role_with_retry_control(
+    state: &AppState,
+    connection: &mut PgConnection,
+    access_token: &str,
+    target_id: Uuid,
+    previous_role: AssignedRole,
+    new_role: AssignedRole,
+    expected: &ExpectedTarget,
+    proof_id: Uuid,
+    proof_secret: &str,
+    operation_id: Uuid,
+    identity_checked: &AtomicBool,
+    control: &TestRetryControl,
+) -> Result<Uuid, MutationError> {
+    if operation_id.is_nil() || operation_id != proof_id || previous_role != expected.assigned_role
+    {
+        return Err(MutationError::App(AppError::Validation(
+            "invalid role operation".into(),
+        )));
+    }
+    let effect = ChangeRoleEffect {
+        previous_role,
+        new_role,
+        expected,
+        operation_id,
+        identity_checked,
+        control: Some(control),
     };
     run_guarded_for_principal(
         GuardedPrincipal::Borrowed {

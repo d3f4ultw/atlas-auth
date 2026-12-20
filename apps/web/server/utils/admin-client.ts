@@ -11,7 +11,11 @@ import { getH3ErrorMessage } from './errors'
 import { normalizeAdminSearch } from '../../utils/admin-search'
 import { withTokenRefresh } from './withTokenRefresh'
 import { isUserObject } from './auth-validators'
-import { isAdminOperationId, parseAdminOperationStatus } from '../../shared/utils/admin-operation-status'
+import {
+  isAdminOperationId,
+  parseAdminOperationStatus,
+  parseVersionedAdminOperationStatus,
+} from '../../shared/utils/admin-operation-status'
 
 type Read = keyof typeof adminReadChecks | 'operation'
 class ReadFailure extends Error {
@@ -24,6 +28,53 @@ function invalid(): never {
   throw new ReadFailure(400, 'ADMIN_INVALID_REQUEST')
 }
 
+function requestTarget(event: H3Event): string {
+  return event.node.req.url ?? event.path ?? ''
+}
+
+function rawQuery(event: H3Event): string | undefined {
+  const target = requestTarget(event)
+  const separator = target.indexOf('?')
+  if (separator === -1) return undefined
+  const value = target.slice(separator + 1)
+  if (value.includes('#')) invalid()
+  return value
+}
+
+function isOperationTimestamp(value: string): boolean {
+  return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)
+    && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19)
+}
+
+function operationLedgerPath(event: H3Event): string {
+  const raw = rawQuery(event)
+  if (raw === undefined) invalid()
+  const incoming = new URLSearchParams(raw)
+  const values = new Map<string, string>()
+  for (const [key, value] of incoming) {
+    if (values.has(key) || !['version', 'view', 'limit', 'after_registered_at', 'after_operation_id'].includes(key)) invalid()
+    values.set(key, value)
+  }
+  if (values.get('version') !== '2') invalid()
+  const view = values.get('view')
+  if (view !== undefined && view !== 'recovery') invalid()
+  const limit = values.get('limit')
+  if (limit !== undefined && (!/^(?:[1-9]|[1-9]\d|100)$/.test(limit))) invalid()
+  const registeredAt = values.get('after_registered_at')
+  const operationId = values.get('after_operation_id')
+  if ((registeredAt === undefined) !== (operationId === undefined)
+    || (registeredAt !== undefined && !isOperationTimestamp(registeredAt))
+    || (operationId !== undefined && !isAdminOperationId(operationId))) invalid()
+
+  const query = new URLSearchParams([['version', '2']])
+  if (view !== undefined) query.set('view', view)
+  if (limit !== undefined) query.set('limit', limit)
+  if (registeredAt !== undefined) query.set('after_registered_at', registeredAt)
+  if (operationId !== undefined) query.set('after_operation_id', operationId)
+  return '/admin/operations?' + query.toString()
+}
+
 function readPath(event: H3Event, read: Read) {
   if (event.method !== 'GET' || getRequestHeader(event, 'authorization') !== undefined
     || getRequestHeader(event, 'transfer-encoding') !== undefined
@@ -33,8 +84,13 @@ function readPath(event: H3Event, read: Read) {
   let path = '/admin/' + read
   if (read === 'operation') {
     const operationId = getRouterParam(event, 'operationId')
-    if (!isAdminOperationId(operationId) || event.path.includes('?')) invalid()
-    return '/admin/operations/' + operationId
+    if (!isAdminOperationId(operationId)) invalid()
+    const query = rawQuery(event)
+    if (query !== undefined && query !== 'version=2') invalid()
+    return '/admin/operations/' + operationId + (query === undefined ? '' : '?version=2')
+  }
+  if (read === 'operationLedger') {
+    return operationLedgerPath(event)
   }
   if (read === 'user' || read === 'sessions' || read === 'manageableSessions') {
     if (!isAdminUuid(id)) invalid()
@@ -108,11 +164,15 @@ async function requestRead(event: H3Event, path: string, read: Read, token: stri
   if (response.status !== 200 || envelope.status !== 'ok' || Object.keys(envelope).length !== 2
     || !record(data)) throw malformed
   if (read === 'operation') {
-    const status = parseAdminOperationStatus(data, path.slice('/admin/operations/'.length))
+    const expectedId = getRouterParam(event, 'operationId')?.toLowerCase() ?? ''
+    const parser = path.endsWith('?version=2') ? parseVersionedAdminOperationStatus : parseAdminOperationStatus
+    const status = parser(data, expectedId)
     if (!status) throw malformed
     return status
   }
   if (!adminReadChecks[read](data)) throw malformed
+  if (read === 'operationLedger' && !new URLSearchParams(path.split('?')[1]).has('view')
+    && Array.isArray(data.items) && data.items.some(item => record(item) && item.status !== 'registered')) throw malformed
   if (read === 'context' && data.actor_user_id !== actor) {
     throw createError({ statusCode: 401, statusMessage: AuthErrorCode.SESSION_REVOKED })
   }

@@ -146,6 +146,8 @@ test('confirmation validates proof identity before dispatch and never retries un
       const reconciliationReads: string[] = []
       const unknown = { operation_id: operationId, outcome: 'unknown' }
       const continuity = 'A'.repeat(43)
+      const discoveryReads: string[] = []
+      const resolverReads: string[] = []
       const operations = createAdminOperationReconciliation({
         storage: {
           getItem: key => stored.get(key) ?? null,
@@ -160,10 +162,16 @@ test('confirmation validates proof identity before dispatch and never retries un
           return { code: error.code, status: error.status }
         },
         fetchStatus: async (requestedId) => { reconciliationReads.push(requestedId); return unknown },
+        fetchDiscovery: async (cursor) => {
+          discoveryReads.push(cursor?.operation_id ?? 'start')
+          return { items: [], next_cursor: null }
+        },
+        resolveStatus: async (requestedId) => { resolverReads.push(requestedId); return unknown },
         invalidate: () => assert.fail('an uncommitted operation must not invalidate resources'),
         onSessionLoss: () => assert.fail('an execution rejection or uncertainty does not imply session loss'),
         delay: async () => {},
       })
+      operations.setAuthorityScope(nextSession.id)
       operations.setSessionContinuity(continuity)
       const impact = { action: intent.action, targetId: intent.target_user_id } as const
       const send = () => client.executeAccountMutation(intent, reference, credentials)
@@ -173,13 +181,19 @@ test('confirmation validates proof identity before dispatch and never retries un
         assert.equal(stored.size, 0)
         assert.equal(operations.pending.value, null)
         assert.deepEqual(reconciliationReads, [])
+        assert.deepEqual(discoveryReads, [])
+        assert.deepEqual(resolverReads, [])
       } else {
         assert.deepEqual(await result, unknown)
         assert.deepEqual(reconciliationReads, [])
+        assert.deepEqual(discoveryReads, [])
+        assert.deepEqual(resolverReads, [])
         assert.equal(stored.get(ADMIN_PENDING_OPERATION_KEY), JSON.stringify({ operation_id: operationId, session_continuity: continuity }))
         await assert.rejects(operations.submit(operationId, impact, send), /unresolved/)
         assert.deepEqual(await operations.reconcile(), unknown)
         assert.deepEqual(reconciliationReads, [operationId, operationId, operationId])
+        assert.deepEqual(discoveryReads, [])
+        assert.deepEqual(resolverReads, [])
       }
       assert.equal(fetchCount, 2)
     }
