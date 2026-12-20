@@ -376,6 +376,10 @@ export function createAdminOperationReconciliation(options: ReconciliationOption
       && (status.outcome !== 'committed' || !status.dispatch_state)) {
       return unavailable(operationId)
     }
+    // A status read can complete after the effect publishes its terminal receipt
+    if (isTerminal(current.status) && status.outcome !== current.status.outcome) {
+      return current.status
+    }
     const next: InternalEntry = {
       ...current,
       status,
@@ -420,8 +424,9 @@ export function createAdminOperationReconciliation(options: ReconciliationOption
         return status
       }
       if (entry) discoveryChecked.add(operationId)
-      if (entry?.version === 1 && version === 2 && parsed.outcome === 'pending') {
-        replaceEntry({ ...entry, version: 2 })
+      const current = getEntry(operationId)
+      if (current?.version === 1 && version === 2 && parsed.outcome === 'pending') {
+        replaceEntry({ ...current, version: 2 })
       }
       const status = entry ? publishStatus(operationId, parsed, batch) : parsed
       const latest = getEntry(operationId)

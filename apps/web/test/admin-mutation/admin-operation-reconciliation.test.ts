@@ -97,6 +97,31 @@ async function turn() {
   await new Promise(resolve => setImmediate(resolve))
 }
 
+test('a delayed pending status cannot replace an ordinary committed receipt', async () => {
+  const effect = deferred<unknown>()
+  const response = deferred<unknown>()
+  const { operations, persisted, invalidated, reads } = fixture({ fetchStatus: () => response.promise })
+  try {
+    const submission = operations.submit(operationId, impact, () => effect.promise, 2)
+    const refresh = operations.refreshUnresolved(true)
+    await turn()
+    assert.deepEqual(reads, [{ id: operationId, version: 2 }])
+
+    effect.resolve(committed(operationId))
+    assert.deepEqual(await submission, committed(operationId))
+    assert.equal(operations.operations.value[0]?.phase, 'resolved')
+
+    response.resolve(pending(operationId))
+    await refresh
+    assert.deepEqual(operations.operations.value[0]?.status, committed(operationId))
+    assert.equal(operations.operations.value[0]?.phase, 'resolved')
+    assert.equal(persisted.size, 0)
+    assert.deepEqual(invalidated, [impact])
+  } finally {
+    operations.clearSession()
+  }
+})
+
 test('registered operations stay independent, preserve only ID continuity locally, and invalidate each commit once', async () => {
   const { operations, persisted, invalidated } = fixture()
   const a = deferred<unknown>()
