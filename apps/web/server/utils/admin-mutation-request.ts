@@ -35,6 +35,58 @@ function requireAdminOrigin(event: H3Event) {
   }
 }
 
+function requestTarget(event: H3Event): string {
+  return event.node.req.url ?? event.path ?? ''
+}
+
+function rawQuery(event: H3Event): string | undefined {
+  const target = requestTarget(event)
+  const separator = target.indexOf('?')
+  if (separator === -1) return undefined
+  const value = target.slice(separator + 1)
+  if (value.includes('#')) invalidRequest()
+  return value
+}
+
+export function readAdminLifecycleVersion(event: H3Event): 2 | undefined {
+  const query = rawQuery(event)
+  if (query === undefined) return undefined
+  if (query !== 'version=2') invalidRequest()
+  return 2
+}
+
+export async function readAdminBodylessLifecycleRequest(event: H3Event): Promise<2> {
+  requireAdminOrigin(event)
+  const version = readAdminLifecycleVersion(event)
+  if (version !== 2 || event.method !== 'POST'
+    || getRequestHeader(event, 'content-type') !== undefined
+    || getRequestHeader(event, 'content-encoding') !== undefined
+    || getRequestHeader(event, 'transfer-encoding') !== undefined
+    || (getRequestHeader(event, 'content-length') ?? '0') !== '0'
+    || PRIVATE_REQUEST_HEADERS.some(name => getRequestHeader(event, name) !== undefined)) {
+    invalidRequest()
+  }
+
+  const reader = event.node.req.iterator({ destroyOnReturn: false })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new AdminMutationFailure(400, 'ADMIN_INVALID_REQUEST')), BODY_TIMEOUT_MS)
+  })
+  try {
+    while (true) {
+      const next = await Promise.race([reader.next(), deadline])
+      if (next.done) break
+      if (Buffer.from(next.value).byteLength > 0) invalidRequest()
+    }
+  } catch {
+    return invalidRequest()
+  } finally {
+    clearTimeout(timer)
+    void reader.return?.().catch(() => {})
+  }
+  return 2
+}
+
 function rejectAmbiguousJson(json: string): unknown {
   const value: unknown = JSON.parse(json)
   const containers: Array<Set<string> | null> = []

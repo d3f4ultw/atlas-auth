@@ -40,8 +40,11 @@ use crate::{
 };
 
 use super::{
-    confirmation::{confirm_local, IssuedActionProof},
-    operation::{target_state_digest, SensitiveOperation},
+    confirmation::{
+        confirm_local, confirm_local_for_role, prepare_registered_operation_reference,
+        IssuedActionProof, OperationReference,
+    },
+    operation::{target_state_digest, ExpectedTarget, SensitiveOperation},
     policy::{allows_role_change, AssignedRole, EffectiveRole, TargetAccount},
     transaction::{
         consume_proof_only_for_test, execute_synthetic, execute_synthetic_status_change,
@@ -169,6 +172,55 @@ impl Fixture {
         .await
         .expect("confirm isolated password and TOTP")
     }
+}
+
+async fn issue_registered_role_proof(
+    fixture: &Fixture,
+    target_id: Uuid,
+    operation: SensitiveOperation,
+) -> IssuedActionProof {
+    let expected = ExpectedTarget {
+        assigned_role: AssignedRole::User,
+        status: "active".into(),
+        email_verified: true,
+        email: format!("{target_id}@example.test"),
+    };
+    let mut connection = fixture
+        .runtime
+        .acquire()
+        .await
+        .expect("acquire isolated runtime connection for registered C06");
+    let prepared = prepare_registered_operation_reference(
+        &fixture.state,
+        &mut connection,
+        &fixture.owner.token,
+        target_id,
+        operation,
+        &expected,
+    )
+    .await
+    .expect("prepare registered lifecycle reference");
+    let reference = OperationReference {
+        registered: true,
+        operation_id: prepared.operation_id,
+        expires_at: prepared.expires_at,
+        tag: prepared.tag,
+    };
+    let proof = confirm_local_for_role(
+        &fixture.state,
+        &mut connection,
+        &fixture.owner.token,
+        target_id,
+        operation,
+        &expected,
+        PASSWORD,
+        &fixture.code(&fixture.owner),
+        Some(&reference),
+    )
+    .await
+    .expect("confirm registered operation with local password and TOTP");
+    assert_eq!(proof.id(), reference.operation_id);
+    proof
 }
 
 struct OwnerRaceFixture {
@@ -717,7 +769,8 @@ async fn owner_provisioning_commit_serializes_and_protects_candidate_before_guar
     assert_eq!(total_audits, 1);
 
     assert_real_local_assurance(&fixture.setup, &admin).await;
-    fixture.close().await;
+    fixture.runtime.close().await;
+    fixture.setup.close().await;
 }
 
 #[tokio::test]
@@ -6395,6 +6448,333 @@ async fn retry_faults_and_reauthorization_scenarios() {
 
 #[tokio::test]
 #[ignore = "requires a fresh authorized isolated PostgreSQL database for this exact selector"]
+async fn registered_deadline_waiting_on_scope_lock_stays_prepared_until_resolved() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        registered_deadline_waiting_on_scope_lock_scenario(),
+    )
+    .await
+    .expect("registered deadline scenario exceeded its execution deadline");
+}
+
+async fn registered_deadline_waiting_on_scope_lock_scenario() {
+    let fixture = Fixture::new().await;
+    assert_postgres_19(&fixture.setup).await;
+    let operation = change_role();
+    let target = create_target(&fixture).await;
+    let proof = issue_registered_role_proof(&fixture, target, operation).await;
+
+    let mut pending_tx = fixture
+        .runtime
+        .begin()
+        .await
+        .expect("begin registered pending-state query");
+    let pending = super::lifecycle_repository::resolve_owned(
+        &mut pending_tx,
+        fixture.owner.id,
+        fixture.owner.session,
+        proof.id(),
+    )
+    .await
+    .expect("read unexpired registered state");
+    assert_eq!(
+        pending,
+        Some(super::lifecycle_repository::LifecycleStatus::Prepared)
+    );
+    pending_tx
+        .commit()
+        .await
+        .expect("commit read-only pending-state transaction");
+
+    let mut target_lock = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin target-row lock for the effect wait");
+    sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+        .bind(target)
+        .fetch_one(&mut *target_lock)
+        .await
+        .expect("hold target authority row before the lifecycle lock");
+    let blocking_pid = gate_pid(&mut target_lock).await;
+    let control = Arc::new(TestRetryControl::new(TestRetryFault::None));
+    let request_control = Arc::clone(&control);
+    let state = fixture.state.clone();
+    let token = fixture.owner.token.clone();
+    let proof_id = proof.id();
+    let proof_secret = proof.secret().to_owned();
+    let request = tokio::spawn(async move {
+        execute_synthetic_with_retry_control(
+            &state,
+            &token,
+            target,
+            operation,
+            proof_id,
+            &proof_secret,
+            proof_id,
+            &request_control,
+        )
+        .await
+    });
+    wait_for_blocked(&fixture.runtime, blocking_pid, 1).await;
+
+    let mut deadline_adjustment = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin isolated fixture deadline adjustment");
+    sqlx::query(
+        "ALTER TABLE public.administrative_operation_lifecycle \
+         DISABLE TRIGGER administrative_operation_lifecycle_transition_guard",
+    )
+    .execute(&mut *deadline_adjustment)
+    .await
+    .expect("disable lifecycle transition guard only inside the isolated fixture transaction");
+    let changed = sqlx::query(
+        "WITH sampled_time AS (SELECT clock_timestamp() AS at) \
+         UPDATE public.administrative_operation_lifecycle AS lifecycle \
+         SET registered_at = sampled_time.at - INTERVAL '6 minutes', \
+             expires_at = sampled_time.at - INTERVAL '1 minute' \
+         FROM sampled_time WHERE lifecycle.operation_id = $1",
+    )
+    .bind(proof.id())
+    .execute(&mut *deadline_adjustment)
+    .await
+    .expect("expire the registered reference while the effect waits on the target lock");
+    assert_eq!(changed.rows_affected(), 1);
+    sqlx::query(
+        "ALTER TABLE public.administrative_operation_lifecycle \
+         ENABLE TRIGGER administrative_operation_lifecycle_transition_guard",
+    )
+    .execute(&mut *deadline_adjustment)
+    .await
+    .expect("restore lifecycle transition guard before releasing the effect");
+    deadline_adjustment
+        .commit()
+        .await
+        .expect("commit the isolated expiry setup");
+    target_lock
+        .commit()
+        .await
+        .expect("release target row after registered expiry");
+
+    assert!(matches!(
+        request
+            .await
+            .expect("join effect waiting on the target row"),
+        Err(AppError::Forbidden(_))
+    ));
+    assert_eq!(control.attempts.load(Ordering::SeqCst), 1);
+    assert_attempt_transaction_boundaries(&control, 0);
+    assert_eq!(
+        state_of(&fixture.setup, target, proof.id()).await,
+        ("user".into(), false, 0),
+        "expiry after the authority-lock wait must not consume proof, change the target, or write success audit"
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(proof.id())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("inspect prepared lifecycle after expired effect rejection");
+    assert_eq!(status, "prepared", "expiry alone is not terminal evidence");
+
+    let mut resolver = fixture
+        .runtime
+        .begin()
+        .await
+        .expect("begin authoritative expiry resolution");
+    let terminal = super::lifecycle_repository::resolve_owned(
+        &mut resolver,
+        fixture.owner.id,
+        fixture.owner.session,
+        proof.id(),
+    )
+    .await
+    .expect("resolve the expired owned registration");
+    assert_eq!(
+        terminal,
+        Some(super::lifecycle_repository::LifecycleStatus::NotExecuted)
+    );
+    resolver
+        .commit()
+        .await
+        .expect("commit authoritative not-executed transition");
+
+    let mut repeated_resolver = fixture
+        .runtime
+        .begin()
+        .await
+        .expect("begin repeated expiry resolution");
+    let repeated = super::lifecycle_repository::resolve_owned(
+        &mut repeated_resolver,
+        fixture.owner.id,
+        fixture.owner.session,
+        proof.id(),
+    )
+    .await
+    .expect("repeat resolution for the same owned operation");
+    assert_eq!(repeated, terminal, "terminal resolution is immutable");
+    repeated_resolver
+        .commit()
+        .await
+        .expect("commit idempotent repeated resolution");
+
+    fixture.runtime.close().await;
+    fixture.setup.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized isolated PostgreSQL database for this exact selector"]
+async fn registered_role_rollback_and_lost_commit_ack_are_atomic() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        registered_role_rollback_and_lost_commit_ack_scenario(),
+    )
+    .await
+    .expect("registered rollback and acknowledgement scenario exceeded its execution deadline");
+}
+
+async fn registered_role_rollback_and_lost_commit_ack_scenario() {
+    let fixture = Fixture::new().await;
+    assert_postgres_19(&fixture.setup).await;
+    let operation = change_role();
+    let target = create_target(&fixture).await;
+    let proof = issue_registered_role_proof(&fixture, target, operation).await;
+    let expected = ExpectedTarget {
+        assigned_role: AssignedRole::User,
+        status: "active".into(),
+        email_verified: true,
+        email: format!("{target}@example.test"),
+    };
+
+    let rollback_control = TestRetryControl::new(TestRetryFault::NonRetryableOnce);
+    let mut rollback_connection = fixture
+        .runtime
+        .acquire()
+        .await
+        .expect("acquire connection for registered rollback case");
+    let rollback_identity = std::sync::atomic::AtomicBool::new(false);
+    assert!(super::transaction::change_role_with_retry_control(
+        &fixture.state,
+        &mut rollback_connection,
+        &fixture.owner.token,
+        target,
+        AssignedRole::User,
+        AssignedRole::Support,
+        &expected,
+        proof.id(),
+        proof.secret(),
+        proof.id(),
+        &rollback_identity,
+        &rollback_control,
+    )
+    .await
+    .is_err());
+    assert_eq!(rollback_control.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rollback_control
+            .observed_sqlstates
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &["23514".to_owned()]
+    );
+    assert_attempt_transaction_boundaries(&rollback_control, 1);
+    assert_eq!(
+        state_of(&fixture.setup, target, proof.id()).await,
+        ("user".into(), false, 0),
+        "failure after the tentative effect and audit must roll back proof and lifecycle together"
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(proof.id())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("inspect lifecycle after rolled-back registered attempt");
+    assert_eq!(status, "prepared");
+
+    let commit_control = TestRetryControl::new(TestRetryFault::CommitAckLost);
+    let mut commit_connection = fixture
+        .runtime
+        .acquire()
+        .await
+        .expect("acquire connection for registered lost-ack case");
+    let commit_identity = std::sync::atomic::AtomicBool::new(false);
+    assert!(matches!(
+        super::transaction::change_role_with_retry_control(
+            &fixture.state,
+            &mut commit_connection,
+            &fixture.owner.token,
+            target,
+            AssignedRole::User,
+            AssignedRole::Support,
+            &expected,
+            proof.id(),
+            proof.secret(),
+            proof.id(),
+            &commit_identity,
+            &commit_control,
+        )
+        .await,
+        Err(super::operation::MutationError::OutcomeUnknown)
+    ));
+    assert_eq!(commit_control.attempts.load(Ordering::SeqCst), 1);
+    assert!(commit_control.observed_sqlstates.lock().unwrap().is_empty());
+    assert!(commit_control.commit_sqlstates.lock().unwrap().is_empty());
+    assert_attempt_transaction_boundaries(&commit_control, 1);
+    assert_eq!(
+        state_of(&fixture.setup, target, proof.id()).await,
+        ("support".into(), true, 1),
+        "lost response acknowledgement leaves the effect, proof, audit, and lifecycle committed exactly once"
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(proof.id())
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("inspect committed lifecycle after lost acknowledgement");
+    assert_eq!(status, "committed");
+
+    let mut replay_connection = fixture
+        .runtime
+        .acquire()
+        .await
+        .expect("acquire connection for duplicate registered operation");
+    let replay_identity = std::sync::atomic::AtomicBool::new(false);
+    assert!(super::transaction::change_role(
+        &fixture.state,
+        &mut replay_connection,
+        &fixture.owner.token,
+        target,
+        AssignedRole::User,
+        AssignedRole::Support,
+        &expected,
+        proof.id(),
+        proof.secret(),
+        proof.id(),
+        &replay_identity,
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        state_of(&fixture.setup, target, proof.id()).await,
+        ("support".into(), true, 1),
+        "a duplicate effect request cannot advance a committed registered operation"
+    );
+
+    drop(replay_connection);
+    drop(commit_connection);
+    drop(rollback_connection);
+    fixture.runtime.close().await;
+    fixture.setup.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized isolated PostgreSQL database for this exact selector"]
 async fn real_postgres_commit_ack_lost_outcome_no_retry() {
     tokio::time::timeout(Duration::from_secs(30), commit_ack_lost_outcome_scenario())
         .await
@@ -7220,4 +7600,447 @@ async fn remove_refresh_reuse_fixture(setup: &PgPool, fixture: &RefreshReuseFixt
         .execute(setup)
         .await
         .expect("remove isolated refresh actor and dependent fixtures");
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh authorized isolated PostgreSQL database for this exact selector"]
+async fn real_postgres_lifecycle_retention_and_recovery_pagination() {
+    tokio::time::timeout(
+        Duration::from_secs(90),
+        lifecycle_retention_and_recovery_pagination_scenario(),
+    )
+    .await
+    .expect("lifecycle retention and recovery pagination exceeded its deadline");
+}
+
+async fn lifecycle_retention_and_recovery_pagination_scenario() {
+    let fixture = Fixture::new().await;
+    assert_postgres_19(&fixture.setup).await;
+
+    let stale_session = create_session(&fixture.setup, fixture.owner.id).await;
+    sqlx::query(
+        "UPDATE public.sessions
+         SET expires_at = clock_timestamp() - INTERVAL '1 second'
+         WHERE id = $1",
+    )
+    .bind(stale_session)
+    .execute(&fixture.setup)
+    .await
+    .expect("expire the exact historical lifecycle session");
+
+    let stale_expired_operations: Vec<Uuid> = (0..140).map(|_| Uuid::new_v4()).collect();
+    for (index, operation_id) in stale_expired_operations.iter().copied().enumerate() {
+        insert_retention_lifecycle_row(
+            &fixture.setup,
+            fixture.owner.id,
+            stale_session,
+            operation_id,
+            600 + index as i64,
+        )
+        .await;
+    }
+
+    let stale_terminal = Uuid::new_v4();
+    insert_retention_lifecycle_row(
+        &fixture.setup,
+        fixture.owner.id,
+        stale_session,
+        stale_terminal,
+        600,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE public.administrative_operation_lifecycle
+         SET status = 'not_executed', terminal_at = clock_timestamp()
+         WHERE operation_id = $1",
+    )
+    .bind(stale_terminal)
+    .execute(&fixture.setup)
+    .await
+    .expect("terminalize the historical operation fixture");
+
+    let stale_unexpired = Uuid::new_v4();
+    insert_retention_lifecycle_row(
+        &fixture.setup,
+        fixture.owner.id,
+        stale_session,
+        stale_unexpired,
+        30,
+    )
+    .await;
+
+    let current_expired_prepared = Uuid::new_v4();
+    insert_retention_lifecycle_row(
+        &fixture.setup,
+        fixture.owner.id,
+        fixture.owner.session,
+        current_expired_prepared,
+        600,
+    )
+    .await;
+    let current_terminal = Uuid::new_v4();
+    insert_retention_lifecycle_row(
+        &fixture.setup,
+        fixture.owner.id,
+        fixture.owner.session,
+        current_terminal,
+        30,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE public.administrative_operation_lifecycle
+         SET status = 'committed', terminal_at = clock_timestamp()
+         WHERE operation_id = $1",
+    )
+    .bind(current_terminal)
+    .execute(&fixture.setup)
+    .await
+    .expect("commit the current-session operation fixture");
+
+    let runtime_has_direct_delete: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_table_privilege(
+             current_user, 'public.administrative_operation_lifecycle', 'DELETE'
+         )",
+    )
+    .fetch_one(&fixture.runtime)
+    .await
+    .expect("inspect runtime lifecycle delete privilege");
+    let runtime_can_prune: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_function_privilege(
+             current_user,
+             'public.prune_unrecoverable_administrative_operations(uuid, uuid)',
+             'EXECUTE'
+         )",
+    )
+    .fetch_one(&fixture.runtime)
+    .await
+    .expect("inspect runtime lifecycle maintenance capability");
+    assert!(!runtime_has_direct_delete);
+    assert!(runtime_can_prune);
+
+    let mut stale_session_lock = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin the stale-session lock fixture");
+    sqlx::query("SELECT id FROM public.sessions WHERE id = $1 FOR UPDATE")
+        .bind(stale_session)
+        .fetch_one(&mut *stale_session_lock)
+        .await
+        .expect("hold the stale exact-session row");
+    let skipped_rows: i64 = tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query_scalar("SELECT public.prune_unrecoverable_administrative_operations($1, $2)")
+            .bind(fixture.owner.id)
+            .bind(fixture.owner.session)
+            .fetch_one(&fixture.runtime),
+    )
+    .await
+    .expect("bounded maintenance should skip a locked expired session")
+    .expect("run maintenance while the expired session is locked");
+    assert_eq!(skipped_rows, 0);
+    let stale_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM public.sessions WHERE id = $1")
+            .bind(stale_session)
+            .fetch_one(&fixture.setup)
+            .await
+            .expect("inspect the skipped session state");
+    assert!(!stale_revoked);
+    stale_session_lock
+        .commit()
+        .await
+        .expect("release the stale exact-session lock");
+
+    let retired_first_batch: i64 =
+        sqlx::query_scalar("SELECT public.prune_unrecoverable_administrative_operations($1, $2)")
+            .bind(fixture.owner.id)
+            .bind(fixture.owner.session)
+            .fetch_one(&fixture.runtime)
+            .await
+            .expect("retire one bounded batch of unavailable-session records");
+    assert_eq!(retired_first_batch, 129);
+
+    let stale_revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM public.sessions WHERE id = $1")
+            .bind(stale_session)
+            .fetch_one(&fixture.setup)
+            .await
+            .expect("inspect durable expiry revocation");
+    assert!(stale_revoked);
+
+    let remaining_after_first: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_operation_lifecycle
+         WHERE actor_user_id = $1 AND actor_session_id = $2",
+    )
+    .bind(fixture.owner.id)
+    .bind(stale_session)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("count stale-session lifecycle rows after the first batch");
+    assert_eq!(remaining_after_first, 14);
+
+    sqlx::query(
+        "UPDATE public.sessions
+         SET expires_at = clock_timestamp() + INTERVAL '1 hour'
+         WHERE id = $1",
+    )
+    .bind(stale_session)
+    .execute(&fixture.setup)
+    .await
+    .expect("model a database clock backstep after durable revocation");
+    let revived_session_is_live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM public.sessions
+             WHERE id = $1 AND user_id = $2
+               AND revoked_at IS NULL AND expires_at > clock_timestamp()
+         )",
+    )
+    .bind(stale_session)
+    .bind(fixture.owner.id)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("check that durable revocation prevents session reappearance");
+    assert!(!revived_session_is_live);
+
+    let retired_second_batch: i64 =
+        sqlx::query_scalar("SELECT public.prune_unrecoverable_administrative_operations($1, $2)")
+            .bind(fixture.owner.id)
+            .bind(fixture.owner.session)
+            .fetch_one(&fixture.runtime)
+            .await
+            .expect("retire the remainder of the bounded stale-session batch");
+    assert_eq!(retired_second_batch, 13);
+
+    let stale_rows_remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.administrative_operation_lifecycle
+         WHERE actor_user_id = $1 AND actor_session_id = $2",
+    )
+    .bind(fixture.owner.id)
+    .bind(stale_session)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("confirm only the still-unexpired unresolved operation remains");
+    assert_eq!(stale_rows_remaining, 1);
+    let stale_unexpired_status: String = sqlx::query_scalar(
+        "SELECT status FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(stale_unexpired)
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("inspect the unresolved future-deadline operation");
+    assert_eq!(stale_unexpired_status, "prepared");
+
+    let active_session_terminal_delete = sqlx::query(
+        "DELETE FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(current_terminal)
+    .execute(&fixture.setup)
+    .await
+    .expect_err("active exact-session terminal receipts must remain recoverable");
+    assert_eq!(
+        active_session_terminal_delete
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("42501")
+    );
+
+    let unexpired_prepared_delete = sqlx::query(
+        "DELETE FROM public.administrative_operation_lifecycle WHERE operation_id = $1",
+    )
+    .bind(current_expired_prepared)
+    .execute(&fixture.setup)
+    .await
+    .expect_err("prepared operations must not be directly deleted");
+    assert_eq!(
+        unexpired_prepared_delete
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("42501")
+    );
+
+    let mut prepared_ids: Vec<Uuid> = Vec::new();
+    for _ in 0..12 {
+        let operation_id = Uuid::new_v4();
+        insert_retention_lifecycle_row(
+            &fixture.setup,
+            fixture.owner.id,
+            fixture.owner.session,
+            operation_id,
+            30,
+        )
+        .await;
+        prepared_ids.push(operation_id);
+    }
+    let mut terminal_ids: Vec<Uuid> = Vec::new();
+    for _ in 0..10 {
+        let operation_id = Uuid::new_v4();
+        insert_retention_lifecycle_row(
+            &fixture.setup,
+            fixture.owner.id,
+            fixture.owner.session,
+            operation_id,
+            30,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE public.administrative_operation_lifecycle
+             SET status = 'committed', terminal_at = clock_timestamp()
+             WHERE operation_id = $1",
+        )
+        .bind(operation_id)
+        .execute(&fixture.setup)
+        .await
+        .expect("commit a bounded terminal-tail fixture");
+        terminal_ids.push(operation_id);
+    }
+
+    let expected_prepared: HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM public.administrative_operation_lifecycle
+         WHERE actor_user_id = $1 AND actor_session_id = $2 AND status = 'prepared'",
+    )
+    .bind(fixture.owner.id)
+    .bind(fixture.owner.session)
+    .fetch_all(&fixture.setup)
+    .await
+    .expect("enumerate every still-prepared current-session operation")
+    .into_iter()
+    .collect();
+    assert_eq!(expected_prepared.len(), 13);
+    let expected_terminal_tail: HashSet<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM public.administrative_operation_lifecycle
+         WHERE actor_user_id = $1 AND actor_session_id = $2
+           AND status IN ('committed', 'not_executed')
+         ORDER BY terminal_at DESC, operation_id DESC
+         LIMIT 8",
+    )
+    .bind(fixture.owner.id)
+    .bind(fixture.owner.session)
+    .fetch_all(&fixture.setup)
+    .await
+    .expect("enumerate only the bounded recent terminal tail")
+    .into_iter()
+    .collect();
+    assert_eq!(expected_terminal_tail.len(), 8);
+
+    let mut recovery_records = Vec::new();
+    let mut cursor: Option<super::lifecycle_repository::LifecycleCursor> = None;
+    loop {
+        let mut transaction = fixture
+            .setup
+            .begin()
+            .await
+            .expect("begin an isolated recovery page");
+        let page = super::lifecycle_repository::list_owned_by_session(
+            &mut transaction,
+            fixture.owner.id,
+            fixture.owner.session,
+            cursor.as_ref(),
+            1,
+            true,
+        )
+        .await
+        .expect("read a recovery page with a one-item limit");
+        assert!(page.items.len() <= 1);
+        let has_more = page.has_more;
+        cursor = page.next_cursor;
+        recovery_records.extend(page.items);
+        transaction
+            .commit()
+            .await
+            .expect("finish the isolated recovery page");
+        if !has_more {
+            assert!(cursor.is_none());
+            break;
+        }
+        assert!(cursor.is_some());
+        assert!(recovery_records.len() < 100);
+    }
+
+    let actual_ids: HashSet<Uuid> = recovery_records
+        .iter()
+        .map(|record| record.operation_id)
+        .collect();
+    let expected_ids: HashSet<Uuid> = expected_prepared
+        .union(&expected_terminal_tail)
+        .copied()
+        .collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert_eq!(recovery_records.len(), expected_ids.len());
+    assert!(recovery_records
+        .iter()
+        .filter(|record| record.status == super::lifecycle_repository::LifecycleStatus::Prepared)
+        .all(|record| expected_prepared.contains(&record.operation_id)));
+    assert!(recovery_records
+        .iter()
+        .filter(|record| record.status != super::lifecycle_repository::LifecycleStatus::Prepared)
+        .all(|record| expected_terminal_tail.contains(&record.operation_id)));
+
+    let mut legacy_transaction = fixture
+        .setup
+        .begin()
+        .await
+        .expect("begin the unfiltered legacy ledger page");
+    let legacy_page = super::lifecycle_repository::list_owned_by_session(
+        &mut legacy_transaction,
+        fixture.owner.id,
+        fixture.owner.session,
+        None,
+        100,
+        false,
+    )
+    .await
+    .expect("read the unchanged unfiltered ledger page");
+    assert_eq!(legacy_page.items.len(), 24);
+    assert!(!legacy_page.has_more);
+    assert!(legacy_page.next_cursor.is_none());
+    legacy_transaction
+        .commit()
+        .await
+        .expect("finish the legacy ledger read");
+
+    let (audit_count, mail_count): (i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM public.administrative_audit_events),
+             (SELECT count(*) FROM public.administrative_email_intents)",
+    )
+    .fetch_one(&fixture.setup)
+    .await
+    .expect("inspect unrelated audit and mail retention state");
+    assert_eq!(audit_count, 1);
+    assert_eq!(mail_count, 0);
+    fixture.runtime.close().await;
+    fixture.setup.close().await;
+}
+
+async fn insert_retention_lifecycle_row(
+    pool: &PgPool,
+    actor_user_id: Uuid,
+    actor_session_id: Uuid,
+    operation_id: Uuid,
+    age_seconds: i64,
+) {
+    sqlx::query(
+        "WITH sampled_time AS MATERIALIZED (
+             SELECT clock_timestamp() AS at
+         )
+         INSERT INTO public.administrative_operation_lifecycle
+             (operation_id, actor_user_id, actor_session_id,
+              administrative_security_epoch, target_user_id, action,
+              intent_fingerprint, registered_at, expires_at)
+         SELECT $1, $2, $3, 0, $4, 'change_role', $5,
+                sampled_time.at - ($6 * INTERVAL '1 second'),
+                sampled_time.at - ($6 * INTERVAL '1 second') + INTERVAL '5 minutes'
+         FROM sampled_time",
+    )
+    .bind(operation_id)
+    .bind(actor_user_id)
+    .bind(actor_session_id)
+    .bind(Uuid::new_v4())
+    .bind(vec![0_u8; 32])
+    .bind(age_seconds)
+    .execute(pool)
+    .await
+    .expect("insert an isolated lifecycle retention fixture");
 }

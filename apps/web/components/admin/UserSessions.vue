@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { formatDateTime } from '~/utils/formatDateTime'
+import type { AdminExpectedTarget } from '~/server/utils/admin-mutation-contract'
+import UserSessionManagement from './UserSessionManagement.vue'
 
-const props = defineProps<{ userId: string }>()
+const props = withDefaults(defineProps<{
+  userId: string
+  manageEnabled?: boolean
+  expectedTarget?: AdminExpectedTarget | null
+}>(), { manageEnabled: false, expectedTarget: null })
 const { t, locale } = useI18n()
 const pageSize = 20
 const offset = ref(0)
@@ -176,4 +182,10 @@ function goToNextPage() {
       </div>
     </nav>
   </section>
+  <UserSessionManagement
+    v-if="manageEnabled && expectedTarget"
+    :user-id="userId"
+    :expected-target="expectedTarget"
+    :enabled="manageEnabled"
+  />
 </template>

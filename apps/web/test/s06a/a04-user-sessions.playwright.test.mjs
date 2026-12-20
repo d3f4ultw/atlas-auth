@@ -188,7 +188,7 @@ test('S06a-A04 minimized third-party session history', { timeout: 180_000 }, asy
     assert.deepEqual(diagnostics.sessionRequests, [], 'hydrating C04 SSR should not issue a duplicate browser session read')
     const rows = await sessionRows(page)
     assert.equal(rows.length, 20)
-    assert.equal(await page.getByRole('button', { name: /revoke/i }).count(), 0,
+    assert.equal(await page.getByTestId('admin-user-sessions').getByRole('button', { name: /revoke/i }).count(), 0,
       'S06a C04 remains read-only and must not offer session mutation controls')
     for (const [index, row] of rows.entries()) {
       const item = first.body.items[index]
