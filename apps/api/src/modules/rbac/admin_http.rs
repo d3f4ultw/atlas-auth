@@ -287,6 +287,17 @@ pub(crate) struct AuditQuery {
     pub offset: i64,
 }
 #[derive(Debug)]
+pub(crate) struct OperationLedgerQuery {
+    pub limit: i64,
+    pub cursor: Option<OperationLedgerCursor>,
+    pub recovery: bool,
+}
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct OperationLedgerCursor {
+    pub registered_at: DateTime<Utc>,
+    pub operation_id: Uuid,
+}
+#[derive(Debug)]
 pub(crate) enum AdminError {
     InvalidRequest,
     AuthRequired,
@@ -452,6 +463,9 @@ enum AdministrativeRead {
     ManageableSessions(String, Uuid, SmallPageQuery),
     Audit(String, AuditQuery),
     Operation(String, Uuid),
+    VersionedOperation(String, Uuid),
+    ResolveOperation(String, Uuid),
+    OperationLedger(String, OperationLedgerQuery),
 }
 
 impl AdministrativeRead {
@@ -463,7 +477,10 @@ impl AdministrativeRead {
             | Self::Sessions(token, _, _)
             | Self::ManageableSessions(token, _, _)
             | Self::Audit(token, _)
-            | Self::Operation(token, _) => token,
+            | Self::Operation(token, _)
+            | Self::VersionedOperation(token, _)
+            | Self::ResolveOperation(token, _)
+            | Self::OperationLedger(token, _) => token,
         }
     }
 }
@@ -761,6 +778,24 @@ async fn dispatch_read(
                 .map(ApiResponse::ok)
                 .into_response()
         }
+        AdministrativeRead::VersionedOperation(token, id) => {
+            admin_read::versioned_operation_status(&state, database, &token, id)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+        AdministrativeRead::ResolveOperation(token, id) => {
+            admin_read::resolve_registered_operation(&state, database, &token, id)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
+        AdministrativeRead::OperationLedger(token, query) => {
+            admin_read::operation_ledger(&state, database, &token, query)
+                .await
+                .map(ApiResponse::ok)
+                .into_response()
+        }
         AdministrativeRead::Context(token) => admin_read::context(&state, database, &token)
             .await
             .map(ApiResponse::ok)
@@ -963,10 +998,16 @@ pub(crate) fn router() -> Router<AppState> {
             post(email_verification_handler),
         )
         .route("/admin/confirmations", post(confirmation_handler))
+        .route("/admin/confirmations/v2", post(confirmation_v2_handler))
         .route(
             "/admin/operation-references",
             post(operation_reference_handler),
         )
+        .route(
+            "/admin/operation-references/v2",
+            post(operation_reference_v2_handler),
+        )
+        .route("/admin/operations", get(operation_ledger_handler))
         .route("/admin/users/{user_id}/role", patch(change_role_handler))
         .route("/admin/users/{user_id}/suspend", post(suspend_handler))
         .route("/admin/users/{user_id}/disable", post(disable_handler))
@@ -979,6 +1020,10 @@ pub(crate) fn router() -> Router<AppState> {
             post(revoke_managed_session_handler),
         )
         .route("/admin/operations/{operation_id}", get(operation_handler))
+        .route(
+            "/admin/operations/{operation_id}/resolve",
+            post(resolve_operation_handler),
+        )
         .route("/admin/users", get(users_handler))
         .route("/admin/users/{user_id}", get(user_handler))
         .route("/admin/users/{user_id}/sessions", get(sessions_handler))
@@ -1117,6 +1162,25 @@ struct RawAuditQuery {
     limit: Option<i64>,
     offset: Option<i64>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOperationStatusQuery {
+    version: u8,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOperationLedgerQuery {
+    version: u8,
+    view: Option<OperationLedgerView>,
+    limit: Option<i64>,
+    after_registered_at: Option<DateTime<Utc>>,
+    after_operation_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OperationLedgerView {
+    Recovery,
+}
 fn bounds(limit: Option<i64>, offset: Option<i64>, maximum: i64) -> Result<(i64, i64), AdminError> {
     let limit = limit.unwrap_or(20);
     let offset = offset.unwrap_or(0);
@@ -1157,6 +1221,38 @@ fn audit_query(uri: &Uri) -> Result<AuditQuery, AdminError> {
         target_user_id,
         limit,
         offset,
+    })
+}
+fn versioned_operation_query(uri: &Uri) -> Result<(), AdminError> {
+    let Query(raw) = Query::<RawOperationStatusQuery>::try_from_uri(uri)
+        .map_err(|_| AdminError::InvalidRequest)?;
+    if raw.version != 2 {
+        return Err(AdminError::InvalidRequest);
+    }
+    Ok(())
+}
+fn operation_ledger_query(uri: &Uri) -> Result<OperationLedgerQuery, AdminError> {
+    let Query(raw) = Query::<RawOperationLedgerQuery>::try_from_uri(uri)
+        .map_err(|_| AdminError::InvalidRequest)?;
+    if raw.version != 2 {
+        return Err(AdminError::InvalidRequest);
+    }
+    let limit = raw.limit.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(AdminError::InvalidRequest);
+    }
+    let cursor = match (raw.after_registered_at, raw.after_operation_id) {
+        (Some(registered_at), Some(operation_id)) => Some(OperationLedgerCursor {
+            registered_at,
+            operation_id: target_uuid(&operation_id)?,
+        }),
+        (None, None) => None,
+        _ => return Err(AdminError::InvalidRequest),
+    };
+    Ok(OperationLedgerQuery {
+        limit,
+        cursor,
+        recovery: raw.view.is_some(),
     })
 }
 
@@ -1608,7 +1704,10 @@ where
 }
 
 impl OperationReferenceInput {
-    fn into_reference(self) -> Result<super::confirmation::OperationReference, AdminError> {
+    fn into_reference(
+        self,
+        registered: bool,
+    ) -> Result<super::confirmation::OperationReference, AdminError> {
         if self.operation_id.is_nil()
             || self.tag.len() != 64
             || !self
@@ -1619,6 +1718,7 @@ impl OperationReferenceInput {
             return Err(AdminError::InvalidRequest);
         }
         Ok(super::confirmation::OperationReference {
+            registered,
             operation_id: self.operation_id,
             expires_at: self.expires_at,
             tag: self.tag,
@@ -1805,6 +1905,55 @@ pub(crate) enum OperationOutcome {
     Unknown,
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub(crate) enum VersionedOperationStatus {
+    Pending {
+        operation_id: Uuid,
+    },
+    Committed {
+        operation_id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dispatch_state: Option<DispatchState>,
+    },
+    NotExecuted {
+        operation_id: Uuid,
+    },
+    Unknown {
+        operation_id: Uuid,
+    },
+}
+#[derive(ToSchema)]
+pub(crate) struct VersionedOperationResponse {
+    status: AdminSuccessStatus,
+    data: VersionedOperationStatus,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OperationRegistrationStatus {
+    Registered,
+    Prepared,
+}
+#[derive(Serialize, ToSchema)]
+pub(crate) struct OperationLedgerItem {
+    pub operation_id: Uuid,
+    pub status: OperationRegistrationStatus,
+    pub registered_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+#[derive(Serialize, ToSchema)]
+pub(crate) struct OperationLedgerPage {
+    pub items: Vec<OperationLedgerItem>,
+    #[schema(required = true)]
+    pub next_cursor: Option<OperationLedgerCursor>,
+}
+#[derive(ToSchema)]
+pub(crate) struct OperationLedgerResponse {
+    status: AdminSuccessStatus,
+    data: OperationLedgerPage,
+}
+
 #[utoipa::path(post, path = "/admin/operation-references", tag = "admin", security(("bearer_auth" = [])), request_body = OperationReferenceRequest,
     responses((status = 200, description = "Short-lived Rust-authenticated reference bound to the exact current session and administrative intent", body = OperationReferenceResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
@@ -1880,6 +2029,100 @@ pub(crate) async fn operation_reference_handler(
     )
     .await
 }
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct OperationReferenceV2Result {
+    #[schema(example = 2)]
+    version: u8,
+    operation_id: Uuid,
+    expires_at: DateTime<Utc>,
+    #[schema(pattern = "^[0-9a-f]{64}$", min_length = 64, max_length = 64)]
+    tag: String,
+}
+#[derive(ToSchema)]
+pub(crate) struct OperationReferenceV2Response {
+    status: AdminSuccessStatus,
+    data: OperationReferenceV2Result,
+}
+
+#[utoipa::path(post, path = "/admin/operation-references/v2", tag = "admin", security(("bearer_auth" = [])), request_body = OperationReferenceRequest,
+    responses((status = 200, description = "Short-lived, server-registered v2 reference bound to the exact current actor, session and administrative intent. The version marker and separate HMAC domain make this reference invalid at the legacy confirmation boundary.", body = OperationReferenceV2Response),
+    (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+    (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
+    (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
+    (status = 404, description = "ADMIN_TARGET_NOT_FOUND", body = AdminErrorResponse),
+    (status = 409, description = "ADMIN_STATE_CONFLICT, ADMIN_OPERATION_CONFLICT", body = AdminErrorResponse),
+    (status = 422, description = "ADMIN_TARGET_INELIGIBLE", body = AdminErrorResponse),
+    (status = 429, description = "ADMIN_RATE_LIMITED", body = AdminErrorResponse),
+    (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+    (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE, ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN", body = AdminErrorResponse))) ]
+pub(crate) async fn operation_reference_v2_handler(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (token, input): (_, OperationReferenceRequest) = mutation_body(request).await?;
+    let (target_user_id, expected_input, intent) = match input {
+        OperationReferenceRequest::Role(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Role(value.parameters),
+        ),
+        OperationReferenceRequest::Session(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Session(value.parameters),
+        ),
+        OperationReferenceRequest::Empty(value) => (
+            value.target_user_id,
+            value.expected_target,
+            ConfirmationIntent::Empty(value.action),
+        ),
+    };
+    if target_user_id.is_nil() {
+        return Err(AdminError::InvalidRequest);
+    }
+    let expected = expected_input.trusted_comparison()?;
+    let operation = intent.operation(&expected)?;
+    if !operation.configured_available(&state) {
+        let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
+        return if authority.status().is_success() {
+            Err(AdminError::OperationUnavailable)
+        } else {
+            Ok(authority)
+        };
+    }
+    let task_state = state.clone();
+    let task_token = token.clone();
+    admitted_mutation(
+        &state,
+        &token,
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        move |connection| {
+            Box::pin(async move {
+                let reference = super::confirmation::prepare_registered_operation_reference(
+                    &task_state,
+                    connection,
+                    &task_token,
+                    target_user_id,
+                    operation,
+                    &expected,
+                )
+                .await
+                .map_err(|error| mutation_error(error, None))?;
+                Ok(ApiResponse::ok(OperationReferenceV2Result {
+                    version: 2,
+                    operation_id: reference.operation_id,
+                    expires_at: reference.expires_at,
+                    tag: reference.tag,
+                })
+                .into_response())
+            })
+        },
+    )
+    .await
+}
+
 #[derive(Serialize, ToSchema)]
 pub(crate) struct OperationResult {
     pub(crate) operation_id: Uuid,
@@ -2119,6 +2362,32 @@ pub(crate) async fn confirmation_handler(
     State(state): State<AppState>,
     request: Request,
 ) -> Result<Response, AdminError> {
+    confirm_operation(state, request, false).await
+}
+
+#[utoipa::path(post, path = "/admin/confirmations/v2", tag = "admin", security(("bearer_auth" = [])), request_body(content = ConfirmationInput, description = "Requires a registered reference. Copy operation_id, expires_at and tag from preparation; the route selects v2."),
+    responses((status = 200, description = "Registered proof bounded by the immutable reference deadline", body = ConfirmationResponse),
+    (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+    (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
+    (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED, ADMIN_CONFIRMATION_FAILED", body = AdminErrorResponse),
+    (status = 404, description = "ADMIN_TARGET_NOT_FOUND", body = AdminErrorResponse),
+    (status = 409, description = "ADMIN_STATE_CONFLICT, ADMIN_OPERATION_CONFLICT", body = AdminErrorResponse),
+    (status = 422, description = "ADMIN_TARGET_INELIGIBLE", body = AdminErrorResponse),
+    (status = 429, description = "ADMIN_RATE_LIMITED; Retry-After is bounded", body = AdminErrorResponse),
+    (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+    (status = 503, description = "ADMIN_OPERATION_UNAVAILABLE, ADMIN_SERVICE_UNAVAILABLE, ADMIN_OUTCOME_UNKNOWN", body = AdminErrorResponse))) ]
+pub(crate) async fn confirmation_v2_handler(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    confirm_operation(state, request, true).await
+}
+
+async fn confirm_operation(
+    state: AppState,
+    request: Request,
+    registered: bool,
+) -> Result<Response, AdminError> {
     let (token, input): (_, ConfirmationInput) = mutation_body(request).await?;
     let (input, intent) = input.into_parts();
     if input.target_user_id.is_nil()
@@ -2132,8 +2401,11 @@ pub(crate) async fn confirmation_handler(
     let expected = input.expected_target.trusted_comparison()?;
     let operation_reference = input
         .operation_reference
-        .map(OperationReferenceInput::into_reference)
+        .map(|reference| reference.into_reference(registered))
         .transpose()?;
+    if registered && operation_reference.is_none() {
+        return Err(AdminError::InvalidRequest);
+    }
     let operation = intent.operation(&expected)?;
     if !operation.configured_available(&state) {
         let authority = admitted_read(state, AdministrativeRead::Context(token)).await?;
@@ -2414,8 +2686,8 @@ pub(crate) async fn revoke_managed_session_handler(
     .await
 }
 
-#[utoipa::path(get, path = "/admin/operations/{operation_id}", tag = "admin", security(("bearer_auth" = [])), params(("operation_id" = Uuid, Path, description = "C06 proof UUID identifying the confirmed intention")),
-    responses((status = 200, description = "Only exact actor/session proof-bound effect, successful acceptance audit and matching durable mail intent establish committed mail acceptance. Optional dispatch_state is pending, submitted, failed, dispatch_unknown or cancelled; internal dispatching/retry states map to pending. Submitted means provider acknowledgement, not recipient delivery. Foreign/absent/insufficient evidence returns unknown without dispatch_state; unknown never confirms failure and must not trigger automatic replay", body = OperationResponse),
+#[utoipa::path(get, path = "/admin/operations/{operation_id}", tag = "admin", security(("bearer_auth" = [])), params(("operation_id" = Uuid, Path, description = "C06 proof UUID identifying the confirmed intention"), ("version" = Option<u8>, Query, description = "Omit for the exact legacy response. Set to 2 for lifecycle status")),
+    responses((status = 200, description = "Legacy responses retain the exact two-outcome body. Version 2 reports pending, committed, not_executed or unknown. Only committed may include a validated mail dispatch projection. Status is exact-session-owned. Missing, foreign and unowned IDs are indistinguishable. Unknown does not prove failure and must not trigger automatic replay.", body = OperationResponse),
     (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
     (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
     (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
@@ -2430,9 +2702,53 @@ pub(crate) async fn operation_handler(
     let id = target_uuid(&raw)?;
     let (token, uri) = validate_request(request).await?;
     if uri.query().is_some() {
-        return Err(AdminError::InvalidRequest);
+        versioned_operation_query(&uri)?;
+        return admitted_read(state, AdministrativeRead::VersionedOperation(token, id)).await;
     }
     admitted_read(state, AdministrativeRead::Operation(token, id)).await
+}
+
+#[utoipa::path(post, path = "/admin/operations/{operation_id}/resolve", tag = "admin", security(("bearer_auth" = [])), params(
+    ("operation_id" = Uuid, Path, description = "Exact-session-owned registration"),
+    ("version" = u8, Query, description = "Must be 2")), responses(
+    (status = 200, description = "Resolve an expired registration behind the same barrier as the guarded effect, without dispatching an effect", body = VersionedOperationResponse),
+    (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+    (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
+    (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
+    (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+    (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE; outcomes remain unconfirmed on timeout or lost acknowledgement", body = AdminErrorResponse))) ]
+pub(crate) async fn resolve_operation_handler(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let Path(raw) = path.map_err(|_| AdminError::InvalidRequest)?;
+    let id = target_uuid(&raw)?;
+    let (token, uri) = validate_request(request).await?;
+    versioned_operation_query(&uri)?;
+    admitted_read(state, AdministrativeRead::ResolveOperation(token, id)).await
+}
+
+#[utoipa::path(get, path = "/admin/operations", tag = "admin", security(("bearer_auth" = [])), params(
+    ("version" = u8, Query, description = "Must be 2"),
+    ("view" = Option<String>, Query, description = "Optional recovery view marks every prepared registration as prepared and includes up to eight recent terminal registrations. Omit for the full owned history"),
+    ("limit" = Option<i64>, Query, minimum = 1, maximum = 100, description = "Page size, default 50"),
+    ("after_registered_at" = Option<DateTime<Utc>>, Query, description = "Registered-at value from next_cursor. Must be paired with after_operation_id"),
+    ("after_operation_id" = Option<Uuid>, Query, description = "Operation UUID from next_cursor. Must be paired with after_registered_at")
+), responses(
+    (status = 200, description = "Exact-session-owned, bounded registration enumeration in deterministic registered_at and operation_id order. The summaries identify server registrations and do not assert that the user submitted them. Actor, target, session and action details are omitted. The next_cursor field is null at the end of the collection.", body = OperationLedgerResponse),
+    (status = 400, description = "ADMIN_INVALID_REQUEST", body = AdminErrorResponse),
+    (status = 401, description = "AUTH_REQUIRED, SESSION_EXPIRED, SESSION_REVOKED", body = AdminErrorResponse),
+    (status = 403, description = "ADMIN_FORBIDDEN, ADMIN_ASSURANCE_REQUIRED", body = AdminErrorResponse),
+    (status = 500, description = "ADMIN_INTERNAL_ERROR", body = AdminErrorResponse),
+    (status = 503, description = "ADMIN_SERVICE_UNAVAILABLE", body = AdminErrorResponse))) ]
+pub(crate) async fn operation_ledger_handler(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, AdminError> {
+    let (token, uri) = validate_request(request).await?;
+    let query = operation_ledger_query(&uri)?;
+    admitted_read(state, AdministrativeRead::OperationLedger(token, query)).await
 }
 
 #[utoipa::path(post, path = "/admin/users/{user_id}/password-recovery", tag="admin", security(("bearer_auth"=[])), params(("user_id"=Uuid,Path,description="Non-nil target UUID")), request_body=MutationInput,

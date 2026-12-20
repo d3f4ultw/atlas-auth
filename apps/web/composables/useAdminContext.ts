@@ -3,7 +3,14 @@ import type { AdminOperationAction, AdminReads, PageQuery } from '~/utils/admin-
 
 export function useAdminContext() {
   const admin = useNuxtApp().$admin
-  return { context: readonly(admin.context), invalidate: admin.clear }
+  return {
+    context: readonly(admin.context),
+    revalidationPending: readonly(admin.revalidationPending),
+    revalidationInterrupted: readonly(admin.revalidationInterrupted),
+    markRevalidationInterrupted: admin.markRevalidationInterrupted,
+    clearRevalidationInterrupted: admin.clearRevalidationInterrupted,
+    invalidate: admin.clear,
+  }
 }
 
 type Input<T> = MaybeRefOrGetter<T>

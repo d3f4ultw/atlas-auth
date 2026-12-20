@@ -24,6 +24,10 @@ const timestamp: Check = value => typeof value === 'string'
   && Number.isFinite(Date.parse(value))
   // Date.parse normalizes invalid calendar dates and midnight overflow
   && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19)
+const operationTimestamp: Check = value => typeof value === 'string'
+  && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)
+  && Number.isFinite(Date.parse(value))
+  && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19)
 const assigned = choice('user', 'admin', 'support')
 const snapshot = nullable(choice('user', 'admin', 'support', 'owner'))
 const status = choice('active', 'pending_verification', 'disabled', 'locked', 'suspended')
@@ -90,5 +94,17 @@ export const adminReadChecks = {
       after_status: nullable(status), actor_effective_role_at_event: snapshot,
       actor_current_identity: identity, target_current_identity: identity,
     }), 50),
+  }),
+  operationLedger: exact({
+    items: list(exact({
+      operation_id: isAdminUuid,
+      status: choice('registered', 'prepared'),
+      registered_at: operationTimestamp,
+      expires_at: operationTimestamp,
+    }), 100),
+    next_cursor: nullable(exact({
+      registered_at: operationTimestamp,
+      operation_id: isAdminUuid,
+    })),
   }),
 }

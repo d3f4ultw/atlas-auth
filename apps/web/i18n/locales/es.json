@@ -5,6 +5,96 @@
   },
   "admin": {
     "title": "Administración",
+    "operationStatus": {
+      "title": "Estado de operaciones administrativas",
+      "retry": "Consultar estado",
+      "resolve": "Resolver si venció",
+      "previous": "Anterior",
+      "next": "Siguiente",
+      "page": "Página {current} de {total}",
+      "history": "Operaciones administrativas anteriores",
+      "historyEmpty": "No se encontraron operaciones para esta sesión.",
+      "outcomes": {
+        "checking": "Consultando estado…",
+        "submitting": "Enviando…",
+        "pending": "Pendiente",
+        "committed": "Confirmada",
+        "not_executed": "Se confirmó que no se ejecutó",
+        "unknown": "Resultado desconocido",
+        "unavailable": "Estado no disponible"
+      },
+      "dispatch": {
+        "pending": "Envío de correo pendiente.",
+        "submitted": "Correo enviado al servidor de correo.",
+        "failed": "Falló el envío de correo.",
+        "dispatch_unknown": "Resultado del envío de correo desconocido.",
+        "cancelled": "Envío de correo cancelado."
+      }
+    },
+    "confirmAccess": {
+      "title": "Confirma la acción administrativa",
+      "description": "Confirma {action} para esta cuenta con tu contraseña local y el código de tu autenticador.",
+      "descriptionFallback": "Confirma esta acción administrativa con tu contraseña local y el código de tu autenticador.",
+      "summary": "Revisión de la acción administrativa",
+      "target": "Cuenta",
+      "currentRole": "Rol actual",
+      "accountStatus": "Estado de la cuenta",
+      "statusTransition": "Cambio de estado de la cuenta",
+      "emailVerification": "Verificación del correo",
+      "roleTransition": "Cambio de rol",
+      "selectedSession": "Sesión seleccionada",
+      "sessionId": "ID de sesión {id}",
+      "password": "Contraseña local",
+      "totp": "Código del autenticador",
+      "cancel": "Cancelar",
+      "confirm": "Confirmar acción",
+      "done": "Cerrar",
+      "errorTitle": "No se pudo confirmar la acción",
+      "actions": {
+        "roleChange": "Cambiar el rol asignado",
+        "suspend": "Suspender la cuenta",
+        "disable": "Deshabilitar la cuenta",
+        "reactivate": "Reactivar la cuenta",
+        "revokeSession": "Revocar la sesión seleccionada",
+        "passwordRecoveryEmail": "Enviar correo de recuperación de contraseña",
+        "verificationEmail": "Reenviar la verificación del correo"
+      },
+      "consequences": {
+        "roleChange": "El rol de la cuenta cambiará al rol seleccionado.",
+        "suspend": "La cuenta quedará suspendida y se restringirá su acceso activo.",
+        "disable": "La cuenta quedará deshabilitada y se invalidarán sus sesiones activas.",
+        "reactivate": "La cuenta volverá a estar activa. Las sesiones revocadas o vencidas no se restaurarán.",
+        "revokeSession": "Se revocarán la sesión seleccionada y su familia de renovación.",
+        "passwordRecoveryEmail": "Se aceptará el correo de recuperación para su envío. No se garantiza su llegada a la bandeja de entrada.",
+        "verificationEmail": "Se aceptará el mensaje de verificación para su envío. No se garantiza su llegada a la bandeja de entrada."
+      },
+      "errors": {
+        "factors": "No se pudo verificar la contraseña o el código del autenticador.",
+        "assurance": "La confirmación administrativa ya no está vigente. Revisa tu acceso antes de continuar.",
+        "stale": "La cuenta cambió. Revisa sus datos actuales antes de volver a confirmar.",
+        "ineligible": "Esta cuenta no cumple los requisitos para la acción solicitada. Revisa sus datos actuales.",
+        "throttled": "Se hicieron demasiados intentos de confirmación. Espera antes de volver a intentarlo.",
+        "expired": "La confirmación venció. Revisa la acción y confírmala de nuevo para solicitar una confirmación nueva.",
+        "denied": "En este momento no tienes permiso para realizar esta acción.",
+        "unavailable": "No se pudo completar ni confirmar la acción. Consulta su estado antes de hacer otro cambio.",
+        "conflict": "Esta acción entra en conflicto con una operación administrativa existente. Consulta su estado antes de volver a confirmar."
+      },
+      "status": {
+        "preparing": "Preparando la confirmación…",
+        "submittingEffect": "Enviando la acción. Puedes cerrar este diálogo y volver al estado de la operación más tarde.",
+        "title": "Estado de la acción",
+        "committed": "El servidor confirmó que la acción se completó.",
+        "unknownTitle": "El resultado de la acción no está confirmado",
+        "unknown": "No se pudo confirmar el resultado. No vuelvas a enviar esta acción. Consulta el estado de la operación original.",
+        "dispatch": {
+          "pending": "La solicitud de correo fue aceptada y espera su envío. No se confirma su llegada a la bandeja de entrada.",
+          "submitted": "El correo se envió al proveedor de entrega. No se confirma su llegada a la bandeja de entrada.",
+          "failed": "La solicitud de correo quedó registrada, pero el envío falló.",
+          "dispatch_unknown": "No se pudo confirmar el resultado del envío del correo.",
+          "cancelled": "Se canceló el envío del correo."
+        }
+      }
+    },
     "navigation": {
       "users": "Usuarios",
       "audit": "Registro de auditoría",
@@ -71,6 +161,17 @@
         "title": "Cuenta de usuario",
         "description": "Consulta los datos de la cuenta disponibles para tu rol administrativo.",
         "accountSection": "Datos de la cuenta de usuario",
+        "roleActions": "Administración de roles",
+        "accountActions": "Acciones de estado de la cuenta",
+        "roleSelectLabel": "Nuevo rol asignado",
+        "roleSelectPlaceholder": "Elige un rol",
+        "changeRole": "Revisar cambio de rol",
+        "roleReviewAgain": "La cuenta cambió o no se pudo realizar la acción. Revisa el rol actual y vuelve a elegir la acción.",
+        "suspendAccount": "Revisar suspensión",
+        "disableAccount": "Revisar deshabilitación de la cuenta",
+        "reactivateAccount": "Revisar reactivación",
+        "accountActionReviewAgain": "La cuenta cambió o no se pudo realizar la acción. Revisa su estado actual y vuelve a elegir la acción.",
+        "revalidationRetry": "El acceso administrativo o los datos de la cuenta aún no están listos para confirmar. Espera a que terminen de cargar, revisa la cuenta y vuelve a elegir la acción. Si ya confirmaste una acción, consulta su estado antes de intentarlo de nuevo.",
         "loading": "Cargando los datos de la cuenta…",
         "error": "No se pudieron cargar los datos de la cuenta. Inténtalo de nuevo.",
         "unavailable": "Esta cuenta no está disponible."

@@ -5,6 +5,96 @@
   },
   "admin": {
     "title": "Administration",
+    "operationStatus": {
+      "title": "Administrative operation status",
+      "retry": "Check status",
+      "resolve": "Resolve if expired",
+      "previous": "Previous",
+      "next": "Next",
+      "page": "Page {current} of {total}",
+      "history": "Earlier administrative operations",
+      "historyEmpty": "No operations were found for this session.",
+      "outcomes": {
+        "checking": "Checking status…",
+        "submitting": "Submitting…",
+        "pending": "Pending",
+        "committed": "Committed",
+        "not_executed": "Confirmed not executed",
+        "unknown": "Outcome unknown",
+        "unavailable": "Status unavailable"
+      },
+      "dispatch": {
+        "pending": "Email dispatch pending.",
+        "submitted": "Email submitted.",
+        "failed": "Email dispatch failed.",
+        "dispatch_unknown": "Email dispatch outcome unknown.",
+        "cancelled": "Email dispatch cancelled."
+      }
+    },
+    "confirmAccess": {
+      "title": "Confirm administrative action",
+      "description": "Confirm {action} for this account using your local password and authenticator code.",
+      "descriptionFallback": "Confirm this administrative action using your local password and authenticator code.",
+      "summary": "Administrative action review",
+      "target": "Account",
+      "currentRole": "Current role",
+      "accountStatus": "Account status",
+      "statusTransition": "Account status change",
+      "emailVerification": "Email verification",
+      "roleTransition": "Role change",
+      "selectedSession": "Selected session",
+      "sessionId": "Session ID {id}",
+      "password": "Local password",
+      "totp": "Authenticator code",
+      "cancel": "Cancel",
+      "confirm": "Confirm action",
+      "done": "Close",
+      "errorTitle": "Action could not be confirmed",
+      "actions": {
+        "roleChange": "Change assigned role",
+        "suspend": "Suspend account",
+        "disable": "Disable account",
+        "reactivate": "Reactivate account",
+        "revokeSession": "Revoke selected session",
+        "passwordRecoveryEmail": "Send password recovery email",
+        "verificationEmail": "Resend email verification"
+      },
+      "consequences": {
+        "roleChange": "The account role will change to the selected role.",
+        "suspend": "The account will be suspended and its active access will be restricted.",
+        "disable": "The account will be disabled and its active sessions will be invalidated.",
+        "reactivate": "The account will become active. Revoked or expired sessions will not be restored.",
+        "revokeSession": "The selected session and its refresh family will be revoked.",
+        "passwordRecoveryEmail": "A password recovery email will be accepted for delivery. Inbox delivery is not guaranteed.",
+        "verificationEmail": "An email verification message will be accepted for delivery. Inbox delivery is not guaranteed."
+      },
+      "errors": {
+        "factors": "The password or authenticator code could not be verified.",
+        "assurance": "Your administrative confirmation is no longer current. Review your access before continuing.",
+        "stale": "The account changed. Review its current details before confirming again.",
+        "ineligible": "This account is not eligible for the requested action. Review its current details.",
+        "throttled": "Too many confirmation attempts were made. Wait before trying again.",
+        "expired": "The confirmation expired. Review the action and confirm again to request a fresh confirmation.",
+        "denied": "You are not currently permitted to perform this action.",
+        "unavailable": "The action could not be completed or confirmed. Check its status before making another change.",
+        "conflict": "This action conflicts with an existing administrative operation. Check its status before confirming again."
+      },
+      "status": {
+        "preparing": "Preparing the confirmation…",
+        "submittingEffect": "Submitting the action. You can close this dialog and return to the operation status later.",
+        "title": "Action status",
+        "committed": "The server confirmed that the action completed.",
+        "unknownTitle": "The action outcome is uncertain",
+        "unknown": "The result could not be confirmed. Do not submit this action again. Check the original operation status.",
+        "dispatch": {
+          "pending": "The email request was accepted and is awaiting dispatch. Inbox delivery is not confirmed.",
+          "submitted": "The email was submitted to the delivery provider. Inbox delivery is not confirmed.",
+          "failed": "The email request was recorded, but dispatch failed.",
+          "dispatch_unknown": "The email dispatch outcome could not be confirmed.",
+          "cancelled": "The email dispatch was cancelled."
+        }
+      }
+    },
     "navigation": {
       "users": "Users",
       "audit": "Audit log",
@@ -71,6 +161,17 @@
         "title": "User account",
         "description": "Review the account details available to your administrative role.",
         "accountSection": "User account details",
+        "roleActions": "Role administration",
+        "accountActions": "Account state actions",
+        "roleSelectLabel": "New assigned role",
+        "roleSelectPlaceholder": "Choose a role",
+        "changeRole": "Review role change",
+        "roleReviewAgain": "The account changed or the action could not proceed. Review the current role and choose the action again.",
+        "suspendAccount": "Review suspension",
+        "disableAccount": "Review account disabling",
+        "reactivateAccount": "Review reactivation",
+        "accountActionReviewAgain": "The account changed or the action could not proceed. Review the current account status and choose the action again.",
+        "revalidationRetry": "Administrative access or account details are not ready for confirmation. Wait for them to finish loading, then review the account and choose the action again. If you already confirmed an action, check its status before trying again.",
         "loading": "Loading account details…",
         "error": "Account details could not be loaded. Try again.",
         "unavailable": "This account is unavailable."

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { computed, effectScope, nextTick, onScopeDispose, readonly, ref, toValue, watch, type EffectScope } from 'vue'
-import { useAdminManageableSessions, useAdminUser, useAdminUsers } from '../../composables/useAdminContext'
+import { useAdminContext, useAdminManageableSessions, useAdminUser, useAdminUsers } from '../../composables/useAdminContext'
 
 const actorA = '00000000-0000-4000-8000-000000000001'
 const actorB = '00000000-0000-4000-8000-000000000002'
@@ -12,11 +12,15 @@ let activeApp: { $admin: AdminState, isHydrating: boolean, runWithContext: <T>(c
 interface AdminState {
   context: ReturnType<typeof ref<unknown>>
   admittedRoute: ReturnType<typeof ref<string | null>>
+  revalidationPending: ReturnType<typeof ref<boolean>>
+  revalidationInterrupted: ReturnType<typeof ref<boolean>>
   generation: ReturnType<typeof ref<number>>
   requests: Map<string, Promise<unknown>>
   signal: () => AbortSignal
   read: (kind: string, id: string, query: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
   clear: () => void
+  markRevalidationInterrupted: () => void
+  clearRevalidationInterrupted: () => void
   invalidateOperation: (impact?: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string }) => Promise<void>
   registerRead: (invalidate: (impact: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string } | undefined, phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined) => () => void
 }
@@ -82,6 +86,8 @@ function createHarness(initialActor = actorA) {
   const admin = {
     context: ref<unknown>(contextFor(initialActor)),
     admittedRoute: ref<string | null>('/admin/users'),
+    revalidationPending: ref(false),
+    revalidationInterrupted: ref(false),
     generation: ref(0),
     requests: new Map<string, Promise<unknown>>(),
     signal: () => controller.signal,
@@ -109,6 +115,12 @@ function createHarness(initialActor = actorA) {
       for (const key of states.keys()) {
         if (key.startsWith('admin-read:')) states.delete(key)
       }
+    },
+    markRevalidationInterrupted() {
+      admin.revalidationInterrupted.value = true
+    },
+    clearRevalidationInterrupted() {
+      admin.revalidationInterrupted.value = false
     },
   }
   activeApp = {
@@ -206,6 +218,21 @@ test('users requests carry server pagination and search and preserve the returne
   assert.equal(resource.data.value?.offset, 20)
   assert.equal(resource.data.value?.total, 21)
   assert.equal(resource.data.value?.items[0]?.email, 'last@example.test')
+})
+
+test('an interrupted review notice survives authority clearing until a deliberate new action', () => {
+  const harness = createHarness()
+  const adminContext = useAdminContext()
+
+  adminContext.markRevalidationInterrupted()
+  assert.equal(adminContext.revalidationInterrupted.value, true)
+
+  harness.admin.clear()
+  assert.equal(adminContext.context.value, null)
+  assert.equal(adminContext.revalidationInterrupted.value, true)
+
+  adminContext.clearRevalidationInterrupted()
+  assert.equal(adminContext.revalidationInterrupted.value, false)
 })
 
 test('the current query stays pending when an older success arrives and only publishes the new result', async () => {

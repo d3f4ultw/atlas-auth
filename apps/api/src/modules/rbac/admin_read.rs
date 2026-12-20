@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 use super::{
     admin_http::{self as dto, AdminError},
+    lifecycle_repository::{self, LifecycleCursor, LifecycleStatus},
     policy::{self, AssignedRole, EffectiveRole, Permission, TargetScope},
     projections::{self, CoarseDeviceCategory},
     repository::{self, AccountAuthority, ScopedAccount},
@@ -756,6 +757,14 @@ pub(crate) async fn operation_status(
         Permission::AccessAdministrativePanel,
     )
     .await?;
+    let result = legacy_operation_result(&mut scope, operation_id).await?;
+    scope.finish(result).await
+}
+
+async fn legacy_operation_result(
+    scope: &mut ReadScope<'_>,
+    operation_id: Uuid,
+) -> Result<dto::OperationResult, AdminError> {
     #[derive(sqlx::FromRow)]
     struct Binding {
         parameters_digest: Vec<u8>,
@@ -851,15 +860,137 @@ pub(crate) async fn operation_status(
         }
         valid
     });
-    scope
-        .finish(dto::OperationResult {
-            operation_id,
-            dispatch_state,
-            outcome: if committed {
-                dto::OperationOutcome::Committed
-            } else {
-                dto::OperationOutcome::Unknown
-            },
-        })
-        .await
+    Ok(dto::OperationResult {
+        operation_id,
+        dispatch_state,
+        outcome: if committed {
+            dto::OperationOutcome::Committed
+        } else {
+            dto::OperationOutcome::Unknown
+        },
+    })
+}
+
+pub(crate) async fn versioned_operation_status(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    operation_id: Uuid,
+) -> Result<dto::VersionedOperationStatus, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
+    let record = lifecycle_repository::find_owned_by_session(
+        &mut scope.transaction,
+        scope.actor_id,
+        scope.session_id,
+        operation_id,
+    )
+    .await
+    .map_err(database_error)?;
+    let result =
+        versioned_projection(&mut scope, operation_id, record.map(|row| row.status)).await?;
+    scope.finish(result).await
+}
+
+pub(crate) async fn resolve_registered_operation(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    operation_id: Uuid,
+) -> Result<dto::VersionedOperationStatus, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
+    let status = lifecycle_repository::resolve_owned(
+        &mut scope.transaction,
+        scope.actor_id,
+        scope.session_id,
+        operation_id,
+    )
+    .await
+    .map_err(database_error)?;
+    let result = versioned_projection(&mut scope, operation_id, status).await?;
+    scope.finish(result).await
+}
+
+async fn versioned_projection(
+    scope: &mut ReadScope<'_>,
+    operation_id: Uuid,
+    status: Option<LifecycleStatus>,
+) -> Result<dto::VersionedOperationStatus, AdminError> {
+    use dto::VersionedOperationStatus as Status;
+
+    Ok(match status {
+        Some(LifecycleStatus::Prepared) => Status::Pending { operation_id },
+        Some(LifecycleStatus::NotExecuted) => Status::NotExecuted { operation_id },
+        Some(LifecycleStatus::Committed) | None => {
+            let legacy = legacy_operation_result(scope, operation_id).await?;
+            match legacy.outcome {
+                dto::OperationOutcome::Committed => Status::Committed {
+                    operation_id,
+                    dispatch_state: legacy.dispatch_state,
+                },
+                dto::OperationOutcome::Unknown => Status::Unknown { operation_id },
+            }
+        }
+    })
+}
+
+pub(crate) async fn operation_ledger(
+    state: &AppState,
+    connection: &mut PgConnection,
+    token: &str,
+    query: dto::OperationLedgerQuery,
+) -> Result<dto::OperationLedgerPage, AdminError> {
+    let mut scope = ReadScope::begin(
+        state,
+        connection,
+        token,
+        Permission::AccessAdministrativePanel,
+    )
+    .await?;
+    let cursor = query.cursor.map(|cursor| LifecycleCursor {
+        registered_at: cursor.registered_at,
+        operation_id: cursor.operation_id,
+    });
+    let page = lifecycle_repository::list_owned_by_session(
+        &mut scope.transaction,
+        scope.actor_id,
+        scope.session_id,
+        cursor.as_ref(),
+        query.limit,
+        query.recovery,
+    )
+    .await
+    .map_err(database_error)?;
+    let result = dto::OperationLedgerPage {
+        items: page
+            .items
+            .into_iter()
+            .map(|record| dto::OperationLedgerItem {
+                operation_id: record.operation_id,
+                status: if query.recovery && record.status == LifecycleStatus::Prepared {
+                    dto::OperationRegistrationStatus::Prepared
+                } else {
+                    dto::OperationRegistrationStatus::Registered
+                },
+                registered_at: record.registered_at,
+                expires_at: record.expires_at,
+            })
+            .collect(),
+        next_cursor: page.next_cursor.map(|cursor| dto::OperationLedgerCursor {
+            registered_at: cursor.registered_at,
+            operation_id: cursor.operation_id,
+        }),
+    };
+    scope.finish(result).await
 }
