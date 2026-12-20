@@ -1,7 +1,22 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { afterEach, test } from 'node:test'
-import { computed, effectScope, nextTick, onScopeDispose, readonly, ref, toValue, watch, type EffectScope } from 'vue'
-import { useAdminManageableSessions, useAdminUser, useAdminUsers } from '../../composables/useAdminContext'
+import { computed, effectScope, nextTick, onScopeDispose, readonly, ref, shallowRef, toValue, watch, type EffectScope, type Ref } from 'vue'
+import { useAdminContext, useAdminManageableSessions, useAdminUser, useAdminUsers } from '../../composables/useAdminContext'
+
+// Nuxt replaces import.meta.client in the browser bundle
+const clientModuleUrl = new URL('../../composables/useAdminContext.ts?b05-client', import.meta.url)
+const clientLoader = registerHooks({
+  load(url, context, nextLoad) {
+    if (url !== clientModuleUrl.href) return nextLoad(url, context)
+    const source = readFileSync(clientModuleUrl, 'utf8').replaceAll('import.meta.client', 'true')
+    return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(source) }
+  },
+})
+const { useAdminManageableSessions: useClientManageableSessions } = await import(clientModuleUrl.href) as
+  typeof import('../../composables/useAdminContext')
+clientLoader.deregister()
 
 const actorA = '00000000-0000-4000-8000-000000000001'
 const actorB = '00000000-0000-4000-8000-000000000002'
@@ -12,11 +27,15 @@ let activeApp: { $admin: AdminState, isHydrating: boolean, runWithContext: <T>(c
 interface AdminState {
   context: ReturnType<typeof ref<unknown>>
   admittedRoute: ReturnType<typeof ref<string | null>>
+  revalidationPending: ReturnType<typeof ref<boolean>>
+  revalidationInterrupted: ReturnType<typeof ref<boolean>>
   generation: ReturnType<typeof ref<number>>
   requests: Map<string, Promise<unknown>>
   signal: () => AbortSignal
   read: (kind: string, id: string, query: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
   clear: () => void
+  markRevalidationInterrupted: () => void
+  clearRevalidationInterrupted: () => void
   invalidateOperation: (impact?: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string }) => Promise<void>
   registerRead: (invalidate: (impact: { action: 'change_role' | 'suspend_account' | 'disable_account' | 'reactivate_account' | 'revoke_session' | 'send_password_recovery_email' | 'resend_email_verification', targetId: string } | undefined, phase: 'evict' | 'refresh') => boolean | Promise<void> | undefined) => () => void
 }
@@ -58,6 +77,15 @@ function contextFor(actor: string) {
   }
 }
 
+function sessionManagementContext(actor: string, role: 'owner' | 'admin' = 'admin') {
+  return {
+    ...contextFor(actor),
+    effective_role: role,
+    capabilities: ['access_administrative_panel', 'revoke_third_party_sessions'],
+    available_operations: ['revoke_session'],
+  }
+}
+
 function usersPayload(email: string) {
   return {
     items: [{
@@ -82,6 +110,8 @@ function createHarness(initialActor = actorA) {
   const admin = {
     context: ref<unknown>(contextFor(initialActor)),
     admittedRoute: ref<string | null>('/admin/users'),
+    revalidationPending: ref(false),
+    revalidationInterrupted: ref(false),
     generation: ref(0),
     requests: new Map<string, Promise<unknown>>(),
     signal: () => controller.signal,
@@ -110,6 +140,12 @@ function createHarness(initialActor = actorA) {
         if (key.startsWith('admin-read:')) states.delete(key)
       }
     },
+    markRevalidationInterrupted() {
+      admin.revalidationInterrupted.value = true
+    },
+    clearRevalidationInterrupted() {
+      admin.revalidationInterrupted.value = false
+    },
   }
   activeApp = {
     $admin: admin,
@@ -133,6 +169,7 @@ function createHarness(initialActor = actorA) {
       return state
     },
     ref,
+    shallowRef,
     readonly,
     watch,
     computed,
@@ -159,11 +196,15 @@ function createHarness(initialActor = actorA) {
     return resource
   }
 
-  function mountManageableSessions(id: string) {
+  function mountManageableSessions(
+    id: string | Ref<string>,
+    { enabled, offset, server = false }: { enabled?: Ref<boolean>, offset?: Ref<number>, server?: boolean } = {},
+  ) {
     const scope = effectScope()
     scopes.push(scope)
+    const useManageableSessions = server ? useAdminManageableSessions : useClientManageableSessions
     let resource!: ReturnType<typeof useAdminManageableSessions>
-    scope.run(() => { resource = useAdminManageableSessions(id) })
+    scope.run(() => { resource = useManageableSessions(id, () => ({ offset: offset?.value ?? 0, limit: 20 }), enabled) })
     return resource
   }
 
@@ -206,6 +247,21 @@ test('users requests carry server pagination and search and preserve the returne
   assert.equal(resource.data.value?.offset, 20)
   assert.equal(resource.data.value?.total, 21)
   assert.equal(resource.data.value?.items[0]?.email, 'last@example.test')
+})
+
+test('an interrupted review notice survives authority clearing until a deliberate new action', () => {
+  const harness = createHarness()
+  const adminContext = useAdminContext()
+
+  adminContext.markRevalidationInterrupted()
+  assert.equal(adminContext.revalidationInterrupted.value, true)
+
+  harness.admin.clear()
+  assert.equal(adminContext.context.value, null)
+  assert.equal(adminContext.revalidationInterrupted.value, true)
+
+  adminContext.clearRevalidationInterrupted()
+  assert.equal(adminContext.revalidationInterrupted.value, false)
 })
 
 test('the current query stays pending when an older success arrives and only publishes the new result', async () => {
@@ -377,6 +433,7 @@ test('a known operation invalidates only observed dependencies for its target an
 
 test('operation-ID-only reload refreshes active manageable-session reads without touching generation', async () => {
   const harness = createHarness()
+  harness.admin.context.value = sessionManagementContext(actorA)
   const read = harness.mountManageableSessions(actorB)
   const first = harness.calls[0]!
   assert.equal(first.kind, 'manageableSessions')
@@ -394,6 +451,86 @@ test('operation-ID-only reload refreshes active manageable-session reads without
   await invalidation
   await settle()
   assert.equal((read.data.value as { items?: { management_id: string }[] } | null)?.items?.[0]?.management_id, 'session-2')
+})
+
+test('manageable sessions never request or serialize selectors during SSR', async () => {
+  const harness = createHarness()
+  harness.admin.context.value = sessionManagementContext(actorA)
+  const read = harness.mountManageableSessions(actorB, { server: true })
+  await read.ready
+  assert.deepEqual(harness.calls, [])
+  assert.equal(states.size, 0)
+  assert.equal(read.data.value, null)
+})
+
+test('losing management capability immediately clears selectors for the same actor', async () => {
+  const harness = createHarness()
+  harness.admin.context.value = sessionManagementContext(actorA)
+  const read = harness.mountManageableSessions(actorB)
+  harness.calls[0]!.deferred.resolve({ items: [{ management_id: 'session-1' }] })
+  await read.ready
+  assert.equal(read.data.value?.items[0]?.management_id, 'session-1')
+  assert.equal(states.size, 0)
+
+  harness.admin.context.value = { ...sessionManagementContext(actorA), capabilities: [] }
+  assert.equal(read.data.value, null)
+  await settle()
+  assert.equal(harness.calls.length, 1)
+})
+
+test('manageable-session actor role and offered operation both gate reads', async () => {
+  for (const deniedContext of [
+    { ...sessionManagementContext(actorA), effective_role: 'support' },
+    { ...sessionManagementContext(actorA), available_operations: [] },
+  ]) {
+    const harness = createHarness()
+    harness.admin.context.value = deniedContext
+    const read = harness.mountManageableSessions(actorB)
+    await read.ready
+    assert.deepEqual(harness.calls, [])
+    assert.equal(read.data.value, null)
+  }
+})
+
+test('disabled manageable-session reads do not fetch until enabled and clear on disable', async () => {
+  const harness = createHarness()
+  harness.admin.context.value = sessionManagementContext(actorA, 'owner')
+  const enabled = ref(false)
+  const read = harness.mountManageableSessions(actorB, { enabled })
+  await read.ready
+  assert.equal(harness.calls.length, 0)
+
+  enabled.value = true
+  assert.equal(harness.calls.length, 1)
+  enabled.value = false
+  harness.calls[0]!.deferred.resolve({ items: [{ management_id: 'late-session' }] })
+  await settle()
+  assert.equal(read.data.value, null)
+  assert.equal(harness.calls.length, 1)
+})
+
+test('manageable-session pagination remains scoped to its target and ignores late results', async () => {
+  const harness = createHarness()
+  harness.admin.context.value = sessionManagementContext(actorA, 'owner')
+  const anotherTarget = '00000000-0000-4000-8000-000000000003'
+  const target = ref(actorB)
+  const offset = ref(0)
+  const read = harness.mountManageableSessions(target, { offset })
+  offset.value = 20
+  target.value = anotherTarget
+  assert.deepEqual(harness.calls.map(call => [call.id, call.query]), [
+    [actorB, { limit: 20, offset: 0 }],
+    [actorB, { limit: 20, offset: 20 }],
+    [anotherTarget, { limit: 20, offset: 20 }],
+  ])
+
+  harness.calls[1]!.deferred.resolve({ items: [{ management_id: 'late-other-target' }] })
+  harness.calls[2]!.deferred.resolve({ items: [{ management_id: 'current-page' }] })
+  await settle()
+  assert.equal(read.data.value?.items[0]?.management_id, 'current-page')
+  harness.calls[0]!.deferred.resolve({ items: [{ management_id: 'late-first-page' }] })
+  await read.ready
+  assert.equal(read.data.value?.items[0]?.management_id, 'current-page')
 })
 
 test('selected shared-key owners evict before refresh so the active reads keep deduplication', async () => {
