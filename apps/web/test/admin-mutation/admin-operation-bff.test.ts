@@ -92,6 +92,9 @@ test('BFF v2 adapters preserve strict opt-in, owned status and bodyless resoluti
       clearBffSession: () => {},
     },
   })
+  mock.module(moduleUrl('authserver-transport'), {
+    namedExports: { fetchAuthServer: (input: string | URL, init?: RequestInit) => fetch(input, init) },
+  })
   mock.module(moduleUrl('client-ip-request'), { namedExports: { getCanonicalClientIp: () => ({ value: '127.0.0.1' }) } })
   mock.module(moduleUrl('auth-client'), {
     namedExports: {

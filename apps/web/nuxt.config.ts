@@ -185,6 +185,7 @@ export default defineNuxtConfig({
     // Server-only endpoint configuration. Server secrets are loaded from
     // private runtime files after the Nitro process starts
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
+    authServerCaFile: process.env.NUXT_AUTH_SERVER_CA_FILE || '',
     secret: '',
     webDbUrl: '',
     // Deployment environment (development | staging | production). Read

@@ -127,6 +127,11 @@ export function validateDeployment({
 
   requireExact('api', api, 'APP_ENV', 'production', add)
   requireExact('web', web, 'APP_ENV', 'production', add)
+  for (const selector of ['NUXT_APP_ENV', 'NODE_ENV']) {
+    if (hasEnvironmentKey(web, selector) && textValue(environmentValue(web, selector)) !== 'production') {
+      add(`web.${selector} conflicts with the required production APP_ENV`)
+    }
+  }
   requireExact('api', api, 'REDIS_ENABLED', 'false', add)
   requireExact('api', api, 'OPENAPI_ENABLED', 'false', add)
   requireExact('api', api, 'OPENAPI_SWAGGER_UI_ENABLED', 'false', add)
@@ -158,6 +163,9 @@ export function validateDeployment({
   for (const key of ['NUXT_AUTH_SERVER_BASE_URL', 'NUXT_PUBLIC_WEB_URL', 'AUTH_ORIGIN']) {
     requireValue('web', web, key, add)
   }
+  for (const alias of ['NUXT_API_BASE_URL', 'NUXT_AUTHSERVER_BASE_URL']) {
+    if (hasEnvironmentKey(web, alias)) add(`web.${alias} is a legacy API origin alias and must not be set in production`)
+  }
   for (const key of [
     'REDIS_URL',
     'SMTP_USER',
@@ -187,8 +195,22 @@ export function validateDeployment({
   validateGoogle(api, web, add)
   validateTurnstile(api, add)
   validateCutover(api, add)
+  validateTransportFiles(api, web, add)
+  const healthcheckText = JSON.stringify(api.healthcheck ?? '').toLowerCase()
+  if (/http:\/\/(?:api|localhost|127\.0\.0\.1):3000\b/u.test(healthcheckText)) add('api healthcheck must not use plaintext HTTP for the AuthServer listener')
 
   return { errors }
+}
+
+export function resolveCaMount({ composeConfig, composeFile, apiEnvFile, webEnvFile, expectedWebPort, apiReplicas }) {
+  const rendered = typeof composeConfig === 'string' ? parseComposeConfig(composeConfig) : composeConfig
+  const validation = validateDeployment({ composeConfig: rendered, composeFile, apiEnvFile, webEnvFile, expectedWebPort, apiReplicas })
+  if (validation.errors.length) throw new Error('deployment configuration is invalid')
+  const target = textValue(environmentValue(rendered.services.web, 'NUXT_AUTH_SERVER_CA_FILE')).trim()
+  if (!target || !path.posix.isAbsolute(target)) throw new Error('configured Web CA runtime path is invalid')
+  const mount = normalizedMounts(rendered?.services?.web).find(item => item.target === target && item.readOnly)
+  if (!mount || typeof mount.source !== 'string' || !path.isAbsolute(mount.source)) throw new Error('effective Web CA mount is unavailable')
+  return { source: mount.source, target }
 }
 
 function validateWebAndApiRelationship(web, api, add) {
@@ -211,7 +233,7 @@ function validateWebAndApiRelationship(web, api, add) {
   }
 
   if (!apiBaseUrl
-    || !['http:', 'https:'].includes(apiBaseUrl.protocol)
+    || apiBaseUrl.protocol !== 'https:'
     || apiBaseUrl.hostname !== 'api'
     || apiBaseUrl.port !== '3000'
     || apiBaseUrl.pathname !== '/'
@@ -220,6 +242,9 @@ function validateWebAndApiRelationship(web, api, add) {
     || apiBaseUrl.username
     || apiBaseUrl.password) {
     add('web.NUXT_AUTH_SERVER_BASE_URL must point to the private api service on port 3000')
+  }
+  if (textValue(environmentValue(web, 'NUXT_AUTH_SERVER_BASE_URL')) !== 'https://api:3000') {
+    add('web.NUXT_AUTH_SERVER_BASE_URL must use the exact canonical production origin')
   }
 
   if (publicWebUrl) {
@@ -231,6 +256,69 @@ function validateWebAndApiRelationship(web, api, add) {
       add('api.CORS_ALLOWED_ORIGINS must contain the exact public Web origin')
     }
   }
+}
+
+function validateTransportFiles(api, web, add) {
+  const apiCert = textValue(environmentValue(api, 'AUTH_API_TLS_CERT_FILE')).trim()
+  const apiKey = textValue(environmentValue(api, 'AUTH_API_TLS_KEY_FILE')).trim()
+  const webCa = textValue(environmentValue(web, 'NUXT_AUTH_SERVER_CA_FILE')).trim()
+  for (const [name, value] of [['api.AUTH_API_TLS_CERT_FILE', apiCert], ['api.AUTH_API_TLS_KEY_FILE', apiKey], ['web.NUXT_AUTH_SERVER_CA_FILE', webCa]]) {
+    if (!value || value.includes('${') || !path.posix.isAbsolute(value) || /[:\t\r\n]/.test(value)) add(`${name} must be an absolute runtime file path without mount delimiters`)
+  }
+  if (apiCert && apiKey && apiCert === apiKey) add('api TLS certificate and private key paths must differ')
+  const apiMounts = normalizedMounts(api)
+  const webMounts = normalizedMounts(web)
+  const applicationRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  for (const [name, target, mounts] of [
+    ['api.AUTH_API_TLS_CERT_FILE', apiCert, apiMounts],
+    ['api.AUTH_API_TLS_KEY_FILE', apiKey, apiMounts],
+    ['web.NUXT_AUTH_SERVER_CA_FILE', webCa, webMounts],
+  ]) {
+    if (target && !mounts.some(mount => mount.target === target && mount.readOnly)) add(`${name} must resolve to a read-only service file mount`)
+    const mount = mounts.find(item => item.target === target)
+    if (mount && path.isAbsolute(mount.source || '')) {
+      try {
+        const stat = fs.lstatSync(mount.source)
+        if (!stat.isFile() || stat.isSymbolicLink()) add(`${name} source must be a regular non-symlink file`)
+        const realSource = fs.realpathSync(mount.source)
+        if (isPathWithin(realSource, applicationRoot)) add(`${name} source must be outside the application and build context`)
+      } catch { add(`${name} source file is missing or unreadable on the deployment host`) }
+    }
+  }
+  if (apiKey && webMounts.some(mount => mount.target === apiKey || apiKey.startsWith(`${mount.target}/`) || mount.source === apiMounts.find(item => item.target === apiKey)?.source || apiMounts.find(item => item.target === apiKey)?.source?.startsWith(`${mount.source}/`))) {
+    add('the API private key must not be mounted into the web service')
+  }
+  if (webCa && apiMounts.some(mount => mount.target === webCa || webCa.startsWith(`${mount.target}/`))) {
+    add('the Web CA bundle must not be mounted into the API service')
+  }
+  const keySource = apiMounts.find(mount => mount.target === apiKey)?.source
+  const caSource = webMounts.find(mount => mount.target === webCa)?.source
+  if (keySource && caSource) {
+    try {
+      if (fs.realpathSync(keySource) === fs.realpathSync(caSource)) add('the Web CA bundle must use a distinct source file from the API private key')
+    } catch { /* Missing source paths are reported above */ }
+  }
+}
+
+function isPathWithin(candidate, parent) {
+  const relative = path.relative(path.resolve(parent), path.resolve(candidate))
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
+}
+
+function normalizedMounts(service) {
+  if (!Array.isArray(service?.volumes)) return []
+  return service.volumes.map(volume => {
+    if (typeof volume === 'string') {
+      const [source, target, mode = 'rw'] = volume.split(':')
+      if ([source, target, mode].some(value => /[\t\r\n]/.test(value))) return undefined
+      return { source, target, readOnly: mode.split(',').includes('ro') }
+    }
+    if (isRecord(volume)) {
+      if ([volume.source, volume.target].some(value => typeof value === 'string' && /[\t\r\n:]/.test(value))) return undefined
+      return { source: volume.source, target: volume.target, readOnly: volume.read_only === true }
+    }
+    return undefined
+  }).filter(mount => mount && typeof mount.target === 'string')
 }
 
 function validateGoogle(api, web, add) {
@@ -734,6 +822,7 @@ function parseArgs(argv) {
     '--web-env',
     '--expected-web-port',
     '--api-replicas',
+    '--resolve-ca-mount',
   ])
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index]
@@ -778,6 +867,17 @@ function main() {
     expectedWebPort: options.expected_web_port,
     apiReplicas: options.api_replicas ?? '1',
   })
+
+  if (options.resolve_ca_mount === 'true') {
+    try {
+      const mount = resolveCaMount({ composeConfig, composeFile: options.compose_file, apiEnvFile: options.api_env, webEnvFile: options.web_env, expectedWebPort: options.expected_web_port, apiReplicas: options.api_replicas ?? '1' })
+      console.log(`${mount.source}\t${mount.target}`)
+    } catch {
+      console.error('Production deployment preflight could not resolve the Web CA mount')
+      process.exitCode = 1
+    }
+    return
+  }
 
   if (result.errors.length > 0) {
     for (const error of result.errors) console.error(`ERROR: ${error}`)

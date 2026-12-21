@@ -61,6 +61,9 @@ test('confirmation validates proof identity before dispatch and never retries un
       clearBffSession: () => {},
     },
   })
+  mock.module(new URL('../../server/utils/authserver-transport.ts', import.meta.url).href, {
+    namedExports: { fetchAuthServer: (input: string | URL, init?: RequestInit) => fetch(input, init) },
+  })
   mock.module(clientIpUrl, { namedExports: { getCanonicalClientIp: () => ({ value: '127.0.0.1' }) } })
   mock.module(authClientUrl, { namedExports: { AuthErrorCode: { ACCESS_TOKEN_EXPIRED: 'ACCESS_TOKEN_EXPIRED', SESSION_REVOKED: 'SESSION_REVOKED' } } })
   mock.module(errorsUrl, {

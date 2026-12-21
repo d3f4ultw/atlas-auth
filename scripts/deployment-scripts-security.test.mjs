@@ -50,11 +50,12 @@ const CAPTURED_ENVIRONMENT_KEYS = [
   'UNRELATED_SECRET',
 ]
 
-function makeComposeConfig({ apiEnvFile, webEnvFile }) {
+function makeComposeConfig({ apiEnvFile, webEnvFile, tlsDirectory }) {
   return {
     name: 'atlas-auth',
     services: {
       web: {
+        volumes: [`${path.join(tlsDirectory, 'auth-ca.pem')}:/run/authserver-trust/ca-bundle.pem:ro`],
         env_file: [webEnvFile],
         ports: [{ host_ip: '127.0.0.1', published: '3101', target: 3001 }],
         networks: ['private'],
@@ -62,7 +63,8 @@ function makeComposeConfig({ apiEnvFile, webEnvFile }) {
           APP_ENV: 'production',
           AUTH_ORIGIN: 'https://app.example.com/api/auth',
           NUXT_PUBLIC_WEB_URL: 'https://app.example.com',
-          NUXT_AUTH_SERVER_BASE_URL: 'http://api:3000',
+          NUXT_AUTH_SERVER_BASE_URL: 'https://api:3000',
+          NUXT_AUTH_SERVER_CA_FILE: '/run/authserver-trust/ca-bundle.pem',
           NUXT_SECRET_FILE: '/run/secrets/web-nuxt-secret',
           NUXT_WEB_DB_URL_FILE: '/run/secrets/web-database-url',
           NUXT_AUTH_CHALLENGE_COOKIE_NAME: 'application.challenge-token',
@@ -72,11 +74,14 @@ function makeComposeConfig({ apiEnvFile, webEnvFile }) {
         },
       },
       api: {
+        volumes: [`${path.join(tlsDirectory, 'api-chain.pem')}:/run/authserver-tls/server-chain.pem:ro`, `${path.join(tlsDirectory, 'api-key.pem')}:/run/authserver-tls/server-key.pem:ro`],
         env_file: [apiEnvFile],
         networks: ['private'],
         deploy: { replicas: 1 },
         environment: {
           APP_ENV: 'production',
+          AUTH_API_TLS_CERT_FILE: '/run/authserver-tls/server-chain.pem',
+          AUTH_API_TLS_KEY_FILE: '/run/authserver-tls/server-key.pem',
           REDIS_ENABLED: 'false',
           OPENAPI_ENABLED: 'false',
           OPENAPI_SWAGGER_UI_ENABLED: 'false',
@@ -139,6 +144,8 @@ function makeFixture({
   omitPodmanCapability = '',
   podmanRootless = true,
   podmanVersion = '3.4.3',
+  failProbe = false,
+  runningWebFingerprint = API_FINGERPRINT,
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas deployment security-'))
   fs.chmodSync(root, 0o700)
@@ -175,6 +182,9 @@ function makeFixture({
   const apiEnvFile = path.join(appRoot, '.env.api.production')
   const webEnvFile = path.join(appRoot, '.env.web.production')
   const composeFile = path.join(appRoot, 'compose.yaml')
+  const tlsDirectory = path.join(root, 'tls')
+  fs.mkdirSync(tlsDirectory, { mode: 0o700 })
+  for (const name of ['auth-ca.pem', 'api-chain.pem', 'api-key.pem']) writePrivateFile(path.join(tlsDirectory, name), 'synthetic material\n')
   writePrivateFile(apiEnvFile, '# controlled API fixture\n')
   writePrivateFile(webEnvFile, '# controlled Web fixture\n')
   writePrivateFile(composeFile, 'services: {}\n')
@@ -199,7 +209,7 @@ function makeFixture({
   const renderedComposeFile = path.join(root, 'rendered-compose.json')
   writePrivateFile(
     renderedComposeFile,
-    JSON.stringify(makeComposeConfig({ apiEnvFile, webEnvFile })),
+    JSON.stringify(makeComposeConfig({ apiEnvFile, webEnvFile, tlsDirectory })),
   )
 
   const manifestFile = path.join(root, 'release.manifest')
@@ -235,6 +245,8 @@ function makeFixture({
     omitPodmanCapability,
     podmanRootless,
     podmanVersion,
+    failProbe,
+    runningWebFingerprint,
   }))
   writePrivateFile(secretStateFile, JSON.stringify({ sourcePath: '', createdName: '', preexistingName: '' }))
   writePrivateFile(traceFile, 'set -x\n')
@@ -376,6 +388,7 @@ function makeFixture({
     '    process.exit()',
     '  }',
     '  if (normalized[0] === "run") {',
+    '    if (normalized.includes("--input-type=module")) { event("tls-probe", { args: normalized }); if (!controls.failProbe) fs.writeSync(1, fp); process.exit(controls.failProbe ? 81 : 0) }',
     '    const entryIndex = normalized.indexOf("--entrypoint")',
     '    const entrypoint = entryIndex >= 0 ? normalized[entryIndex + 1] : ""',
     '    if (entrypoint === "/app/api-db-migrate-production") {',
@@ -409,7 +422,7 @@ function makeFixture({
     '    const formatIndex = normalized.indexOf("--format")',
     '    const format = formatIndex >= 0 ? normalized[formatIndex + 1] || "" : ""',
     '    if (format.includes(".Config.Env")) fs.writeSync(1, "API_SOURCE_FINGERPRINT=" + fp + "\\n")',
-    '    else if (format.includes("source-fingerprint")) fs.writeSync(1, fp)',
+    '    else if (format.includes("source-fingerprint")) fs.writeSync(1, controls.runningWebFingerprint)',
     '    else if (format.includes(".Id")) fs.writeSync(1, imageId)',
     '    process.exit()',
     '  }',
@@ -417,7 +430,7 @@ function makeFixture({
     '    const formatIndex = normalized.indexOf("--format")',
     '    const format = formatIndex >= 0 ? normalized[formatIndex + 1] || "" : ""',
     '    if (format.includes(".Image")) fs.writeSync(1, imageId)',
-    '    else if (format.includes("source-fingerprint")) fs.writeSync(1, fp)',
+    '    else if (format.includes("source-fingerprint")) fs.writeSync(1, controls.runningWebFingerprint)',
     '    process.exit()',
     '  }',
     '  if (normalized[0] === "image" && normalized[1] === "exists") process.exit()',
@@ -441,6 +454,7 @@ function makeFixture({
 
   const preflightDestination = path.join(scriptsDir, 'deployment-preflight.mjs')
   fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-preflight.mjs'), preflightDestination)
+  fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-api-probe.mjs'), path.join(scriptsDir, 'deployment-api-probe.mjs'))
   fs.copyFileSync(
     path.join(REPO_ROOT, 'scripts/deployment-runtime-parity'),
     path.join(scriptsDir, 'deployment-runtime-parity'),
@@ -569,7 +583,7 @@ async function waitForClose(execution, timeoutMs) {
 }
 
 function runDeployment(fixture, options) {
-  return runShell(fixture, DEPLOY_SCRIPT, ['api'], options)
+  return runShell(fixture, DEPLOY_SCRIPT, [options?.target ?? 'api'], options)
 }
 
 function runPromotion(fixture, options) {
@@ -797,7 +811,7 @@ test('deploy-atlas-auth transports the migrator URL only through a private Podma
     const fixture = makeFixture({ secretMode: mode })
     try {
       const result = runDeployment(fixture, { trace: true })
-      assert.equal(result.status, 0, 'The controlled API deployment path must complete')
+      assert.equal(result.status, 0, `The controlled API deployment path must complete. ${result.stderr}`)
       const calls = readRecords(fixture.captureFile)
       const preflightIndex = calls.findIndex((call) => call.tool === 'node'
         && commandArgs(call).includes('--compose-config'))
@@ -832,6 +846,25 @@ test('deploy-atlas-auth transports the migrator URL only through a private Podma
   assert.equal(new Set(names).size, names.length, 'Separate tasks must use distinct secret names')
 })
 
+test('partial deployment guards reject incompatible transport pairs before migration or recreation', () => {
+  const apiFixture = makeFixture({ runningWebFingerprint: 'f'.repeat(64) })
+  try {
+    const result = runDeployment(apiFixture, { target: 'api' })
+    const events = readRecords(apiFixture.eventFile)
+    assert.notEqual(result.status, 0)
+    assert.equal(events.some(event => event.type.startsWith('migration-') || event.type === 'compose-up'), false)
+  } finally { fs.rmSync(apiFixture.root, { recursive: true, force: true }) }
+
+  const webFixture = makeFixture({ failProbe: true })
+  try {
+    const result = runDeployment(webFixture, { target: 'web' })
+    const events = readRecords(webFixture.eventFile)
+    assert.notEqual(result.status, 0)
+    assert.equal(events.some(event => event.type === 'tls-probe'), true)
+    assert.equal(events.some(event => event.type === 'compose-up'), false)
+  } finally { fs.rmSync(webFixture.root, { recursive: true, force: true }) }
+})
+
 test('deploy-atlas-auth installed under app/bin resolves app-relative paths outside the application directory', () => {
   const fixture = makeFixture()
   try {
@@ -843,6 +876,7 @@ test('deploy-atlas-auth installed under app/bin resolves app-relative paths outs
     fs.copyFileSync(DEPLOY_SCRIPT, installedScript)
     fs.chmodSync(installedScript, 0o700)
     fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-config.sh'), appConfigHelper)
+    fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-api-probe.mjs'), path.join(fixture.appRoot, 'scripts/deployment-api-probe.mjs'))
     fs.chmodSync(appConfigHelper, 0o700)
 
     assert.equal(fs.existsSync(appConfigHelper), true,
@@ -900,6 +934,8 @@ test('deploy-atlas-auth derives the app root from its installed app/bin location
       path.join(REPO_ROOT, 'scripts/deployment-config.sh'),
       path.join(fixture.appRoot, 'scripts/deployment-config.sh'),
     )
+    fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-api-probe.mjs'), path.join(fixture.appRoot, 'scripts/deployment-api-probe.mjs'))
+    fs.copyFileSync(path.join(REPO_ROOT, 'scripts/deployment-api-probe.mjs'), path.join(fixture.appRoot, 'scripts/deployment-api-probe.mjs'))
     fs.chmodSync(path.join(fixture.appRoot, 'scripts/deployment-config.sh'), 0o700)
 
     const result = runShell(fixture, installedScript, ['api'], {
@@ -908,7 +944,7 @@ test('deploy-atlas-auth derives the app root from its installed app/bin location
       deploymentEnvFile: '.env.deployment',
     })
     assert.equal(result.status, 0,
-      'The installed app/bin location must supply the default app root outside the caller directory')
+      `The installed app/bin location must supply the default app root outside the caller directory. ${result.stderr}`)
     assertSecretTransport(fixture, result)
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true })
