@@ -1,5 +1,6 @@
 import { createError, type H3Event } from 'h3'
 import { buildAuthServerUrl } from './authserver'
+import { fetchAuthServer } from './authserver-transport'
 import { buildAuthServerHeaders } from './auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from './client-ip-request'
 
@@ -201,7 +202,7 @@ export async function callAuthServer<T>(
         ? JSON.stringify(options.body)
         : (options.body as BodyInit | undefined)
 
-    const response = await fetch(url, {
+    const response = await fetchAuthServer(url, {
       method: options.method ?? 'GET',
       headers,
       body,

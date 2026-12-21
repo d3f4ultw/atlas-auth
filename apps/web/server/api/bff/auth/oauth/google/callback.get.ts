@@ -3,6 +3,7 @@ import {
   buildAuthServerUrl,
   setChallengeCookie,
 } from '~/server/utils/authserver'
+import { fetchAuthServer } from '~/server/utils/authserver-transport'
 import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
@@ -62,7 +63,7 @@ export default defineEventHandler(async (event) => {
     }, clientIp.value)
 
     const _forward = performance.now()
-    const upstreamResponse = await fetch(callbackUrl, {
+    const upstreamResponse = await fetchAuthServer(callbackUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',

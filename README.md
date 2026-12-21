@@ -215,12 +215,38 @@ del código del API, construye las imágenes, conserva rollback y recrea los
 servicios en el orden correcto.
 
 El flujo de producción necesita los archivos privados `.env.deployment`,
-`.env.web.production`, `.env.api.production` y `compose.yaml`. Esos archivos
-se provisionan en el servidor y se mantienen fuera del repositorio público.
+`.env.web.production`, `.env.api.production` y `compose.yaml`. La conexión
+privada Web→API usa `https://api:3000` y requiere un certificado de servidor
+con `api` en el DNS SAN. Monta el certificado/cadena y clave solo en API, y el
+bundle de CA solo en Web, con montajes de solo lectura desde fuentes
+administradas fuera del checkout, el contexto de build y las imágenes. El
+archivo `.env.api.production` configura `AUTH_API_TLS_CERT_FILE` y
+`AUTH_API_TLS_KEY_FILE`; `.env.web.production` configura
+`NUXT_AUTH_SERVER_BASE_URL` y `NUXT_AUTH_SERVER_CA_FILE`. Los sondeos de
+producción validan la CA, el nombre `api`, la disponibilidad de PostgreSQL y
+la huella del API. El sondeo transitorio recibe únicamente el bundle de CA
+como material TLS.
+
+Coordina la primera activación con el operador. Confirma la topología
+efectiva, el emisor, los permisos de los montajes en Podman rootless y la
+recuperación del par API/Web. Durante la ventana de mantenimiento, bloquea
+el tráfico que lleva credenciales hasta verificar el API y recrear Web con
+el origen y la CA previstos. Un despliegue de Web requiere un API que ya
+responda por TLS con esa CA. Un despliegue solo de API requiere la versión
+compatible de Web en ejecución y un sondeo verificado desde ese servicio.
+
+Para renovar el certificado, prepara y valida la cadena y la clave como
+un par antes de recrear el API. Si cambia el emisor, instala primero ambas
+CA en Web y en los sondeos, luego cambia el certificado del API. Verifica
+una conexión desde un pool de Web recreado y retira la CA anterior al cierre
+de la ventana de recuperación. Asigna un responsable para vigilar la
+expiración y fija un umbral de renovación. Para recuperar el servicio,
+usa un par compatible con TLS y certificados vigentes y autorizados.
 Cuando el flujo de GitHub Actions ejecuta `/usr/local/bin/deploy-atlas-auth`,
 la raíz de aplicación predeterminada es `/usr/local`; los scripts de soporte,
 incluidos `scripts/deployment-config.sh`, `scripts/atlas-podman` y
-`scripts/deployment-preflight.mjs`, deben estar bajo `/usr/local/scripts/`
+`scripts/deployment-preflight.mjs` y `scripts/deployment-api-probe.mjs`,
+deben estar bajo `/usr/local/scripts/`
 junto con los demás helpers ya usados por el despliegue. Si la aplicación está
 en otra ruta, configura `DEPLOYMENT_APP_DIR` en el entorno del ejecutable.
 
