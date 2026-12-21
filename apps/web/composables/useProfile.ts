@@ -1,3 +1,7 @@
+import { appendResponseHeader } from 'h3'
+import type { NuxtApp } from '#app'
+import { visibleAsyncError } from '~/utils/async-state'
+
 export interface AppProfile {
   id: string
   display_name: string | null
@@ -14,14 +18,56 @@ export interface ProfileUpdatePayload {
   onboarding_completed?: boolean
 }
 
-// Client-only, in-memory 30s stale-window cache.
+export interface UseProfileOptions {
+  readonly lazy?: boolean
+  readonly server?: boolean
+}
+
+// Client-only, in-memory cache for the current Nuxt app instance.
 // `useFetch`'s `key` already dedupes across components within one app instance;
-// this layer survives reactive reset paths (e.g., `clearNuxtData`) and lets us
-// gate re-fetches with a real time window. Server-side is intentionally skipped
-// to avoid cross-request leakage between users.
+// this layer survives reactive reset paths (e.g., `clearNuxtData`) and is
+// explicitly cleared on logout/session loss. Server-side is intentionally
+// skipped to avoid cross-request leakage between users.
 const PROFILE_CACHE_KEY = 'profile'
-const PROFILE_CACHE_TTL_MS = 30_000
-const profileCache = new Map<string, { ts: number; data: { profile: AppProfile } }>()
+const profileCache = new Map<string, { data: { profile: AppProfile } }>()
+let profileGeneration = 0
+
+function isProfileResponse(value: unknown): value is { profile: AppProfile } {
+  return Boolean(value && typeof value === 'object' && 'profile' in value)
+}
+
+function cacheProfile(key: string, data: { profile: AppProfile }): void {
+  if (!import.meta.client) return
+  profileCache.set(key, { data })
+}
+
+function getProfileCachedData(key: string, nuxtApp: NuxtApp): { profile: AppProfile } | undefined {
+  if (!import.meta.client) return undefined
+
+  if (nuxtApp.isHydrating) {
+    const payloadData = nuxtApp.payload.data[key]
+    if (isProfileResponse(payloadData)) {
+      cacheProfile(key, payloadData)
+      return payloadData
+    }
+  }
+
+  const entry = profileCache.get(key)
+  if (!entry) return undefined
+  // Defensive: drop on shape drift instead of handing back garbage.
+  if (!isProfileResponse(entry.data)) {
+    profileCache.delete(key)
+    return undefined
+  }
+  return entry.data
+}
+
+function transformProfile(input: { profile: AppProfile }) {
+  if (isProfileResponse(input)) {
+    cacheProfile(PROFILE_CACHE_KEY, input)
+  }
+  return input
+}
 
 /**
  * Cache-only invalidator for the profile async-data store.
@@ -37,44 +83,51 @@ const profileCache = new Map<string, { ts: number; data: { profile: AppProfile }
  * user's cached body.
  */
 export function clearProfile(): void {
+  if (import.meta.client) profileGeneration++
   profileCache.clear()
   clearNuxtData(PROFILE_CACHE_KEY)
 }
 
-export function useProfile() {
-  const { data, pending, error, refresh } = useFetch<{ profile: AppProfile }>('/api/bff/profile', {
+export function useProfile(options: UseProfileOptions = {}) {
+  const event = useRequestEvent()
+  const profileAsyncData = useFetch<{ profile: AppProfile }>('/api/bff/profile', {
     key: PROFILE_CACHE_KEY,
-    getCachedData(key) {
-      if (!import.meta.client) return undefined
-      const entry = profileCache.get(key)
-      if (!entry) return undefined
-      if (Date.now() - entry.ts > PROFILE_CACHE_TTL_MS) {
-        profileCache.delete(key)
-        return undefined
+    lazy: options.lazy ?? false,
+    server: options.server ?? true,
+    getCachedData: getProfileCachedData,
+    transform: transformProfile,
+    onResponse({ response }) {
+      if (!event) return
+      for (const cookie of response.headers.getSetCookie?.() ?? []) {
+        appendResponseHeader(event, 'set-cookie', cookie)
       }
-      // Defensive: drop on shape drift instead of handing back garbage.
-      if (!entry.data || typeof entry.data !== 'object' || !('profile' in entry.data)) {
-        profileCache.delete(key)
-        return undefined
-      }
-      return entry.data
-    },
-    transform(input) {
-      if (input && typeof input === 'object' && 'profile' in input) {
-        profileCache.set(PROFILE_CACHE_KEY, { ts: Date.now(), data: input })
-      }
-      return input
     },
   })
+  const { data, pending, error: rawError, refresh } = profileAsyncData
 
   const profile = computed(() => data.value?.profile)
 
   async function updateProfile(payload: ProfileUpdatePayload) {
-    return $fetch<{ profile: AppProfile }>('/api/bff/profile', {
+    const requestGeneration = profileGeneration
+    const result = await $fetch<{ profile: AppProfile }>('/api/bff/profile', {
       method: 'PATCH',
       body: payload,
     })
+
+    if (requestGeneration === profileGeneration) {
+      data.value = result
+      cacheProfile(PROFILE_CACHE_KEY, result)
+    }
+    return result
   }
 
-  return { profile, pending, error, refresh, updateProfile, clear: clearProfile }
+  return {
+    profile,
+    pending,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
+    refresh,
+    ready: profileAsyncData.then(() => undefined),
+    updateProfile,
+    clear: clearProfile,
+  }
 }

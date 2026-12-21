@@ -3,10 +3,340 @@
     "title": "Navegación",
     "description": "Navegación principal de la cuenta"
   },
+  "admin": {
+    "title": "Administración",
+    "operationStatus": {
+      "title": "Estado de operaciones administrativas",
+      "retry": "Consultar estado",
+      "checkEmailDispatch": "Consultar el envío del correo",
+      "resolve": "Resolver si venció",
+      "previous": "Anterior",
+      "next": "Siguiente",
+      "page": "Página {current} de {total}",
+      "history": "Operaciones administrativas anteriores",
+      "historyEmpty": "No se encontraron operaciones para esta sesión.",
+      "outcomes": {
+        "checking": "Consultando estado…",
+        "submitting": "Enviando…",
+        "pending": "Pendiente",
+        "committed": "Confirmada",
+        "not_executed": "Se confirmó que no se ejecutó",
+        "unknown": "Resultado desconocido",
+        "unavailable": "Estado no disponible"
+      },
+      "dispatch": {
+        "pending": "Envío de correo pendiente.",
+        "submitted": "Correo enviado al proveedor. No se confirma su llegada a la bandeja de entrada.",
+        "failed": "Falló el envío de correo.",
+        "dispatch_unknown": "Resultado del envío de correo desconocido.",
+        "cancelled": "Envío de correo cancelado."
+      }
+    },
+    "confirmAccess": {
+      "title": "Confirma la acción administrativa",
+      "description": "Confirma {action} para esta cuenta con tu contraseña local y el código de tu autenticador.",
+      "descriptionFallback": "Confirma esta acción administrativa con tu contraseña local y el código de tu autenticador.",
+      "summary": "Revisión de la acción administrativa",
+      "target": "Cuenta",
+      "currentRole": "Rol actual",
+      "accountStatus": "Estado de la cuenta",
+      "statusTransition": "Cambio de estado de la cuenta",
+      "emailVerification": "Verificación del correo",
+      "roleTransition": "Cambio de rol",
+      "selectedSession": "Sesión seleccionada",
+      "sessionId": "ID de sesión {id}",
+      "password": "Contraseña local",
+      "totp": "Código del autenticador",
+      "cancel": "Cancelar",
+      "confirm": "Confirmar acción",
+      "done": "Cerrar",
+      "errorTitle": "No se pudo confirmar la acción",
+      "actions": {
+        "roleChange": "Cambiar el rol asignado",
+        "suspend": "Suspender la cuenta",
+        "disable": "Deshabilitar la cuenta",
+        "reactivate": "Reactivar la cuenta",
+        "revokeSession": "Revocar la sesión seleccionada",
+        "passwordRecoveryEmail": "Enviar correo de recuperación de contraseña",
+        "verificationEmail": "Reenviar la verificación del correo"
+      },
+      "consequences": {
+        "roleChange": "El rol de la cuenta cambiará al rol seleccionado.",
+        "suspend": "La cuenta quedará suspendida y se restringirá su acceso activo.",
+        "disable": "La cuenta quedará deshabilitada y se invalidarán sus sesiones activas.",
+        "reactivate": "La cuenta volverá a estar activa. Las sesiones revocadas o vencidas no se restaurarán.",
+        "revokeSession": "Se revocarán la sesión seleccionada y su familia de renovación.",
+        "passwordRecoveryEmail": "Se aceptará el correo de recuperación para su envío. No se garantiza su llegada a la bandeja de entrada.",
+        "verificationEmail": "Se aceptará el mensaje de verificación para su envío. No se garantiza su llegada a la bandeja de entrada."
+      },
+      "errors": {
+        "factors": "No se pudo verificar la contraseña o el código del autenticador.",
+        "assurance": "La confirmación administrativa ya no está vigente. Revisa tu acceso antes de continuar.",
+        "stale": "La cuenta cambió. Revisa sus datos actuales antes de volver a confirmar.",
+        "ineligible": "Esta cuenta no cumple los requisitos para la acción solicitada. Revisa sus datos actuales.",
+        "throttled": "Se hicieron demasiados intentos de confirmación. Espera antes de volver a intentarlo.",
+        "expired": "La confirmación venció. Revisa la acción y confírmala de nuevo para solicitar una confirmación nueva.",
+        "denied": "En este momento no tienes permiso para realizar esta acción.",
+        "unavailable": "No se pudo completar ni confirmar la acción. Consulta su estado antes de hacer otro cambio.",
+        "conflict": "Esta acción entra en conflicto con una operación administrativa existente. Consulta su estado antes de volver a confirmar."
+      },
+      "status": {
+        "preparing": "Preparando la confirmación…",
+        "submittingEffect": "Enviando la acción. Puedes cerrar este diálogo y volver al estado de la operación más tarde.",
+        "title": "Estado de la acción",
+        "committed": "El servidor confirmó que la acción se completó.",
+        "unknownTitle": "El resultado de la acción no está confirmado",
+        "unknown": "No se pudo confirmar el resultado. No vuelvas a enviar esta acción. Consulta el estado de la operación original.",
+        "dispatch": {
+          "pending": "La solicitud de correo fue aceptada y espera su envío. No se confirma su llegada a la bandeja de entrada.",
+          "submitted": "El correo se envió al proveedor de entrega. No se confirma su llegada a la bandeja de entrada.",
+          "failed": "La solicitud de correo quedó registrada, pero el envío falló.",
+          "dispatch_unknown": "No se pudo confirmar el resultado del envío del correo.",
+          "cancelled": "Se canceló el envío del correo."
+        }
+      }
+    },
+    "navigation": {
+      "users": "Usuarios",
+      "audit": "Registro de auditoría",
+      "open": "Abrir menú de navegación",
+      "close": "Cerrar menú de navegación",
+      "toggle": "Alternar navegación"
+    },
+    "users": {
+      "title": "Usuarios",
+      "description": "Consulta las cuentas, los roles asignados y el estado de cada cuenta.",
+      "loading": "Cargando usuarios…",
+      "error": "No se pudieron cargar los usuarios. Inténtalo de nuevo.",
+      "search": {
+        "label": "Buscar por correo electrónico",
+        "placeholder": "Correo completo o parcial",
+        "invalid": "Introduce una búsqueda de correo válida de hasta 254 caracteres."
+      },
+      "actions": {
+        "search": "Buscar",
+        "clearSearch": "Borrar búsqueda",
+        "refresh": "Actualizar"
+      },
+      "columns": {
+        "email": "Correo electrónico",
+        "role": "Rol asignado",
+        "status": "Estado de la cuenta",
+        "emailVerification": "Verificación del correo"
+      },
+      "roles": {
+        "user": "Usuario",
+        "support": "Soporte",
+        "admin": "Administrador"
+      },
+      "statuses": {
+        "active": "Activa",
+        "pending_verification": "Pendiente de verificación",
+        "disabled": "Deshabilitada",
+        "locked": "Bloqueada",
+        "suspended": "Suspendida"
+      },
+      "verification": {
+        "verified": "Verificado",
+        "unverified": "Sin verificar"
+      },
+      "empty": {
+        "title": "Aún no hay usuarios",
+        "description": "Las cuentas de usuario aparecerán aquí cuando estén disponibles."
+      },
+      "noResults": {
+        "title": "No se encontraron usuarios",
+        "description": "Prueba otra dirección de correo o borra la búsqueda."
+      },
+      "table": {
+        "caption": "Cuentas de usuario"
+      },
+      "pagination": {
+        "label": "Páginas de la lista de usuarios",
+        "summary": "Mostrando {start}–{end} de {total} usuarios",
+        "previous": "Anterior",
+        "next": "Siguiente"
+      },
+      "detail": {
+        "breadcrumbLabel": "Ruta de navegación",
+        "title": "Cuenta de usuario",
+        "description": "Consulta los datos de la cuenta disponibles para tu rol administrativo.",
+        "accountSection": "Datos de la cuenta de usuario",
+        "roleActions": "Administración de roles",
+        "accountActions": "Acciones de estado de la cuenta",
+        "emailActions": "Acciones de correo electrónico",
+        "roleSelectLabel": "Nuevo rol asignado",
+        "roleSelectPlaceholder": "Elige un rol",
+        "changeRole": "Revisar cambio de rol",
+        "roleReviewAgain": "La cuenta cambió o no se pudo realizar la acción. Revisa el rol actual y vuelve a elegir la acción.",
+        "suspendAccount": "Revisar suspensión",
+        "disableAccount": "Revisar deshabilitación de la cuenta",
+        "reactivateAccount": "Revisar reactivación",
+        "sendPasswordRecovery": "Enviar correo de recuperación de contraseña",
+        "resendEmailVerification": "Reenviar verificación de correo electrónico",
+        "accountActionReviewAgain": "La cuenta cambió o no se pudo realizar la acción. Revisa su estado actual y vuelve a elegir la acción.",
+        "revalidationRetry": "El acceso administrativo o los datos de la cuenta aún no están listos para confirmar. Espera a que terminen de cargar, revisa la cuenta y vuelve a elegir la acción. Si ya confirmaste una acción, consulta su estado antes de intentarlo de nuevo.",
+        "loading": "Cargando los datos de la cuenta…",
+        "error": "No se pudieron cargar los datos de la cuenta. Inténtalo de nuevo.",
+        "unavailable": "Esta cuenta no está disponible."
+      },
+      "sessions": {
+        "title": "Sesiones",
+        "description": "Las fechas y horas de las sesiones se muestran en UTC.",
+        "loading": "Cargando sesiones…",
+        "error": "No se pudieron cargar las sesiones. Inténtalo de nuevo.",
+        "empty": "No hay sesiones disponibles para esta cuenta.",
+        "neverSeen": "Sin registro",
+        "tableCaption": "Sesiones de usuario",
+        "columns": {
+          "device": "Dispositivo",
+          "state": "Estado",
+          "created": "Creada",
+          "lastSeen": "Última actividad",
+          "expires": "Vence"
+        },
+        "devices": {
+          "desktop": "Escritorio",
+          "mobile": "Móvil",
+          "tablet": "Tableta",
+          "unknown": "Dispositivo desconocido"
+        },
+        "states": {
+          "active": "Activa",
+          "revoked": "Revocada"
+        },
+        "pagination": {
+          "label": "Páginas de sesiones de usuario",
+          "summary": "Página {page}",
+          "previous": "Anterior",
+          "next": "Siguiente"
+        },
+        "management": {
+          "title": "Administrar sesiones",
+          "description": "Revisa las sesiones activas y revoca una sesión seleccionada.",
+          "refresh": "Actualizar sesiones administrables",
+          "loading": "Cargando sesiones administrables…",
+          "error": "No se pudieron cargar las sesiones administrables. Inténtalo de nuevo.",
+          "empty": "No hay sesiones activas administrables.",
+          "tableCaption": "Sesiones de usuario administrables",
+          "actions": "Acciones",
+          "revoke": "Revocar sesión",
+          "sessionLabel": "Sesión de {device} creada {created}"
+        }
+      }
+    },
+    "audit": {
+      "title": "Registro de auditoría",
+      "description": "Consulta los eventos administrativos y los resultados registrados.",
+      "refresh": "Actualizar registro de auditoría",
+      "events": "Eventos administrativos de auditoría",
+      "loading": "Cargando eventos de auditoría…",
+      "error": "No se pudieron cargar los eventos de auditoría. Inténtalo de nuevo.",
+      "empty": {
+        "title": "No se encontraron eventos de auditoría",
+        "description": "No hay eventos para esta página y este filtro."
+      },
+      "filter": {
+        "label": "Filtrar por ID del usuario objetivo",
+        "placeholder": "Introduce el ID de usuario",
+        "invalid": "Introduce un ID de usuario válido y no vacío.",
+        "apply": "Aplicar filtro",
+        "clear": "Borrar filtro"
+      },
+      "columns": {
+        "date": "Fecha y hora (UTC)",
+        "actor": "Actor",
+        "actorKind": "Tipo de actor",
+        "actorEmail": "Correo actual del actor",
+        "actorDisplayName": "Nombre visible actual del actor",
+        "actorRole": "Rol del actor en el evento",
+        "actorId": "ID del actor",
+        "action": "Acción",
+        "target": "Objetivo",
+        "targetEmail": "Correo actual del objetivo",
+        "targetDisplayName": "Nombre visible actual del objetivo",
+        "targetId": "ID del objetivo",
+        "outcome": "Resultado",
+        "reason": "Motivo",
+        "beforeRole": "Rol anterior",
+        "afterRole": "Rol nuevo",
+        "beforeStatus": "Estado anterior",
+        "afterStatus": "Estado nuevo",
+        "eventId": "ID del evento"
+      },
+      "actions": {
+        "owner_provisioned": "Propietario aprovisionado",
+        "role_changed": "Rol cambiado",
+        "user_suspended": "Cuenta suspendida",
+        "user_disabled": "Cuenta deshabilitada",
+        "user_reactivated": "Cuenta reactivada",
+        "sessions_revoked": "Sesiones revocadas",
+        "administrative_recovery_dispatched": "Recuperación de contraseña solicitada",
+        "email_verification_dispatched": "Verificación de correo solicitada",
+        "password_recovery_requested": "Recuperación de contraseña solicitada",
+        "email_verification_requested": "Verificación de correo solicitada"
+      },
+      "reasons": {
+        "owner_provisioning": "Aprovisionamiento de propietario",
+        "role_assignment": "Asignación de rol",
+        "status_change": "Cambio de estado de cuenta",
+        "session_revocation": "Revocación de sesión",
+        "recovery_dispatch": "Envío de recuperación de contraseña",
+        "verification_dispatch": "Envío de verificación de correo",
+        "unauthorized": "No autorizado",
+        "invalid_target": "Objetivo no válido",
+        "invalid_state": "Estado no válido",
+        "protected_owner": "Propietario protegido"
+      },
+      "roles": {
+        "user": "Usuario",
+        "support": "Soporte",
+        "admin": "Administrador",
+        "owner": "Propietario"
+      },
+      "outcomes": {
+        "success": "Correcto",
+        "denied": "Denegado"
+      },
+      "actorKinds": {
+        "user": "Usuario",
+        "private_provisioner": "Aprovisionador privado"
+      },
+      "privateProvisioner": "Aprovisionador privado",
+      "notRecorded": "Sin registro",
+      "identityUnavailable": "Identidad no disponible",
+      "viewDetails": "Detalles",
+      "viewDetailsFor": "Ver detalles de {action}",
+      "detail": {
+        "title": "Detalles del evento de auditoría",
+        "description": "Datos registrados del evento e identidades actuales de las cuentas.",
+        "close": "Cerrar detalles del evento"
+      },
+      "pagination": {
+        "label": "Páginas del registro de auditoría",
+        "summary": "Página {page}",
+        "previous": "Anterior",
+        "next": "Siguiente"
+      }
+    }
+  },
   "common": {
     "retry": "Reintentar"
   },
   "settings": {
+    "fullName": {
+      "label": "Nombre completo",
+      "edit": "Editar nombre",
+      "actions": {
+        "cancel": "Cancelar",
+        "save": "Guardar"
+      },
+      "empty": "No proporcionado",
+      "invalid": "Introduce un nombre válido.",
+      "updated": "Nombre actualizado",
+      "saveError": "No se pudo guardar tu nombre. Inténtalo de nuevo.",
+      "loadError": "No se pudo cargar tu nombre. Inténtalo de nuevo."
+    },
     "displayName": {
       "label": "Nombre visible",
       "placeholder": "Tu nombre visible",
@@ -132,6 +462,8 @@
       "backToLogin": "Volver al inicio de sesión",
       "getStarted": "Comienza ahora",
       "title": "Crea tu cuenta",
+      "firstName": "Nombre",
+      "lastName": "Apellidos",
       "name": "Nombre",
       "namePlaceholder": "Tu nombre",
       "signUpWithGoogle": "Registrarse con Google",
@@ -219,8 +551,9 @@
     },
     "emailVerification": {
       "eyebrow": "Verificación de correo",
-      "title": "Revisa tu correo",
+      "title": "Verifica tu correo",
       "description": "Ingresa el código de verificación de 8 caracteres enviado a tu correo.",
+      "codeSentTo": "Enviamos un código de seguridad de un solo uso a",
       "checkingAuthentication": "Verificando autenticación…",
       "codeLabel": "Código de verificación",
       "codePlaceholder": "00000000",
@@ -228,7 +561,10 @@
       "actions": {
         "verify": "Verificar",
         "verifying": "Verificando…",
+        "confirmEmail": "Confirmar correo",
+        "confirming": "Confirmando…",
         "backToLogin": "Volver al inicio de sesión",
+        "goBack": "Volver",
         "resendCode": "Reenviar código",
         "resendingCode": "Reenviando código",
         "resendCodeIn": "Reenviar código en {time}",
@@ -314,11 +650,45 @@
           "password": "Contraseña",
           "passwordPlaceholder": "La contraseña de tu cuenta"
         },
+        "reauth": {
+          "title": "Confirma tu identidad",
+          "factorTitle": "Código de autenticación",
+          "passwordDescription": "Introduce tu contraseña para continuar.",
+          "factorDescription": "Verifica tu identidad para completar esta acción sensible.",
+          "continue": "Continuar",
+          "passwordErrorTitle": "No se pudo verificar la contraseña",
+          "startErrorTitle": "No se pudo iniciar la verificación",
+          "factorErrorTitle": "No se pudo verificar el factor",
+          "invalidPassword": "La contraseña no es correcta. Inténtalo de nuevo.",
+          "invalidFactor": "El código de autenticación o recuperación no es válido. Inténtalo de nuevo.",
+          "startFailed": "No se pudo iniciar la verificación de identidad. Inténtalo de nuevo.",
+          "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde."
+        },
+        "confirmAccess": {
+          "title": "Confirma el acceso",
+          "identityTitle": "Confirma tu identidad",
+          "description": "Introduce tu contraseña para continuar.",
+          "googleDescription": "Selecciona la cuenta de Google vinculada a Atlas para continuar administrando la autenticación de dos factores.",
+          "passwordLabel": "Contraseña",
+          "passwordPlaceholder": "La contraseña de tu cuenta",
+          "cancel": "Cancelar",
+          "continue": "Continuar",
+          "errorTitle": "No se pudo confirmar el acceso",
+          "invalidPassword": "La contraseña no es correcta. Inténtalo de nuevo.",
+          "passwordRequired": "Se necesita una contraseña local para confirmar el acceso.",
+          "continueWithGoogle": "Continuar con Google",
+          "providerRequired": "Confirma la cuenta de Google vinculada a Atlas para continuar.",
+          "providerFailed": "No se pudo confirmar la cuenta de Google. Inténtalo de nuevo.",
+          "identityMismatch": "La cuenta de Google seleccionada no coincide con esta cuenta de Atlas.",
+          "transactionExpired": "Esta confirmación de identidad expiró. Inténtalo de nuevo.",
+          "startFailed": "No se pudo iniciar la confirmación de acceso. Inténtalo de nuevo.",
+          "rateLimited": "Demasiados intentos. Inténtalo de nuevo más tarde."
+        },
         "actions": {
           "copy": "Copiar",
           "verify": "Verificar",
           "cancel": "Cancelar",
-          "cancelEnrollment": "Cancelar configuración",
+          "cancelEnrollment": "Cancelar",
           "useBackupCode": "Usar un código de respaldo",
           "useAuthenticatorCode": "Usar un código de autenticación"
         },
@@ -348,10 +718,11 @@
           "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
           "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",
           "validation": "Revisa los datos ingresados.",
+          "visitRequired": "Tu visita de administración de autenticación de dos factores terminó. Confirma el acceso de nuevo para continuar.",
           "serviceUnavailable": "El servicio no está disponible. Inténtalo de nuevo más tarde.",
-        "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
-        "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
-        "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
+          "network": "Error de red. Revisa tu conexión e inténtalo de nuevo.",
+          "connectionError": "No pudimos verificar tu sesión. Inténtalo de nuevo.",
+          "generic": "Ocurrió un error. Inténtalo de nuevo más tarde."
         },
         "toasts": {
           "enabled": "Autenticación de dos factores activada",
@@ -378,6 +749,9 @@
     "sessions": {
       "logoutOthers": "Cerrar las demás sesiones",
       "revokeFailed": "No se pudo revocar la sesión",
+      "logoutOthersFailed": "No se pudieron cerrar las demás sesiones",
+      "refreshFailed": "No se pudieron actualizar las sesiones",
+      "retry": "Reintentar",
       "loadError": {
         "title": "No se pudieron cargar las sesiones",
         "description": "No pudimos obtener tus sesiones activas. Inténtalo de nuevo más tarde."
@@ -437,6 +811,7 @@
         "useBackupCode": "Usar un código de respaldo",
         "useAuthenticatorCode": "Usar un código de autenticación",
         "cancel": "Cancelar",
+        "update": "Actualizar",
         "save": "Guardar"
       },
       "errors": {
@@ -448,7 +823,8 @@
         "mismatch": "Las contraseñas no coinciden.",
         "authenticationCode": "Escribe un código de autenticación de 6 dígitos.",
         "backupCode": "Escribe un código de respaldo de 10 caracteres.",
-        "changeFailed": "No se pudo cambiar la contraseña. Inténtalo de nuevo.",
+        "sameAsCurrent": "La nueva contraseña debe ser diferente de tu contraseña actual.",
+        "changeFailed": "No se pudo cambiar la contraseña",
         "unauthorized": "No tienes autorización. Inicia sesión de nuevo.",
         "sessionExpired": "Tu sesión expiró. Inicia sesión de nuevo.",
         "sessionRevoked": "Tu sesión fue revocada. Inicia sesión de nuevo.",

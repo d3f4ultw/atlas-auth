@@ -70,6 +70,9 @@ pub enum MfaOperation {
     /// Volatile cross-challenge user bucket; does not replace the persistent
     /// per-challenge failure counter.
     ChallengeAttempt,
+    /// TOTP/recovery verification failure while granting password-update
+    /// page access. Kept separate from Two-Factor management operations.
+    PasswordUpdate,
 }
 
 impl fmt::Display for MfaOperation {
@@ -81,6 +84,7 @@ impl fmt::Display for MfaOperation {
             Self::Recovery => f.write_str("recovery"),
             Self::Password => f.write_str("password"),
             Self::ChallengeAttempt => f.write_str("challenge_attempt"),
+            Self::PasswordUpdate => f.write_str("password_update"),
         }
     }
 }
@@ -422,6 +426,14 @@ mod tests {
     }
 
     #[test]
+    fn mfa_password_update_displays_password_update() {
+        assert_eq!(
+            format!("{}", MfaOperation::PasswordUpdate),
+            "password_update"
+        );
+    }
+
+    #[test]
     fn mfa_all_variants_are_pairwise_distinct() {
         let all = [
             MfaOperation::Totp,
@@ -430,6 +442,7 @@ mod tests {
             MfaOperation::Recovery,
             MfaOperation::Password,
             MfaOperation::ChallengeAttempt,
+            MfaOperation::PasswordUpdate,
         ];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
@@ -465,6 +478,7 @@ mod tests {
             (MfaOperation::Recovery, "Recovery"),
             (MfaOperation::Password, "Password"),
             (MfaOperation::ChallengeAttempt, "ChallengeAttempt"),
+            (MfaOperation::PasswordUpdate, "PasswordUpdate"),
         ];
         for (variant, expected) in &all {
             let key = RateLimitKey::MfaOperation(*variant);
@@ -485,6 +499,7 @@ mod tests {
             (MfaOperation::Recovery, "recovery"),
             (MfaOperation::Password, "password"),
             (MfaOperation::ChallengeAttempt, "challenge_attempt"),
+            (MfaOperation::PasswordUpdate, "password_update"),
         ];
         let mut seen = std::collections::HashSet::new();
         for (variant, expected) in &all {

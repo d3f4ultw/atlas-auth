@@ -1,3 +1,4 @@
+pub(crate) mod administrative_audit;
 pub mod anti_bot;
 pub mod auth;
 pub mod email_verification;
@@ -7,7 +8,9 @@ pub mod oauth_accounts;
 pub mod openapi;
 pub mod password_reset;
 pub mod profile;
+pub(crate) mod rbac;
 pub mod refresh_tokens;
+pub mod registration;
 pub mod security_events;
 pub mod sessions;
 pub mod two_factor;

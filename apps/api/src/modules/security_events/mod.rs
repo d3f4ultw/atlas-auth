@@ -16,10 +16,10 @@ use axum::{
     Router,
 };
 
+use crate::common::authz;
 use crate::common::errors::{AppError, AppResult};
-use crate::common::{jwt, response::ApiResponse};
+use crate::common::response::ApiResponse;
 use crate::modules::openapi::dto::{ErrorResponse, SecurityEventListApiResponse};
-use crate::modules::sessions;
 use crate::AppState;
 
 // ---------------------------------------------------------------------------
@@ -93,17 +93,12 @@ async fn list_handler(
     let token = extract_bearer_token(&headers)
         .ok_or_else(|| AppError::Validation("missing or invalid Authorization header".into()))?;
 
-    let claims = jwt::decode_access_token(&token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Validation("invalid or expired access token".into()))?;
-
-    let _session = sessions::repository::find_session_by_id(&state.db, claims.sid)
-        .await?
-        .ok_or_else(|| AppError::Validation("invalid or expired session".into()))?;
+    let context = authz::require_live_session(&state, &token).await?;
 
     let limit = parse_i64_param(&params, "limit", 20);
     let offset = parse_i64_param(&params, "offset", 0);
     let event_type = params.get("event_type").cloned();
 
-    let resp = service::list(&state, claims.sub, limit, offset, event_type).await?;
+    let resp = service::list(&state, context.claims.sub, limit, offset, event_type).await?;
     Ok(ApiResponse::ok(resp))
 }

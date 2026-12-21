@@ -7,7 +7,7 @@
 //!
 //! # What is logged
 //!
-//! Only `template_kind`, `sensitive_code`, and a hashed recipient
+//! Only `template_kind` and a hashed recipient
 //! identifier (`sha256_first_8`) are logged — never the full
 //! recipient address, subject, user name, plain body, or HTML body.
 
@@ -48,7 +48,6 @@ impl EmailSender for LogSender {
         tracing::info!(
             target: LOG_TARGET,
             template_kind = %email.template_kind,
-            sensitive_code = %email.sensitive_code,
             recipient_hash = %sha256_first_8(&email.to),
             "email log delivery",
         );
@@ -76,7 +75,7 @@ mod tests {
             plain_body: "plain".to_string(),
             html_body: "<p>html</p>".to_string(),
             template_kind: "email_verification".to_string(),
-            sensitive_code: "ABCD1234".to_string(),
+            sensitive_code: "9b4e4bc2".to_string(),
         };
         let result = sender.send(email).await;
         assert!(result.is_ok());

@@ -1,45 +1,61 @@
 import { getQuery, getRequestHeader, sendRedirect } from 'h3'
 import {
   buildAuthServerUrl,
-  createBffSession,
   setChallengeCookie,
 } from '~/server/utils/authserver'
+import { fetchAuthServer } from '~/server/utils/authserver-transport'
+import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 import { emitTiming, genCorrelationId } from '~/server/utils/timing'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
+import { normalizeAuthUser } from '~/utils/auth-identity'
+import {
+  clearOAuthBrowserProofCookie,
+  getOAuthBrowserProofCookie,
+  OAUTH_BROWSER_PROOF_HEADER,
+} from '~/server/utils/oauth-browser-proof'
 
 export default defineEventHandler(async (event) => {
-  const query = getQuery(event)
-  const code = query.code
-  const state = query.state
-  const error = query.error
-
   const correlationId = genCorrelationId()
   const _start = performance.now()
 
-  // Determine upstream path based on available params.
-  // Normal flow: code + state. Cancellation: error=access_denied + state.
-  let upstreamPath: string
-
-  if (typeof code === 'string' && typeof state === 'string') {
-    upstreamPath = `/auth/oauth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
-  } else if (typeof error === 'string' && error === 'access_denied' && typeof state === 'string') {
-    upstreamPath = `/auth/oauth/google/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
-  } else {
-    return sendRedirect(event, '/login?error=oauth', 302)
-  }
-
-  const incomingUserAgent = getRequestHeader(event, 'user-agent')
-
   try {
+    const runtimeConfig = useRuntimeConfig(event)
+    const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
+    const browserProof = getOAuthBrowserProofCookie(event)
+
+    if (!browserProof) {
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    const query = getQuery(event)
+    const code = query.code
+    const state = query.state
+    const error = query.error
+
+    // Determine upstream path based on available params.
+    // Normal flow: code + state. Provider errors: error + state.
+    let upstreamPath: string
+
+    if (typeof code === 'string' && typeof state === 'string') {
+      upstreamPath = `/auth/oauth/google/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
+    } else if (typeof error === 'string' && typeof state === 'string') {
+      upstreamPath = `/auth/oauth/google/callback?error=${encodeURIComponent(error)}&state=${encodeURIComponent(state)}`
+    } else {
+      return sendRedirect(event, '/login?error=oauth', 302)
+    }
+
+    const incomingUserAgent = getRequestHeader(event, 'user-agent')
     const callbackUrl = buildAuthServerUrl(upstreamPath)
     const clientIp = getCanonicalClientIp(event)
     const headers = buildAuthServerHeaders({
       headers: {
         Accept: 'application/json',
         'X-Correlation-Id': correlationId,
+        [OAUTH_BROWSER_PROOF_HEADER]: browserProof,
         ...(incomingUserAgent
           ? { 'user-agent': incomingUserAgent }
           : {}),
@@ -47,7 +63,7 @@ export default defineEventHandler(async (event) => {
     }, clientIp.value)
 
     const _forward = performance.now()
-    const upstreamResponse = await fetch(callbackUrl, {
+    const upstreamResponse = await fetchAuthServer(callbackUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
@@ -107,10 +123,7 @@ export default defineEventHandler(async (event) => {
       return sendRedirect(event, '/login?error=oauth', 302)
     }
 
-    const user = {
-      ...payload.user,
-      name: payload.user.name ?? undefined,
-    }
+    const user = normalizeAuthUser(payload.user)
 
     const tokens = {
       accessToken: payload.tokens.access_token,
@@ -118,10 +131,14 @@ export default defineEventHandler(async (event) => {
     }
 
     const _sess = performance.now()
-    await createBffSession(event, user, tokens, correlationId)
+    await finalizeBffSession(event, user, tokens, {
+      operation: 'oauth',
+      compensation: 'fresh-session',
+      correlationId,
+    })
     emitTiming(correlationId, 'bff.oauth.callback.create_session', _sess)
 
-    return sendRedirect(event, '/dashboard', 302)
+    return sendRedirect(event, postAuthRoute, 302)
   } catch (err) {
     if (getH3ErrorMessage(err) === BffErrorCode.RATE_LIMITED) {
       throw err
@@ -135,6 +152,14 @@ export default defineEventHandler(async (event) => {
 
     return sendRedirect(event, '/login?error=oauth', 302)
   } finally {
+    try {
+      clearOAuthBrowserProofCookie(event)
+    } catch {
+      // Cleanup must never replace the existing generic OAuth response. A
+      // valid deployment has a configured public origin, so this is only a
+      // last-resort diagnostic for an invalid runtime configuration.
+      console.error('[Google OAuth browser proof cleanup failed]')
+    }
     emitTiming(correlationId, 'bff.oauth.callback.total', _start)
   }
 })

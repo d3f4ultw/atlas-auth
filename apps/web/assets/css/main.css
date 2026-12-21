@@ -1,49 +1,116 @@
 @import "tailwindcss";
 @import "@nuxt/ui";
 
+@font-face {
+  font-family: "Inter";
+  src: url("../fonts/InterVariable.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
 /* ===========================================================
-   Design tokens — single source of truth for the surfaces,
-   foreground tones, rose accent, borders, and form controls.
-   Every utility class used by templates resolves to one of
-   the variables declared here.
+   Design tokens — the application-owned semantic color contract.
+   Theme activation is owned by html.light/html.dark from
+   @nuxtjs/color-mode. Keep component styles on these roles rather
+   than on literal colors or Nuxt UI's generated palette values.
    =========================================================== */
 @theme {
-  /* ─── Surfaces (5-step elevation scale) ──────────────── */
-  --color-background: oklch(0 0 0);            /* page base — pure black */
-  --color-surface: oklch(0.21 0.005 286);      /* cards / panels — gray for contrast */
-  --color-surface-hover: oklch(0.27 0.006 286);/* list rows, btn-ghost hover */
-  --color-overlay: oklch(0.30 0.006 286);      /* popovers, modals */
-  --color-sunken: oklch(0.13 0.005 286);       /* inputs, code blocks */
+  --font-sans: "Inter", sans-serif;
 
-  /* ─── Foreground (text + icons over the surfaces above) ─ */
-  --color-foreground: oklch(0.97 0.002 286);        /* primary text */
-  --color-foreground-muted: oklch(0.71 0.012 286);  /* secondary text */
-  --color-foreground-subtle: oklch(0.55 0.010 286); /* placeholders, hints */
+  /* Desktop navigation starts at 1200px across the application. */
+  --breakpoint-desktop: 75rem;
 
-  /* ─── Accent (rose family — matches Nuxt UI `primary: rose`) ─ */
-  --color-accent: oklch(0.55 0.22 18);         /* rose-600  — main CTA */
-  --color-accent-hover: oklch(0.49 0.20 18);   /* rose-700  — hover   */
-  --color-accent-active: oklch(0.43 0.19 18);  /* rose-800  — press   */
-  --color-accent-muted: oklch(0.30 0.13 18);   /* rose-900  — soft bg */
-  --color-accent-soft: oklch(0.55 0.22 18 / 0.15); /* translucent ring */
+  /* ─── Surfaces ─────────────────────────────────────── */
+  --color-background: oklch(0 0 0);
+  --color-surface: oklch(0.21 0.005 286);
+  --color-surface-hover: oklch(0.27 0.006 286);
+  --color-overlay: oklch(0.30 0.006 286);
+  --color-sunken: oklch(0.13 0.005 286);
 
-  /* ─── Borders + form controls ─────────────────────── */
+  /* ─── Foreground ───────────────────────────────────── */
+  --color-foreground: oklch(0.97 0.002 286);
+  --color-foreground-muted: oklch(0.71 0.012 286);
+  --color-foreground-subtle: oklch(0.55 0.010 286);
+  --color-foreground-disabled: oklch(0.50 0.008 286);
+  --color-on-accent: #fff;
+  --color-on-secondary: oklch(0.16 0.004 286);
+  --color-link: #60a5fa;
+  --color-link-hover: #93c5fd;
+  --color-link-focus: #60a5fa;
+
+  /* ─── Accent ───────────────────────────────────────── */
+  --color-accent: oklch(0.55 0.22 18);
+  --color-accent-hover: oklch(0.49 0.20 18);
+  --color-accent-active: oklch(0.43 0.19 18);
+  --color-accent-muted: oklch(0.30 0.13 18);
+  --color-accent-soft: oklch(0.55 0.22 18 / 0.15);
+
+  /* ─── Secondary actions ────────────────────────────── */
+  --color-auth-primary: #d8d5cc;
+  --color-auth-primary-hover: #ebe7dc;
+  --color-auth-primary-active: #c8c4b9;
+  --color-auth-primary-foreground: #15161a;
+  --color-auth-primary-focus-offset: #f6f2e8;
+  --color-auth-primary-focus: #15161a;
+  --color-secondary: #0c0d10;
+  --color-secondary-hover: #1b1c1e;
+  --color-secondary-active: #0b0c0f;
+  --color-secondary-foreground: var(--color-foreground);
+  --color-secondary-border: #222326;
+  --color-secondary-border-hover: #303238;
+
+  /* ─── Borders + form controls ──────────────────────── */
   --color-border: oklch(0.30 0.005 286 / 100%);
   --color-border-subtle: oklch(0.30 0.005 286 / 60%);
+  --color-border-input: oklch(0.35 0.006 286);
+  --color-card-ring: var(--color-border);
+  --color-card: var(--color-card-ring);
+  --color-border-focus: var(--color-link-focus);
   --color-input-bg: var(--color-sunken);
-  --color-input-border: oklch(0.35 0.006 286);
-  --color-input-focus: var(--color-accent);
+  --color-input-border: var(--color-border-input);
+  --color-input-focus: var(--color-link-focus);
+  --color-input-hover: oklch(0.45 0.006 286);
 
-  /* ─── Status colors (AA against surface) ──────────── */
+  /* ─── Status and interaction roles ─────────────────── */
   --color-success: oklch(0.72 0.18 145);
+  --color-success-foreground: var(--color-success);
+  --color-success-soft: oklch(0.24 0.08 145);
   --color-warning: oklch(0.78 0.16 75);
+  --color-warning-foreground: var(--color-warning);
+  --color-warning-soft: oklch(0.26 0.08 75);
   --color-error: oklch(0.66 0.22 25);
+  --color-error-foreground: var(--color-error);
+  --color-error-soft: oklch(0.25 0.10 25);
+  --color-error-border: #c93a42;
+  --color-focus: var(--color-link-focus);
+  --color-backdrop: rgb(0 0 0 / 0.75);
+  --color-navigation-surface: var(--color-background);
+  --color-navigation-border: #303038;
+  --color-navigation-hover: rgb(39 39 42);
+  --color-navigation-hover-foreground: #fff;
+  --color-session-header: var(--color-background);
+  --color-session-divider: var(--color-border);
+  --color-dashboard-card: var(--color-surface);
+  --color-dashboard-card-border: var(--color-card-ring);
+  --color-dashboard-card-header: var(--color-surface);
+  --color-dashboard-card-divider: var(--color-border);
+  --color-dashboard-card-text: var(--color-foreground);
+  --color-dashboard-card-secondary: var(--color-foreground-muted);
+  --color-dashboard-card-muted: var(--color-foreground-subtle);
+  --color-dashboard-email: var(--color-surface-hover);
+  --color-dashboard-email-border: var(--color-border-subtle);
+  --color-dashboard-email-text: var(--color-foreground-muted);
+  --color-qr-frame: var(--color-background);
+  --color-modal-surface: var(--color-surface);
+  --color-profile-active: #fb7185;
 
-  /* ─── Shadows ─────────────────────────────────────── */
+  /* ─── Shadows ──────────────────────────────────────── */
   --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.20),
                  0 1px 3px 0 rgb(0 0 0 / 0.15);
   --shadow-card-hover: 0 4px 16px -4px rgb(0 0 0 / 0.30),
                        0 1px 2px 0 rgb(0 0 0 / 0.20);
+  --shadow-elevated: var(--shadow-card-hover);
   --shadow-cta: 0 1px 2px 0 rgb(0 0 0 / 0.30),
                 0 4px 12px -2px rgb(225 29 72 / 0.25);
 
@@ -59,33 +126,343 @@
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+html {
+  font-family: "Inter", sans-serif;
+}
+
 /* ────────────────────────────────────────────────────────
-   Light mode — only tokens that meaningfully differ from
-   the dark default are overridden. The hardcoded palettes of
-   .btn-cream and .btn-dark-secondary keep their identity in
-   both themes.
+   Approved Light palette. The root class is generated by
+   @nuxtjs/color-mode; no data-attribute activation is used.
    ──────────────────────────────────────────────────────── */
-:root[data-theme='light'] {
-  --color-background: oklch(0.99 0.002 286);
-  --color-surface: oklch(0.97 0.003 286);
-  --color-surface-hover: oklch(0.94 0.005 286);
-  --color-overlay: oklch(0.92 0.005 286);
-  --color-sunken: oklch(0.96 0.003 286);
+.light {
+  color-scheme: light;
+  --color-background: #EEF1F4;
+  --color-surface: #F4F5F7;
+  --color-surface-hover: #F1F3F5;
+  --color-overlay: #F8F9FA;
+  --color-sunken: #ECEFF2;
 
-  --color-foreground: oklch(0.20 0.005 286);
-  --color-foreground-muted: oklch(0.46 0.010 286);
-  --color-foreground-subtle: oklch(0.62 0.010 286);
+  --color-foreground: #111827;
+  --color-foreground-muted: #1F2937;
+  --color-foreground-subtle: #374151;
+  --color-foreground-disabled: #8B96A2;
+  --color-on-accent: #FFFFFF;
+  --color-on-secondary: #111827;
+  --color-link: var(--color-link-focus);
+  --color-link-hover: color-mix(in oklch, var(--color-link-focus) 82%, var(--color-foreground) 18%);
+  --color-link-focus: #60a5fa;
 
-  --color-border: oklch(0.86 0.005 286);
-  --color-border-subtle: oklch(0.86 0.005 286 / 60%);
-  --color-input-bg: var(--color-sunken);
-  --color-input-border: oklch(0.84 0.006 286);
-  --color-input-focus: var(--color-accent);
+  --color-accent: #BE123C;
+  --color-accent-hover: #9F1239;
+  --color-accent-active: #881337;
+  --color-accent-muted: #FCE7EF;
+  --color-accent-soft: rgb(190 18 60 / 0.12);
 
-  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.05),
-                 0 1px 3px 0 rgb(0 0 0 / 0.04);
-  --shadow-card-hover: 0 4px 16px -4px rgb(0 0 0 / 0.10),
-                       0 1px 2px 0 rgb(0 0 0 / 0.05);
-  --shadow-cta: 0 1px 2px 0 rgb(0 0 0 / 0.06),
-                0 4px 12px -2px rgb(225 29 72 / 0.20);
+  --color-secondary: #E7E9ED;
+  --color-secondary-hover: #DCE1E7;
+  --color-secondary-active: #D1D7DE;
+  --color-secondary-foreground: #111827;
+  --color-secondary-border: #DEE3E8;
+  --color-secondary-border-hover: #DCE1E7;
+  --color-auth-primary: var(--color-link-focus);
+  --color-auth-primary-hover: color-mix(in oklch, var(--color-link-focus) 88%, var(--color-foreground) 12%);
+  --color-auth-primary-active: color-mix(in oklch, var(--color-link-focus) 76%, var(--color-foreground) 24%);
+  --color-auth-primary-foreground: #FFFFFF;
+  --color-auth-primary-focus-offset: var(--color-background);
+  --color-auth-primary-focus: var(--color-link-focus);
+
+  --color-border: #DEE3E8;
+  --color-border-subtle: #DEE3E8;
+  --color-border-input: #C5CDD6;
+  --color-card-ring: #CBD3DC;
+  --color-border-focus: var(--color-link-focus);
+  --color-input-bg: #ECEFF2;
+  --color-input-border: #C5CDD6;
+  --color-input-focus: var(--color-link-focus);
+  --color-input-hover: color-mix(in oklch, #C5CDD6 72%, #BE123C 28%);
+
+  --color-success: #15803D;
+  --color-success-foreground: #15803D;
+  --color-success-soft: #DCFCE7;
+  --color-warning: #A16207;
+  --color-warning-foreground: #92400E;
+  --color-warning-soft: #FEF3C7;
+  --color-error: #B42318;
+  --color-error-foreground: #B42318;
+  --color-error-soft: #FEE4E2;
+  --color-error-border: #B42318;
+  --color-focus: var(--color-link-focus);
+  --color-backdrop: rgb(15 23 42 / 0.46);
+  --color-navigation-surface: var(--color-surface);
+  --color-navigation-border: var(--color-border-subtle);
+  --color-navigation-hover: var(--color-surface-hover);
+  --color-navigation-hover-foreground: var(--color-foreground);
+  --color-session-header: #E9EDF2;
+  --color-session-divider: #D9DEE4;
+  --color-dashboard-card: #F5F6F8;
+  --color-dashboard-card-border: #C5CED8;
+  --color-dashboard-card-header: #E2E7EC;
+  --color-dashboard-card-divider: #D1D9E1;
+  --color-dashboard-card-text: #0F172A;
+  --color-dashboard-card-secondary: #334155;
+  --color-dashboard-card-muted: #475569;
+  --color-dashboard-email: #E7E9ED;
+  --color-dashboard-email-border: #D5DBE2;
+  --color-dashboard-email-text: #1F2937;
+  --color-qr-frame: var(--color-sunken);
+  --color-modal-surface: var(--color-overlay);
+  --color-profile-active: var(--color-foreground);
+
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.06);
+  --shadow-card-hover: 0 4px 12px rgb(15 23 42 / 0.04),
+                       0 1px 2px rgb(15 23 42 / 0.06);
+  --shadow-elevated: var(--shadow-card-hover);
+  --shadow-cta: 0 1px 2px rgb(15 23 42 / 0.10),
+                0 4px 12px color-mix(in srgb, var(--color-link-focus) 18%, transparent);
+}
+
+/* The application token family is also the Nuxt UI semantic contract.
+   These are intentionally after @nuxt/ui's generated theme defaults. */
+.light {
+  --ui-bg: var(--color-background);
+  --ui-bg-muted: var(--color-sunken);
+  --ui-bg-elevated: var(--color-surface);
+  --ui-bg-accented: var(--color-surface-hover);
+  --ui-bg-inverted: var(--color-foreground);
+  --ui-text: var(--color-foreground);
+  --ui-text-muted: var(--color-foreground-muted);
+  --ui-text-dimmed: var(--color-foreground-subtle);
+  --ui-text-toned: var(--color-foreground-subtle);
+  --ui-text-highlighted: var(--color-foreground);
+  --ui-text-inverted: var(--color-on-accent);
+  --ui-border: var(--color-border);
+  --ui-border-muted: var(--color-border-subtle);
+  --ui-border-accented: var(--color-border-input);
+  --ui-border-inverted: var(--color-foreground);
+  --ui-primary: var(--color-link-focus) !important;
+  --ui-success: var(--color-success-foreground) !important;
+  --ui-warning: var(--color-warning-foreground) !important;
+  --ui-error: var(--color-error-foreground) !important;
+}
+
+/* Administrative theme overrides remain isolated to the SSR-marked shell */
+body[data-admin-theme='dark'],
+html.dark body[data-admin-theme=''] {
+  color-scheme: dark;
+  --color-background: #000000;
+  --color-surface: #000000;
+  --color-surface-hover: #000000;
+  --color-overlay: #000000;
+  --color-sunken: #000000;
+  --color-foreground: #F5F5F5;
+  --color-foreground-muted: #ABABAB;
+  --color-foreground-subtle: #909090;
+  --color-foreground-disabled: #BDBDBD;
+  --color-border: #292929;
+  --color-border-subtle: #292929;
+  --color-border-input: #666666;
+  --color-border-focus: #FFFFFF;
+  --color-input-bg: #000000;
+  --color-input-border: #666666;
+  --color-input-focus: #FFFFFF;
+  --color-focus: #FFFFFF;
+  --color-secondary: #000000;
+  --color-secondary-hover: #000000;
+  --color-secondary-active: #000000;
+  --color-secondary-foreground: #E8E8E8;
+  --color-secondary-border: #666666;
+  --color-secondary-border-hover: #AAAAAA;
+  --color-admin-secondary-border-active: #EEEEEE;
+  --color-navigation-surface: #000000;
+  --color-navigation-border: #292929;
+  --color-navigation-hover: #000000;
+  --color-navigation-hover-foreground: #F5F5F5;
+  --color-modal-surface: #000000;
+  --ui-bg: #000000;
+  --ui-bg-muted: #000000;
+  --ui-bg-elevated: #000000;
+  --ui-bg-accented: #000000;
+  --ui-bg-inverted: #F5F5F5;
+  --ui-text: #F5F5F5;
+  --ui-text-muted: #ABABAB;
+  --ui-text-dimmed: #909090;
+  --ui-text-toned: #909090;
+  --ui-text-highlighted: #F5F5F5;
+  --ui-text-inverted: #000000;
+  --ui-border: #292929;
+  --ui-border-muted: #292929;
+  --ui-border-accented: #666666;
+  --ui-border-inverted: #F5F5F5;
+  --ui-primary: #EFEFEF;
+  --color-admin-primary-hover: #E5E5E5;
+  --color-admin-primary-active: #DADADA;
+  --color-admin-primary-disabled: #343434;
+  --color-admin-disabled-border: #555555;
+}
+
+body[data-admin-theme='light'],
+html:not(.dark) body[data-admin-theme=''] {
+  color-scheme: light;
+  --color-background: #E8E8E8;
+  --color-surface: #EFEFEF;
+  --color-surface-hover: #E8E8E8;
+  --color-overlay: #EFEFEF;
+  --color-sunken: #E8E8E8;
+  --color-foreground: #252525;
+  --color-foreground-muted: #575757;
+  --color-foreground-subtle: #666666;
+  --color-foreground-disabled: #686868;
+  --color-border: #CCCCCC;
+  --color-border-subtle: #CCCCCC;
+  --color-border-input: #818181;
+  --color-border-focus: #3B3B3B;
+  --color-input-bg: #E8E8E8;
+  --color-input-border: #818181;
+  --color-input-focus: #3B3B3B;
+  --color-focus: #3B3B3B;
+  --color-secondary: transparent;
+  --color-secondary-hover: #DFDFDF;
+  --color-secondary-active: #D7D7D7;
+  --color-secondary-foreground: #252525;
+  --color-secondary-border: #818181;
+  --color-secondary-border-hover: #565656;
+  --color-admin-secondary-border-active: #252525;
+  --color-navigation-surface: #E4E4E4;
+  --color-navigation-border: #CCCCCC;
+  --color-navigation-hover: #DFDFDF;
+  --color-navigation-hover-foreground: #252525;
+  --color-modal-surface: #EFEFEF;
+  --ui-bg: #E8E8E8;
+  --ui-bg-muted: #E8E8E8;
+  --ui-bg-elevated: #EFEFEF;
+  --ui-bg-accented: #E8E8E8;
+  --ui-bg-inverted: #252525;
+  --ui-text: #252525;
+  --ui-text-muted: #575757;
+  --ui-text-dimmed: #666666;
+  --ui-text-toned: #666666;
+  --ui-text-highlighted: #252525;
+  --ui-text-inverted: #EFEFEF;
+  --ui-border: #CCCCCC;
+  --ui-border-muted: #CCCCCC;
+  --ui-border-accented: #818181;
+  --ui-border-inverted: #252525;
+  --ui-primary: #242424;
+  --color-success: #166534;
+  --color-admin-primary-hover: #323232;
+  --color-admin-primary-active: #404040;
+  --color-admin-primary-disabled: #D5D5D5;
+  --color-admin-disabled-border: #BDBDBD;
+}
+
+body[data-admin-theme] {
+  --color-link-focus: var(--color-focus);
+  --color-backdrop: rgb(0 0 0 / 0.46);
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+}
+
+body[data-admin-theme] .app-dashboard.is-administrative .nav-sidebar,
+body[data-admin-theme] .mobile-nav-drawer,
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='header'],
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='body'],
+body[data-admin-theme] .mobile-nav-drawer > [data-slot='footer'] {
+  background-color: var(--color-navigation-surface);
+  color: var(--color-foreground);
+  border-color: var(--color-navigation-border);
+}
+
+body[data-admin-theme] .nav-sidebar a:hover,
+body[data-admin-theme] .mobile-nav-drawer a:hover,
+body[data-admin-theme] .nav-sidebar a[aria-current='page'],
+body[data-admin-theme] .mobile-nav-drawer a[aria-current='page'] {
+  background-color: var(--color-navigation-hover);
+  color: var(--color-navigation-hover-foreground);
+}
+
+body[data-admin-theme] .mobile-nav-overlay {
+  background-color: var(--color-backdrop);
+  backdrop-filter: none;
+}
+
+body[data-admin-theme] .nav-menu {
+  --color-accent: var(--color-focus);
+}
+
+body[data-admin-theme] .nav-menu a[aria-current='page'] {
+  outline: 1px solid var(--color-border-input);
+  outline-offset: -1px;
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:hover {
+  background-color: var(--color-admin-primary-hover);
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:active {
+  background-color: var(--color-admin-primary-active);
+}
+
+body[data-admin-theme] :is(button, a).bg-primary.text-inverted:is(:disabled, [aria-disabled='true']) {
+  opacity: 1;
+  color: var(--color-foreground-disabled);
+  background-color: var(--color-admin-primary-disabled);
+  box-shadow: inset 0 0 0 1px var(--color-admin-disabled-border);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default {
+  color: var(--color-secondary-foreground);
+  background-color: var(--color-secondary);
+  --tw-ring-color: var(--color-secondary-border);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default:hover {
+  background-color: var(--color-secondary-hover);
+  --tw-ring-color: var(--color-secondary-border-hover);
+}
+
+body[data-admin-theme] :is(button, a).ring-accented.bg-default.text-default:active {
+  background-color: var(--color-secondary-active);
+  --tw-ring-color: var(--color-admin-secondary-border-active);
+}
+
+body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel)
+  :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body[data-admin-theme] :is(.mobile-nav-drawer, .mobile-nav-overlay, .admin-event-panel, .admin-event-overlay) {
+    animation-duration: 0.01ms;
+    transition-duration: 0.01ms;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) .animate-spin {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  body[data-admin-theme] .nav-menu a[aria-current='page'] {
+    outline-color: LinkText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel)
+    :is(button, a, input, select, textarea, [tabindex='0']):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  body[data-admin-theme] :is(button, a):is(.ring-accented, .bg-primary) {
+    border: 1px solid ButtonText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) button .iconify {
+    forced-color-adjust: none;
+    color: ButtonText;
+  }
+
+  body[data-admin-theme] :is(.app-dashboard, .mobile-nav-drawer, .admin-event-panel) button:disabled .iconify {
+    color: GrayText;
+  }
 }

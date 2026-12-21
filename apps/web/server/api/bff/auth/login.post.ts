@@ -1,8 +1,10 @@
 import { getRequestHeader } from 'h3'
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { createBffSession, setChallengeCookie } from '~/server/utils/authserver'
+import { finalizeBffSession } from '~/server/utils/bff-session-finalization'
+import { setChallengeCookie } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
 import { isAuthServerLoginResponse } from '~/server/utils/auth-validators'
+import { normalizeAuthUser } from '~/utils/auth-identity'
 
 interface LoginRequest {
   email: string
@@ -57,14 +59,17 @@ export default defineEventHandler(async (event) => {
     // Normal login: create the sealed Auth.js session and return only safe
     // profile fields. Tokens remain server-side inside the encrypted cookie.
     if (response.tokens) {
-      const user = response.user
+      const user = normalizeAuthUser(response.user)
       const tokens = {
         accessToken: response.tokens.access_token,
         refreshToken: response.tokens.refresh_token,
       }
-      await createBffSession(event, user, tokens)
+      await finalizeBffSession(event, user, tokens, {
+        operation: 'login',
+        compensation: 'fresh-session',
+      })
       return {
-        user: { id: user.id, email: user.email, name: user.name },
+        user,
         authenticated: true,
       }
     }

@@ -1,7 +1,7 @@
-import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
-import { clearBffSession, createBffSession, requireSession, type AuthSession } from '~/server/utils/authserver'
+import { AuthErrorCode } from '~/server/utils/auth-client'
+import { clearBffSession, requireSession, type AuthSession } from '~/server/utils/authserver'
 import { BffErrorCode, getH3ErrorMessage, mapAuthErrorToBff, requireOrigin, sendBffError } from '~/server/utils/errors'
-import { isTokenResponse } from '~/server/utils/auth-validators'
+import { refreshSessionAndFinalize } from '~/server/utils/withTokenRefresh'
 
 export default defineEventHandler(async (event) => {
   requireOrigin(event)
@@ -14,18 +14,7 @@ export default defineEventHandler(async (event) => {
   }
 
   try {
-    const response = await callAuthServer(event, '/auth/refresh', {
-      validate: isTokenResponse,
-      method: 'POST',
-      body: { refresh_token: session.refreshToken },
-    })
-
-    const tokens = {
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token,
-    }
-
-    await createBffSession(event, { id: session.id, email: session.email, name: session.name }, tokens)
+    await refreshSessionAndFinalize(event, session)
     return { status: 'ok' }
   } catch (err) {
     const statusMessage = getH3ErrorMessage(err)

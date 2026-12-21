@@ -3,10 +3,340 @@
     "title": "Navigation",
     "description": "Main authenticated navigation"
   },
+  "admin": {
+    "title": "Administration",
+    "operationStatus": {
+      "title": "Administrative operation status",
+      "retry": "Check status",
+      "checkEmailDispatch": "Check email dispatch",
+      "resolve": "Resolve if expired",
+      "previous": "Previous",
+      "next": "Next",
+      "page": "Page {current} of {total}",
+      "history": "Earlier administrative operations",
+      "historyEmpty": "No operations were found for this session.",
+      "outcomes": {
+        "checking": "Checking status…",
+        "submitting": "Submitting…",
+        "pending": "Pending",
+        "committed": "Committed",
+        "not_executed": "Confirmed not executed",
+        "unknown": "Outcome unknown",
+        "unavailable": "Status unavailable"
+      },
+      "dispatch": {
+        "pending": "Email dispatch pending.",
+        "submitted": "Email submitted to the delivery provider. Inbox delivery is not confirmed.",
+        "failed": "Email dispatch failed.",
+        "dispatch_unknown": "Email dispatch outcome unknown.",
+        "cancelled": "Email dispatch cancelled."
+      }
+    },
+    "confirmAccess": {
+      "title": "Confirm administrative action",
+      "description": "Confirm {action} for this account using your local password and authenticator code.",
+      "descriptionFallback": "Confirm this administrative action using your local password and authenticator code.",
+      "summary": "Administrative action review",
+      "target": "Account",
+      "currentRole": "Current role",
+      "accountStatus": "Account status",
+      "statusTransition": "Account status change",
+      "emailVerification": "Email verification",
+      "roleTransition": "Role change",
+      "selectedSession": "Selected session",
+      "sessionId": "Session ID {id}",
+      "password": "Local password",
+      "totp": "Authenticator code",
+      "cancel": "Cancel",
+      "confirm": "Confirm action",
+      "done": "Close",
+      "errorTitle": "Action could not be confirmed",
+      "actions": {
+        "roleChange": "Change assigned role",
+        "suspend": "Suspend account",
+        "disable": "Disable account",
+        "reactivate": "Reactivate account",
+        "revokeSession": "Revoke selected session",
+        "passwordRecoveryEmail": "Send password recovery email",
+        "verificationEmail": "Resend email verification"
+      },
+      "consequences": {
+        "roleChange": "The account role will change to the selected role.",
+        "suspend": "The account will be suspended and its active access will be restricted.",
+        "disable": "The account will be disabled and its active sessions will be invalidated.",
+        "reactivate": "The account will become active. Revoked or expired sessions will not be restored.",
+        "revokeSession": "The selected session and its refresh family will be revoked.",
+        "passwordRecoveryEmail": "A password recovery email will be accepted for delivery. Inbox delivery is not guaranteed.",
+        "verificationEmail": "An email verification message will be accepted for delivery. Inbox delivery is not guaranteed."
+      },
+      "errors": {
+        "factors": "The password or authenticator code could not be verified.",
+        "assurance": "Your administrative confirmation is no longer current. Review your access before continuing.",
+        "stale": "The account changed. Review its current details before confirming again.",
+        "ineligible": "This account is not eligible for the requested action. Review its current details.",
+        "throttled": "Too many confirmation attempts were made. Wait before trying again.",
+        "expired": "The confirmation expired. Review the action and confirm again to request a fresh confirmation.",
+        "denied": "You are not currently permitted to perform this action.",
+        "unavailable": "The action could not be completed or confirmed. Check its status before making another change.",
+        "conflict": "This action conflicts with an existing administrative operation. Check its status before confirming again."
+      },
+      "status": {
+        "preparing": "Preparing the confirmation…",
+        "submittingEffect": "Submitting the action. You can close this dialog and return to the operation status later.",
+        "title": "Action status",
+        "committed": "The server confirmed that the action completed.",
+        "unknownTitle": "The action outcome is uncertain",
+        "unknown": "The result could not be confirmed. Do not submit this action again. Check the original operation status.",
+        "dispatch": {
+          "pending": "The email request was accepted and is awaiting dispatch. Inbox delivery is not confirmed.",
+          "submitted": "The email was submitted to the delivery provider. Inbox delivery is not confirmed.",
+          "failed": "The email request was recorded, but dispatch failed.",
+          "dispatch_unknown": "The email dispatch outcome could not be confirmed.",
+          "cancelled": "The email dispatch was cancelled."
+        }
+      }
+    },
+    "navigation": {
+      "users": "Users",
+      "audit": "Audit log",
+      "open": "Open navigation menu",
+      "close": "Close navigation menu",
+      "toggle": "Toggle navigation"
+    },
+    "users": {
+      "title": "Users",
+      "description": "Review user accounts, assigned roles, and account status.",
+      "loading": "Loading users…",
+      "error": "Users could not be loaded. Try again.",
+      "search": {
+        "label": "Search by email",
+        "placeholder": "Full or partial email",
+        "invalid": "Enter a valid email search of up to 254 characters."
+      },
+      "actions": {
+        "search": "Search",
+        "clearSearch": "Clear search",
+        "refresh": "Refresh"
+      },
+      "columns": {
+        "email": "Email",
+        "role": "Assigned role",
+        "status": "Account status",
+        "emailVerification": "Email verification"
+      },
+      "roles": {
+        "user": "User",
+        "support": "Support",
+        "admin": "Administrator"
+      },
+      "statuses": {
+        "active": "Active",
+        "pending_verification": "Pending verification",
+        "disabled": "Disabled",
+        "locked": "Locked",
+        "suspended": "Suspended"
+      },
+      "verification": {
+        "verified": "Verified",
+        "unverified": "Not verified"
+      },
+      "empty": {
+        "title": "No users yet",
+        "description": "User accounts will appear here when they are available."
+      },
+      "noResults": {
+        "title": "No users found",
+        "description": "Try another email address or clear the search."
+      },
+      "table": {
+        "caption": "User accounts"
+      },
+      "pagination": {
+        "label": "User list pages",
+        "summary": "Showing {start}–{end} of {total} users",
+        "previous": "Previous",
+        "next": "Next"
+      },
+      "detail": {
+        "breadcrumbLabel": "Breadcrumb",
+        "title": "User account",
+        "description": "Review the account details available to your administrative role.",
+        "accountSection": "User account details",
+        "roleActions": "Role administration",
+        "accountActions": "Account state actions",
+        "emailActions": "Email actions",
+        "roleSelectLabel": "New assigned role",
+        "roleSelectPlaceholder": "Choose a role",
+        "changeRole": "Review role change",
+        "roleReviewAgain": "The account changed or the action could not proceed. Review the current role and choose the action again.",
+        "suspendAccount": "Review suspension",
+        "disableAccount": "Review account disabling",
+        "reactivateAccount": "Review reactivation",
+        "sendPasswordRecovery": "Send password recovery email",
+        "resendEmailVerification": "Resend email verification",
+        "accountActionReviewAgain": "The account changed or the action could not proceed. Review the current account status and choose the action again.",
+        "revalidationRetry": "Administrative access or account details are not ready for confirmation. Wait for them to finish loading, then review the account and choose the action again. If you already confirmed an action, check its status before trying again.",
+        "loading": "Loading account details…",
+        "error": "Account details could not be loaded. Try again.",
+        "unavailable": "This account is unavailable."
+      },
+      "sessions": {
+        "title": "Sessions",
+        "description": "Session dates and times are shown in UTC.",
+        "loading": "Loading sessions…",
+        "error": "Sessions could not be loaded. Try again.",
+        "empty": "No sessions are available for this account.",
+        "neverSeen": "Not recorded",
+        "tableCaption": "User sessions",
+        "columns": {
+          "device": "Device",
+          "state": "State",
+          "created": "Created",
+          "lastSeen": "Last seen",
+          "expires": "Expires"
+        },
+        "devices": {
+          "desktop": "Desktop",
+          "mobile": "Mobile",
+          "tablet": "Tablet",
+          "unknown": "Unknown device"
+        },
+        "states": {
+          "active": "Active",
+          "revoked": "Revoked"
+        },
+        "pagination": {
+          "label": "User session pages",
+          "summary": "Page {page}",
+          "previous": "Previous",
+          "next": "Next"
+        },
+        "management": {
+          "title": "Manage sessions",
+          "description": "Review active sessions and revoke one selected session.",
+          "refresh": "Refresh manageable sessions",
+          "loading": "Loading manageable sessions…",
+          "error": "Manageable sessions could not be loaded. Try again.",
+          "empty": "No active manageable sessions are available.",
+          "tableCaption": "Manageable user sessions",
+          "actions": "Actions",
+          "revoke": "Revoke session",
+          "sessionLabel": "{device} session created {created}"
+        }
+      }
+    },
+    "audit": {
+      "title": "Audit log",
+      "description": "Review administrative events and their recorded outcomes.",
+      "refresh": "Refresh audit log",
+      "events": "Administrative audit events",
+      "loading": "Loading audit events…",
+      "error": "Audit events could not be loaded. Try again.",
+      "empty": {
+        "title": "No audit events found",
+        "description": "There are no events for this page and filter."
+      },
+      "filter": {
+        "label": "Filter by target user ID",
+        "placeholder": "Enter a user ID",
+        "invalid": "Enter a valid non-empty user ID.",
+        "apply": "Apply filter",
+        "clear": "Clear filter"
+      },
+      "columns": {
+        "date": "Date and time (UTC)",
+        "actor": "Actor",
+        "actorKind": "Actor type",
+        "actorEmail": "Current actor email",
+        "actorDisplayName": "Current actor display name",
+        "actorRole": "Actor role at event",
+        "actorId": "Actor ID",
+        "action": "Action",
+        "target": "Target",
+        "targetEmail": "Current target email",
+        "targetDisplayName": "Current target display name",
+        "targetId": "Target ID",
+        "outcome": "Outcome",
+        "reason": "Reason",
+        "beforeRole": "Previous role",
+        "afterRole": "New role",
+        "beforeStatus": "Previous status",
+        "afterStatus": "New status",
+        "eventId": "Event ID"
+      },
+      "actions": {
+        "owner_provisioned": "Owner provisioned",
+        "role_changed": "Role changed",
+        "user_suspended": "Account suspended",
+        "user_disabled": "Account disabled",
+        "user_reactivated": "Account reactivated",
+        "sessions_revoked": "Sessions revoked",
+        "administrative_recovery_dispatched": "Password recovery requested",
+        "email_verification_dispatched": "Email verification requested",
+        "password_recovery_requested": "Password recovery requested",
+        "email_verification_requested": "Email verification requested"
+      },
+      "reasons": {
+        "owner_provisioning": "Owner provisioning",
+        "role_assignment": "Role assignment",
+        "status_change": "Account status change",
+        "session_revocation": "Session revocation",
+        "recovery_dispatch": "Password recovery dispatch",
+        "verification_dispatch": "Email verification dispatch",
+        "unauthorized": "Unauthorized",
+        "invalid_target": "Invalid target",
+        "invalid_state": "Invalid state",
+        "protected_owner": "Protected owner"
+      },
+      "roles": {
+        "user": "User",
+        "support": "Support",
+        "admin": "Administrator",
+        "owner": "Owner"
+      },
+      "outcomes": {
+        "success": "Success",
+        "denied": "Denied"
+      },
+      "actorKinds": {
+        "user": "User",
+        "private_provisioner": "Private provisioner"
+      },
+      "privateProvisioner": "Private provisioner",
+      "notRecorded": "Not recorded",
+      "identityUnavailable": "Identity unavailable",
+      "viewDetails": "Details",
+      "viewDetailsFor": "View details for {action}",
+      "detail": {
+        "title": "Audit event details",
+        "description": "Recorded event data and current account identities.",
+        "close": "Close event details"
+      },
+      "pagination": {
+        "label": "Audit log pages",
+        "summary": "Page {page}",
+        "previous": "Previous",
+        "next": "Next"
+      }
+    }
+  },
   "common": {
     "retry": "Retry"
   },
   "settings": {
+    "fullName": {
+      "label": "Full name",
+      "edit": "Edit name",
+      "actions": {
+        "cancel": "Cancel",
+        "save": "Save"
+      },
+      "empty": "Not provided",
+      "invalid": "Enter a valid name.",
+      "updated": "Name updated",
+      "saveError": "Could not save your name. Please try again.",
+      "loadError": "Could not load your name. Please try again."
+    },
     "displayName": {
       "label": "Display name",
       "placeholder": "Your display name",
@@ -132,6 +462,8 @@
       "backToLogin": "Back to sign in",
       "getStarted": "Get started",
       "title": "Create your account",
+      "firstName": "First Name",
+      "lastName": "Last Name",
       "name": "Name",
       "namePlaceholder": "Your name",
       "signUpWithGoogle": "Sign up with Google",
@@ -219,8 +551,9 @@
     },
     "emailVerification": {
       "eyebrow": "Email verification",
-      "title": "Check your email",
+      "title": "Verify your email",
       "description": "Enter the 8-character verification code sent to your email.",
+      "codeSentTo": "We've emailed a one-time security code to",
       "checkingAuthentication": "Checking authentication…",
       "codeLabel": "Verification code",
       "codePlaceholder": "00000000",
@@ -228,7 +561,10 @@
       "actions": {
         "verify": "Verify",
         "verifying": "Verifying…",
+        "confirmEmail": "Confirm email",
+        "confirming": "Confirming…",
         "backToLogin": "Back to login",
+        "goBack": "Go back",
         "resendCode": "Resend code",
         "resendingCode": "Resending code",
         "resendCodeIn": "Resend code in {time}",
@@ -314,6 +650,40 @@
           "password": "Password",
           "passwordPlaceholder": "Your account password"
         },
+        "reauth": {
+          "title": "Confirm your identity",
+          "factorTitle": "Authentication code",
+          "passwordDescription": "Enter your password to continue.",
+          "factorDescription": "Verify your identity to complete this sensitive action.",
+          "continue": "Continue",
+          "passwordErrorTitle": "Password verification failed",
+          "startErrorTitle": "Could not start verification",
+          "factorErrorTitle": "Factor verification failed",
+          "invalidPassword": "Incorrect password. Please try again.",
+          "invalidFactor": "Invalid authenticator or recovery code. Please try again.",
+          "startFailed": "Could not start identity verification. Please try again.",
+          "rateLimited": "Too many attempts. Please try again later."
+        },
+        "confirmAccess": {
+          "title": "Confirm access",
+          "identityTitle": "Confirm your identity",
+          "description": "Enter your password to continue.",
+          "googleDescription": "Select the Google account linked to Atlas to continue managing Two-Factor Authentication.",
+          "passwordLabel": "Password",
+          "passwordPlaceholder": "Your account password",
+          "cancel": "Cancel",
+          "continue": "Continue",
+          "errorTitle": "Access confirmation failed",
+          "invalidPassword": "Incorrect password. Please try again.",
+          "passwordRequired": "A local password is required to confirm access.",
+          "continueWithGoogle": "Continue with Google",
+          "providerRequired": "Confirm the Google account linked to Atlas to continue.",
+          "providerFailed": "Google account confirmation could not be completed. Please try again.",
+          "identityMismatch": "The selected Google account does not match this Atlas account.",
+          "transactionExpired": "This identity confirmation expired. Please try again.",
+          "startFailed": "Could not start access confirmation. Please try again.",
+          "rateLimited": "Too many attempts. Please try again later."
+        },
         "actions": {
           "copy": "Copy",
           "verify": "Verify",
@@ -348,10 +718,11 @@
           "sessionExpired": "Your session has expired. Please sign in again.",
           "sessionRevoked": "Your session was revoked. Please sign in again.",
           "validation": "Please check the entered values.",
+          "visitRequired": "Your Two-Factor management visit has ended. Confirm access again to continue.",
           "serviceUnavailable": "The service is unavailable. Please try again later.",
-        "network": "Network error. Please check your connection and try again.",
-        "connectionError": "Unable to verify your session. Please try again.",
-        "generic": "Something went wrong. Please try again later."
+          "network": "Network error. Please check your connection and try again.",
+          "connectionError": "Unable to verify your session. Please try again.",
+          "generic": "Something went wrong. Please try again later."
         },
         "toasts": {
           "enabled": "Two-factor authentication enabled",
@@ -378,6 +749,9 @@
     "sessions": {
       "logoutOthers": "Logout all other sessions",
       "revokeFailed": "Revoke failed",
+      "logoutOthersFailed": "Could not log out other sessions",
+      "refreshFailed": "Could not refresh sessions",
+      "retry": "Retry",
       "loadError": {
         "title": "Could not load sessions",
         "description": "We were unable to fetch your active sessions. Please try again later."
@@ -437,6 +811,7 @@
         "useBackupCode": "Use a backup code",
         "useAuthenticatorCode": "Use an authenticator code instead",
         "cancel": "Cancel",
+        "update": "Update",
         "save": "Save"
       },
       "errors": {
@@ -448,7 +823,8 @@
         "mismatch": "Passwords do not match.",
         "authenticationCode": "Enter a 6-digit authentication code.",
         "backupCode": "Enter a 10-character backup code.",
-        "changeFailed": "Could not change password. Please try again.",
+        "sameAsCurrent": "New password must be different from your current password.",
+        "changeFailed": "Could not change password",
         "unauthorized": "You are not authorized. Please sign in again.",
         "sessionExpired": "Your session has expired. Please sign in again.",
         "sessionRevoked": "Your session was revoked. Please sign in again.",

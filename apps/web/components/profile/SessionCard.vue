@@ -16,6 +16,7 @@ interface SessionMeta {
 const props = defineProps<{
   readonly meta: SessionMeta
   readonly revoking: boolean
+  readonly actionsDisabled: boolean
 }>()
 
 const emit = defineEmits<{
@@ -37,9 +38,9 @@ const displayBrowser = computed(() =>
 )
 
 const sessionCardUi = {
-  root: '!bg-surface !border !border-border-subtle !rounded-[var(--radius-card)]',
-  header: 'px-4 py-2 sm:px-5 !bg-black',
-  body: 'px-4 py-2.5 sm:px-5',
+  root: '!bg-surface !border-0 !ring-1 !ring-card !rounded-[var(--radius-card)] !divide-y-0',
+  header: 'px-4 py-2 sm:px-5 !bg-[var(--color-session-header)] !border-b !border-[var(--color-session-divider)]',
+  body: 'px-4 py-2.5 sm:px-5 !bg-surface',
   footer: 'px-4 py-2 sm:px-5 !border-t-0',
 }
 </script>
@@ -47,7 +48,7 @@ const sessionCardUi = {
 <template>
   <UCard
     :ui="sessionCardUi"
-    class="!shadow-none !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+    class="!shadow-none !w-full sm:!w-[48rem] !max-w-full !mx-auto"
   >
     <template #header>
       <div class="flex items-center justify-between gap-3">
@@ -67,6 +68,18 @@ const sessionCardUi = {
           :label="t('profile.sessions.currentSession')"
           class="shrink-0 !bg-foreground !text-background !ring-1 !ring-foreground/20 !px-2.5 !py-1 font-semibold"
         />
+        <UButton
+          v-else
+          color="error"
+          variant="outline"
+          size="sm"
+          icon="i-lucide-trash-2"
+          :loading="revoking"
+          :disabled="revoking || actionsDisabled"
+          @click="emit('revoke', meta.session.id)"
+        >
+          {{ t('profile.sessions.revoke') }}
+        </UButton>
       </div>
     </template>
 
@@ -74,7 +87,7 @@ const sessionCardUi = {
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-globe" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.browser') }}: <span class="text-default">{{ displayBrowser }}</span>
+          {{ t('profile.sessions.browser') }}: <span class="text-default font-semibold">{{ displayBrowser }}</span>
           <span class="px-1.5 text-foreground-subtle">·</span>
           <span :title="meta.ipTitle">{{ t('profile.sessions.ipAddress') }}: {{ meta.ipDisplay }}</span>
         </span>
@@ -83,34 +96,19 @@ const sessionCardUi = {
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-clock" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.login') }}: <span class="text-default">{{ meta.loginAt }}</span>
+          {{ t('profile.sessions.login') }}: <span class="text-default font-semibold">{{ meta.loginAt }}</span>
           <span class="px-1.5 text-foreground-subtle">·</span>
-          <span>{{ t('profile.sessions.lastSeen') }}: <span class="text-default">{{ meta.lastSeen }}</span></span>
+          <span>{{ t('profile.sessions.lastSeen') }}: <span class="text-default font-semibold">{{ meta.lastSeen }}</span></span>
         </span>
       </div>
 
       <div class="flex items-start gap-3">
         <UIcon name="i-lucide-clock-alert" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
         <span class="text-sm text-muted leading-4.5">
-          {{ t('profile.sessions.expires') }}: <span class="text-default">{{ meta.expiresAt }}</span>
+          {{ t('profile.sessions.expires') }}: <span class="text-default font-semibold">{{ meta.expiresAt }}</span>
         </span>
       </div>
     </dl>
 
-    <template v-if="!meta.session.is_current" #footer>
-      <div class="flex justify-end">
-        <UButton
-          color="error"
-          variant="outline"
-          size="sm"
-          icon="i-lucide-trash-2"
-          :loading="revoking"
-          :disabled="revoking"
-          @click="emit('revoke', meta.session.id)"
-        >
-          {{ t('profile.sessions.revoke') }}
-        </UButton>
-      </div>
-    </template>
   </UCard>
 </template>

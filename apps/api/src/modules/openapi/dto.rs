@@ -48,9 +48,46 @@ pub struct LogoutOthersApiResponse {
     pub status: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct RegisterApiResponse {
     pub data: crate::modules::auth::dto::RegisterResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegistrationContinuationStatusApiResponse {
+    pub data: RegistrationContinuationStatusData,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegistrationContinuationAcceptedApiResponse {
+    pub data: RegistrationContinuationAcceptedData,
+    pub status: String,
+}
+
+#[derive(Debug, ToSchema)]
+pub struct RegistrationContinuationRequest {
+    /// Opaque continuation secret returned by `POST /auth/register`
+    pub continuation_secret: String,
+}
+
+#[derive(Debug, ToSchema)]
+pub struct RegistrationContinuationVerifyRequest {
+    /// Opaque continuation secret returned by `POST /auth/register`
+    pub continuation_secret: String,
+    /// Email verification code
+    pub code: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegistrationContinuationStatusData {
+    pub valid: bool,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegistrationContinuationAcceptedData {
+    #[schema(example = "accepted")]
     pub status: String,
 }
 
@@ -86,6 +123,18 @@ pub struct OAuthCapabilitiesApiResponse {
     pub status: String,
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveGoogleReauthStartApiResponse {
+    pub data: crate::modules::oauth::dto::SensitiveGoogleReauthStartResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveGoogleReauthCallbackApiResponse {
+    pub data: crate::modules::oauth::dto::SensitiveGoogleReauthCallbackResponse,
+    pub status: String,
+}
+
 // ---------------------------------------------------------------------------
 // 2FA module envelope wrappers
 // ---------------------------------------------------------------------------
@@ -109,8 +158,47 @@ pub struct TwoFactorConfirmApiResponse {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthStartApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthStartResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthPasswordApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthPasswordResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SensitiveReauthFinalizeApiResponse {
+    pub data: crate::modules::two_factor::dto::SensitiveReauthFinalizeResponse,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct TwoFactorChallengeVerifyApiResponse {
     pub data: crate::modules::auth::dto::LoginResponse,
+    pub status: String,
+}
+
+#[derive(Debug, ToSchema)]
+pub struct ChallengeStatusRequest {
+    /// Opaque challenge UUID
+    pub challenge_token: uuid::Uuid,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChallengeStatusData {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "type")]
+    pub r#type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChallengeStatusApiResponse {
+    pub data: ChallengeStatusData,
     pub status: String,
 }
 

@@ -44,7 +44,7 @@
  *                                           via `useAuth().refresh()`
  *                                           and redirect to `/login`
  *   - background result `{ authenticated: true }`
- *                                        → do nothing
+ *                                        → reload only when the account changed
  *   - background result `null` (network/upstream error)
  *                                        → do nothing (do NOT logout
  *                                           on transient errors)
@@ -74,20 +74,22 @@
  * `.client.ts` ensures this plugin only ships in the browser bundle.
  */
 
-import { clearAuthMe } from '~/composables/useAuthMe'
+import { useAuthSessionLoss } from '~/composables/useAuthSessionLoss'
+import { reloadForAccountChange } from '~/utils/reload-for-account-change'
 
 interface MeResponse {
-  user?: unknown
+  user?: { id?: unknown }
   authenticated?: boolean
 }
 
-type VerifyResult = { authenticated: true } | { authenticated: false }
+type VerifyResult = { actorAtRequest: string | undefined }
+  & ({ authenticated: true, actorId?: string } | { authenticated: false })
 
 // Module-level so it survives HMR and is shared across every
 // `beforeEach` invocation. Resets to `null` once the burst resolves.
 let inFlightVerify: Promise<VerifyResult | null> | null = null
 
-async function verifySession(): Promise<VerifyResult | null> {
+async function verifySession(actorAtRequest: string | undefined): Promise<VerifyResult | null> {
   if (inFlightVerify) return inFlightVerify
 
   inFlightVerify = (async () => {
@@ -95,9 +97,9 @@ async function verifySession(): Promise<VerifyResult | null> {
       const data = await $fetch<MeResponse>('/api/bff/auth/me', {
         credentials: 'same-origin',
       })
-      return data?.authenticated === false
-        ? { authenticated: false }
-        : { authenticated: true }
+      if (data?.authenticated === false) return { authenticated: false, actorAtRequest }
+      const actorId = typeof data?.user?.id === 'string' ? data.user.id : undefined
+      return { authenticated: true, actorId, actorAtRequest }
     }
     catch {
       return null
@@ -112,26 +114,22 @@ async function verifySession(): Promise<VerifyResult | null> {
   return inFlightVerify
 }
 
-export default defineNuxtPlugin(() => {
+export default defineNuxtPlugin((app) => {
   const router = useRouter()
-  const { refresh: refreshAuthState } = useAuth()
+  const { data: session } = useAuth()
+  const { handleSessionLoss } = useAuthSessionLoss()
+  let reloading = false
 
-  async function handleVerifyResult(result: VerifyResult | null): Promise<void> {
-    if (result === null) return
-    if (result.authenticated === true) return
-
-    // Session confirmed invalid — clear local state and redirect.
-    clearAuthMe()
-    try {
-      await refreshAuthState()
-    } catch {
-      // BFF has already cleared the cookie server-side.
-    }
-    try {
-      await navigateTo('/login')
-    } catch {
-      // A concurrent navigation may reject the navigateTo call.
-    }
+  function verifyCurrentAccount() {
+    void verifySession(session.value?.user?.id).then(async (result) => {
+      if (!result || reloading || session.value?.user?.id !== result.actorAtRequest) return
+      if (!result.authenticated) {
+        await handleSessionLoss()
+      } else if (result.actorAtRequest && result.actorId && result.actorId !== result.actorAtRequest) {
+        reloading = true
+        app.runWithContext(reloadForAccountChange)
+      }
+    }).catch(() => {})
   }
 
   router.beforeEach((to) => {
@@ -144,14 +142,7 @@ export default defineNuxtPlugin(() => {
     // (no `async`, no top-level `await`) tells Vue Router to resolve
     // the navigation immediately, so the sidebar's `ULink` active
     // class updates on click instead of after the BFF round-trip.
-    verifySession()
-      .then(handleVerifyResult)
-      .catch(() => {
-        // Defensive: `verifySession()` never throws (its internal
-        // try/catch returns `null` on any error), but guard against
-        // unexpected rejections so they never surface as unhandled
-        // promise rejections.
-      })
+    verifyCurrentAccount()
   })
 
   // ── Proactive 10‑minute refresh timer ─────────────────────────
@@ -177,7 +168,7 @@ export default defineNuxtPlugin(() => {
       const mwList = Array.isArray(mw) ? mw : [mw]
       if (!mwList.includes('auth')) return
 
-      verifySession().then(handleVerifyResult).catch(() => {})
+      verifyCurrentAccount()
     }, PROACTIVE_INTERVAL_MS)
   }
 

@@ -817,18 +817,18 @@ async function onConfirmReset() {
 }
 
 .auth-link {
-  color: #60a5fa;
+  color: var(--color-link);
 }
 
 .auth-link:hover {
-  color: #93c5fd;
+  color: var(--color-link-hover);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .auth-link:focus-visible {
   border-radius: 2px;
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
 </style>

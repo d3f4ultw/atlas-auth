@@ -1,0 +1,17 @@
+# Development-only API image. This is intentionally separate from
+# Containerfile.api, which remains a production release image.
+FROM docker.io/library/rust:1.97.1-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace/apps/api
+
+EXPOSE 3000
+
+CMD ["sh", "-c", "cargo run --bin api-db-migrate && cargo run --bin api"]

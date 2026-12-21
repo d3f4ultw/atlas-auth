@@ -1,8 +1,11 @@
 import { createError, type H3Event } from 'h3'
 import { AuthErrorCode, callAuthServer } from './auth-client'
-import { clearBffSession, createBffSession, type AuthSession } from './authserver'
+import { clearBffSession, type AuthJwtUser, type AuthSession } from './authserver'
+import { finalizeBffSession } from './bff-session-finalization'
 import { BffErrorCode, getH3ErrorMessage } from './errors'
-import { isTokenResponse } from './auth-validators'
+import { coordinateRefresh } from './refresh-coordinator'
+import { isUserObject } from './auth-validators'
+import { normalizeAuthUser } from '~/utils/auth-identity'
 
 /**
  * Wraps an AuthServer API call with automatic token-refresh-and-retry.
@@ -11,8 +14,8 @@ import { isTokenResponse } from './auth-validators'
  *   1. Attempt `operation(accessToken)`.
  *   2. If AuthServer returns `ACCESS_TOKEN_EXPIRED`:
  *      a. Call `POST /auth/refresh` with the stored refresh token.
- *      b. On refresh success → rewrite the sealed cookie via
- *         `createBffSession` and retry `operation(newAccessToken)`.
+ *      b. On refresh success → rewrite the sealed cookie via the shared
+ *         finalization helper and retry `operation(newAccessToken)`.
  *      c. On refresh failure with `REFRESH_TOKEN_EXPIRED`,
  *         `REFRESH_REUSE_DETECTED`, or `SESSION_REVOKED` → call
  *         `clearBffSession` and throw a 401 with
@@ -30,6 +33,7 @@ export async function withTokenRefresh<T>(
   event: H3Event,
   session: AuthSession,
   operation: (token: string) => Promise<T>,
+  options: TokenRefreshOptions = {},
 ): Promise<T> {
   try {
     return await operation(session.accessToken)
@@ -47,7 +51,8 @@ export async function withTokenRefresh<T>(
 
     // Access token expired — attempt a silent refresh.
     if (statusMessage === AuthErrorCode.ACCESS_TOKEN_EXPIRED) {
-      return refreshAndRetry(event, session, operation)
+      options.onRefresh?.()
+      return refreshAndRetry(event, session, operation, options.onTokensRefreshed)
     }
 
     // Other errors (network, server, validation) — rethrow without clearing.
@@ -55,30 +60,23 @@ export async function withTokenRefresh<T>(
   }
 }
 
+export interface TokenRefreshOptions {
+  readonly onRefresh?: () => void
+  readonly onTokensRefreshed?: (tokens: { accessToken: string; refreshToken: string }) => void
+}
+
 async function refreshAndRetry<T>(
   event: H3Event,
   session: AuthSession,
   operation: (token: string) => Promise<T>,
+  onTokensRefreshed?: TokenRefreshOptions['onTokensRefreshed'],
 ): Promise<T> {
   let refreshError: unknown
   try {
-    const response = await callAuthServer(event, '/auth/refresh', {
-      method: 'POST',
-      body: { refresh_token: session.refreshToken },
-      validate: isTokenResponse,
-    })
+    const tokens = await refreshSessionAndFinalize(event, session)
+    onTokensRefreshed?.(tokens)
 
-    const tokens = {
-      accessToken: response.access_token,
-      refreshToken: response.refresh_token,
-    }
-
-    await createBffSession(
-      event,
-      { id: session.id, email: session.email, name: session.name },
-      tokens,
-    )
-
+    // Existing callers own terminal errors from the retried request
     return operation(tokens.accessToken)
   } catch (err) {
     refreshError = err
@@ -86,7 +84,6 @@ async function refreshAndRetry<T>(
 
   // Refresh failed — classify the error to decide whether to clear the cookie.
   const statusMessage = getH3ErrorMessage(refreshError)
-
   if (
     statusMessage === AuthErrorCode.REFRESH_TOKEN_EXPIRED ||
     statusMessage === AuthErrorCode.REFRESH_REUSE_DETECTED ||
@@ -103,4 +100,52 @@ async function refreshAndRetry<T>(
   // original refresh error. The access token is still valid on the wire,
   // so clearing the cookie is unwarranted.
   throw refreshError
+}
+
+/**
+ * Rotates tokens and reconciles the sealed identity with authoritative
+ * `/auth/me` data. A transient identity lookup must not turn a successful
+ * rotation into a logout, so the old safe projection is retained while the
+ * new token pair is sealed. A confirmed id mismatch is session loss.
+ */
+export async function refreshSessionAndFinalize(
+  event: H3Event,
+  session: AuthSession,
+): Promise<{ accessToken: string; refreshToken: string }> {
+  const tokens = await coordinateRefresh(event, session)
+  let user: AuthJwtUser = {
+    id: session.id,
+    email: session.email,
+    name: session.name,
+    firstName: session.firstName,
+    lastName: session.lastName,
+  }
+
+  try {
+    const authoritative = await callAuthServer(event, '/auth/me', {
+      token: tokens.accessToken,
+      validate: isUserObject,
+    })
+
+    if (authoritative.id !== session.id) {
+      throw createError({
+        statusCode: 401,
+        statusMessage: AuthErrorCode.SESSION_REVOKED,
+      })
+    }
+
+    user = normalizeAuthUser(authoritative)
+  } catch (err) {
+    if (getH3ErrorMessage(err) === AuthErrorCode.SESSION_REVOKED) {
+      throw err
+    }
+    console.warn('[BFF refresh identity reconciliation deferred]')
+  }
+
+  await finalizeBffSession(event, user, tokens, {
+    operation: 'refresh',
+    compensation: 'none',
+  })
+
+  return tokens
 }

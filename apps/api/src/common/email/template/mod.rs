@@ -36,7 +36,7 @@
 //! 1. `AppConfig::email_from_name` (non-empty) — display name configured
 //!    for the `From` header, serving double duty as the application name.
 //! 2. `AppConfig::totp_issuer` — brand name shown in authenticator apps
-//!    (default: `"AdvancedAuth"`).
+//!    (default: `"Application"`).
 //! 3. Static fallback `"Application"` — never reached with current
 //!    defaults (totp_issuer is always populated), but guards against a
 //!    future where the default becomes empty.
@@ -48,20 +48,20 @@
 //! | Variable | Type | Source | Optional | Example |
 //! |----------|------|--------|----------|---------|
 //! | `{user_email}` | `&str` | `UserRow.email` | No | `"user@example.com"` |
-//! | `{user_name_or_fallback}` | `&str` | `UserRow.name` or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
-//! | `{verification_code}` | `&str` | 8-char alphanumeric from `generate_verification_code()` | No | `"AB12cd34"` |
+//! | `{user_name_or_fallback}` | `&str` | Canonical display identity or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
+//! | `{verification_code}` | `&str` | 8-char lowercase hexadecimal from `generate_verification_code()` | No | `"9b4e4bc2"` |
 //! | `{expires_in_minutes}` | `i64` | Hardcoded 15 (from `repository.rs` — the token INSERT uses `NOW() + INTERVAL '15 minutes'`) | No | `15` |
-//! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"AdvancedAuth"` |
+//! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"Application"` |
 //!
 //! ## Complete Variable Reference — Password Reset
 //!
 //! | Variable | Type | Source | Optional | Example |
 //! |----------|------|--------|----------|---------|
 //! | `{user_email}` | `&str` | `UserRow.email` | No | `"user@example.com"` |
-//! | `{user_name_or_fallback}` | `&str` | `UserRow.name` or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
+//! | `{user_name_or_fallback}` | `&str` | Canonical display identity or `"there"` | Yes (falls back) | `"Jane"` or `"there"` |
 //! | `{reset_code}` | `&str` | 8-digit numeric from `generate_reset_code()` | No | `"38472915"` |
 //! | `{expires_in_minutes}` | `i64` | `AppConfig.password_reset_token_ttl_minutes` (default 15) | No | `15` |
-//! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"AdvancedAuth"` |
+//! | `{application_name}` | `&str` | `AppConfig.email_from_name` → `AppConfig.totp_issuer` → `"Application"` | No (fallback chain) | `"Application"` |
 
 pub mod context;
 pub mod templates;
@@ -85,8 +85,8 @@ pub use templates::{render_password_reset_email, render_verification_email};
 /// | `plain_body` | UTF-8 plain-text body (rendered by the template) |
 /// | `html_body` | UTF-8 HTML body (rendered by the template, all dynamic values HTML-escaped) |
 /// | `template_kind` | Logical template name for observability (e.g. `"email_verification"`, `"password_reset"`) |
-/// | `sensitive_code` | The sensitive code sent to the user. Log senders may emit this; transport senders must not. Empty when the code is already embedded in the bodies. |
-#[derive(Debug, Clone)]
+/// | `sensitive_code` | The sensitive code sent to the user. It must never be logged. |
+#[derive(Clone)]
 pub struct OutgoingEmail {
     /// Recipient address (already validated by the caller).
     pub to: String,
@@ -98,8 +98,7 @@ pub struct OutgoingEmail {
     pub html_body: String,
     /// Logical template name for observability (e.g. `"email_verification"`, `"password_reset"`).
     pub template_kind: String,
-    /// The sensitive code sent to the user. Log senders may emit this;
-    /// transport senders should not.  Empty string when the code is
+    /// The sensitive code sent to the user. It must never be logged. Empty string when the code is
     /// not available at the send site or is embedded in the bodies.
     pub sensitive_code: String,
 }

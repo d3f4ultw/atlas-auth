@@ -1,11 +1,10 @@
 import { appendResponseHeader } from 'h3'
+import type { AuthIdentity } from '~/utils/auth-identity'
+import { visibleAsyncError } from '~/utils/async-state'
 
 export const AUTH_ME_KEY = 'auth-me'
 
-export interface AuthMeUser {
-  readonly id?: string
-  readonly email?: string
-  readonly name?: string
+export interface AuthMeUser extends Partial<AuthIdentity> {
   readonly has_password?: boolean
   readonly email_verified_at?: string | null
 }
@@ -25,26 +24,28 @@ export interface AuthMeResponse {
 export function useAuthMe() {
   const event = useRequestEvent()
 
-  const { data, pending, error, refresh } = useFetch<AuthMeResponse>('/api/bff/auth/me', {
+  const authMe = useFetch<AuthMeResponse>('/api/bff/auth/me', {
     key: AUTH_ME_KEY,
     onResponse({ response }) {
       if (!event) return
-
       for (const cookie of response.headers.getSetCookie?.() ?? []) {
         appendResponseHeader(event, 'set-cookie', cookie)
       }
     },
   })
+  const { data, pending, error: rawError, refresh } = authMe
 
   return {
     data,
     pending,
-    error,
+    error: computed(() => visibleAsyncError(data.value, rawError.value)),
     refresh,
+    ready: authMe.then(() => undefined),
   }
 }
 
 export function clearAuthMe(): void {
+  useNuxtApp().$admin.clear()
   clearNuxtData(AUTH_ME_KEY)
 }
 

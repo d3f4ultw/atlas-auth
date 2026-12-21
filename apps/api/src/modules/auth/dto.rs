@@ -3,11 +3,15 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::common::email::Sensitive;
+use crate::modules::users::repository::UserRow;
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct RegisterRequest {
     pub email: String,
     pub password: String,
-    pub name: Option<String>,
+    pub first_name: String,
+    pub last_name: String,
     /// Turnstile anti-bot challenge token from the frontend widget.
     /// Optional when `TURNSTILE_ENABLED=false`, required otherwise.
     #[serde(default)]
@@ -39,7 +43,8 @@ pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
     #[serde(default)]
-    pub totp_code: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub password_update_access_grant_id: Option<Sensitive<Uuid>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -50,9 +55,40 @@ pub struct AuthUserResponse {
     pub email_verified_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateNameRequest {
+    pub first_name: String,
+    pub last_name: String,
+}
+
+impl AuthUserResponse {
+    /// The single AuthServer identity projection used by all auth responses.
+    /// No legacy name is derived or rewritten here; `name` remains exactly as
+    /// stored for backwards compatibility.
+    pub fn from_user(user: &UserRow) -> Self {
+        Self {
+            id: user.id,
+            email: user.email.clone(),
+            has_password: user.password_hash.is_some(),
+            email_verified_at: user.email_verified_at,
+            name: user.name.clone(),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            status: user.status.clone(),
+            created_at: user.created_at,
+            updated_at: user.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -119,11 +155,9 @@ pub struct LogoutOthersResponse {
     pub revoked_count: usize,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct RegisterResponse {
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub challenge_token: Option<Uuid>,
+    pub continuation_secret: String,
 }
 
 #[cfg(test)]
@@ -131,21 +165,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_response_omits_absent_challenge_token() {
+    fn register_response_contains_only_the_fixed_format_internal_secret() {
         let response = RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated."
-                .to_string(),
-            challenge_token: None,
+            continuation_secret: "a".repeat(64),
         };
-
         let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 1);
+        assert_eq!(json["continuation_secret"].as_str().unwrap().len(), 64);
+    }
 
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "message": "If this email can be registered, the next steps have been initiated."
-            })
-        );
+    #[test]
+    fn register_request_requires_first_and_last_name() {
+        let missing_first_name =
+            r#"{"email":"user@example.com","password":"Password123","last_name":"User"}"#;
+        let missing_last_name =
+            r#"{"email":"user@example.com","password":"Password123","first_name":"New"}"#;
+
+        assert!(serde_json::from_str::<RegisterRequest>(missing_first_name).is_err());
+        assert!(serde_json::from_str::<RegisterRequest>(missing_last_name).is_err());
     }
 
     #[test]

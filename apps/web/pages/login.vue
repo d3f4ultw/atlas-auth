@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { LoginResponse } from '~/composables/useWebAuth'
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { clearTwoFactorStatus } from '~/composables/useSecurity'
+import { resolvePostAuthRoute } from '~/utils/post-auth-route'
 
 definePageMeta({
   layout: 'auth',
@@ -11,6 +13,7 @@ const { login } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const route = useRoute()
 const runtimeConfig = useRuntimeConfig()
+const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 
 const email = ref('')
@@ -132,6 +135,7 @@ async function onSubmit() {
     }
 
     if (response.requires2fa) {
+      clearTwoFactorStatus()
       await navigateTo('/2fa/challenge')
       return
     }
@@ -139,12 +143,13 @@ async function onSubmit() {
     if (response.authenticated && response.user) {
       isCompleting.value = true
       clearAuthMe()
+      clearTwoFactorStatus()
 
       // Refresh Sidebase `useAuth()` reactive state so the same tab sees the
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
       // `nuxt.config.ts`, so this explicit refresh is required.
       await refreshAuth()
-      await navigateTo('/dashboard')
+      await navigateTo(postAuthRoute)
       return
     }
 
@@ -266,7 +271,6 @@ async function onSubmit() {
             v-model="email"
             type="email"
             name="email"
-            :placeholder="$t('auth.fields.emailPlaceholder')"
             autocomplete="email"
             required
             :disabled="isLoading || isGoogleOAuthRedirecting"
@@ -288,7 +292,6 @@ async function onSubmit() {
             v-model="password"
             :type="showPassword ? 'text' : 'password'"
             name="password"
-            placeholder="••••••••"
             autocomplete="current-password"
             required
             :disabled="isLoading || isGoogleOAuthRedirecting"
@@ -321,10 +324,11 @@ async function onSubmit() {
 
         <UButton
           type="submit"
+          color="primary"
           :loading="isLoading"
           :disabled="isLoading || isGoogleOAuthRedirecting || !canLogin"
           block
-          class="btn-cream mt-1"
+          class="btn-auth-blue mt-1"
         >
           {{ $t('auth.login.submit') }}
         </UButton>
@@ -343,18 +347,18 @@ async function onSubmit() {
 
 <style scoped>
 .auth-link {
-  color: #60a5fa;
+  color: var(--color-link);
 }
 
 .auth-link:hover {
-  color: #93c5fd;
+  color: var(--color-link-hover);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 .auth-link:focus-visible {
   border-radius: 2px;
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
 </style>

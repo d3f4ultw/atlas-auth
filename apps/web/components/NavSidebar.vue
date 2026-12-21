@@ -1,17 +1,27 @@
 <script setup lang="ts">
 import type { NavigationMenuItem } from '@nuxt/ui'
+import { onMounted } from 'vue'
 import { clearAuthMe } from '~/composables/useAuthMe'
+import { clearTwoFactorStatus } from '~/composables/useSecurity'
+import { clearPreferences } from '~/composables/usePreferences'
 import { clearProfile } from '~/composables/useProfile'
+import { resolveAppLogo } from '~/utils/app-logo'
+import type { AdminContext } from '~/utils/admin-read'
+import { getAdminNavigation } from '~/utils/admin-sections'
 
 const runtimeConfig = useRuntimeConfig()
+const appLogo = resolveAppLogo(runtimeConfig.public.appLogo)
 const route = useRoute()
+const router = useRouter()
 const { t } = useI18n()
+const { context: adminContext, admittedRoute, read: readAdmin } = useNuxtApp().$admin
 
 const emit = defineEmits<{
   (event: 'mobile-after-leave', restoreFocus: boolean): void
 }>()
 
 const { data: meData, pending: mePending } = useAuthMe()
+const { data: session, status: authStatus, signOut } = useAuth()
 const lastConfirmedHasPassword = useState<boolean | null>('profile-navigation-has-password', () => null)
 
 watch(() => meData.value?.user?.has_password, (value) => {
@@ -42,15 +52,40 @@ const mobileMenu = computed(() => ({
   description: t('dashboardSidebar.description'),
   'onAfter:leave': onMobileDrawerAfterLeave,
 }))
+const isAdministrative = computed(() => [router.currentRoute.value.meta.middleware].flat().includes('admin'))
+const isSidebarReady = ref(false)
+const isLoggingOut = ref(false)
+const ordinaryActor = computed(() => {
+  const actor = meData.value?.user?.id
+  if (!isSidebarReady.value || isAdministrative.value || isLoggingOut.value
+    || authStatus.value !== 'authenticated' || actor !== session.value?.user?.id) return
+  return actor
+})
+const ordinaryNavigationContext = shallowRef<AdminContext | null>(null)
+let ordinaryContextController: AbortController | undefined
+const mobileToggle = computed(() => isAdministrative.value
+  ? { color: 'neutral' as const, 'aria-label': t('admin.navigation.close') }
+  : true)
 
 function closeMobileDrawer(): void {
-  if (!import.meta.client || window.matchMedia('(min-width: 1024px)').matches) return
+  if (!import.meta.client || window.matchMedia('(min-width: 75rem)').matches) return
 
   open.value = false
 }
 
+const navigationContext = computed(() => {
+  if (isAdministrative.value) {
+    return admittedRoute.value === router.currentRoute.value.path ? adminContext.value : null
+  }
+  const context = ordinaryNavigationContext.value
+  return context?.actor_user_id === ordinaryActor.value ? context : null
+})
+
 function getLinks(state: 'collapsed' | 'expanded') {
-  return [
+  const context = navigationContext.value
+  const administrativeLinks = context ? getAdminNavigation(router.getRoutes(), context) : []
+
+  const links = [
     {
       label: t('profile.navigation.dashboard'),
       to: '/dashboard',
@@ -84,6 +119,7 @@ function getLinks(state: 'collapsed' | 'expanded') {
               label: t('profile.navigation.authentication'),
               to: '/profile/authentication',
               icon: 'i-lucide-shield-user',
+              active: route.path === '/profile/authentication' || route.path === '/profile/authentication/two-factor',
               exact: true,
               onSelect: closeMobileDrawer,
             },
@@ -99,6 +135,7 @@ function getLinks(state: 'collapsed' | 'expanded') {
                   label: t('profile.navigation.password'),
                   to: '/profile/password',
                   icon: 'i-lucide-key-round',
+                  active: route.path === '/profile/password' || route.path.startsWith('/profile/password/'),
                   exact: true,
                   onSelect: closeMobileDrawer,
                 }]
@@ -106,7 +143,19 @@ function getLinks(state: 'collapsed' | 'expanded') {
           ]
         : [],
     },
+    ...administrativeLinks.map(({ section, to, icon }) => ({
+      label: t(`admin.navigation.${section}`),
+      to,
+      icon,
+      exact: true,
+      onSelect: closeMobileDrawer,
+    })),
   ] satisfies NavigationMenuItem[]
+
+  // Nuxt UI hides link labels in the collapsed rail
+  return state === 'collapsed' && (isAdministrative.value || administrativeLinks.length > 0)
+    ? links.map(item => ({ ...item, 'aria-label': item.label }))
+    : links
 }
 
 // ─── Logout ─────────────────────────────────────────────
@@ -133,10 +182,57 @@ function getLinks(state: 'collapsed' | 'expanded') {
 // existing translated `logoutFailed` signal is retained — the user is
 // never left on an authenticated dashboard.
 const { logout } = useWebAuth()
-const { signOut } = useAuth()
 const { startSigningOut, finishSigningOut } = useLogoutTransition()
-const isLoggingOut = ref(false)
 const logoutError = ref<string | null>(null)
+
+onMounted(() => {
+  isSidebarReady.value = true
+  window.addEventListener('focus', refreshOrdinaryNavigationContext)
+  document.addEventListener('visibilitychange', refreshOrdinaryNavigationContext)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', refreshOrdinaryNavigationContext)
+  document.removeEventListener('visibilitychange', refreshOrdinaryNavigationContext)
+  invalidateOrdinaryNavigationContext()
+})
+
+function invalidateOrdinaryNavigationContext(): void {
+  ordinaryContextController?.abort()
+  ordinaryContextController = undefined
+  ordinaryNavigationContext.value = null
+}
+
+function refreshOrdinaryNavigationContext(): void {
+  const actor = ordinaryActor.value
+  if (!actor) {
+    invalidateOrdinaryNavigationContext()
+    return
+  }
+  if (document.visibilityState !== 'visible') {
+    invalidateOrdinaryNavigationContext()
+    return
+  }
+  if (ordinaryContextController) return
+
+  const controller = new AbortController()
+  ordinaryContextController = controller
+  void readAdmin('context', '', {}, controller.signal).then((context) => {
+    if (controller.signal.aborted || ordinaryActor.value !== actor) return
+    ordinaryNavigationContext.value = context.actor_user_id === actor
+      && context.capabilities.includes('access_administrative_panel') ? context : null
+  }).catch(() => {
+    if (!controller.signal.aborted && ordinaryActor.value === actor) ordinaryNavigationContext.value = null
+  }).finally(() => {
+    if (ordinaryContextController === controller) ordinaryContextController = undefined
+  })
+}
+
+// Discover menu capabilities after hydration, independently of route admission
+watch([ordinaryActor, () => session.value?.adminSessionContinuity], () => {
+  invalidateOrdinaryNavigationContext()
+  refreshOrdinaryNavigationContext()
+})
 
 async function onLogout() {
   if (isLoggingOut.value) return
@@ -192,6 +288,8 @@ async function onLogout() {
     // user any new information.
     try {
       clearAuthMe()
+      clearTwoFactorStatus()
+      clearPreferences()
       clearProfile()
       useState<boolean | null>('profile-navigation-has-password').value = null
       isNavigatingToLogin = true
@@ -222,11 +320,28 @@ async function onLogout() {
     v-model:collapsed="collapsed"
     v-model:open="open"
     :menu="mobileMenu"
+    :toggle="mobileToggle"
     collapsible
     :collapsed-size="4.5"
     :default-size="14"
     :min-size="12"
     :max-size="16"
+    :ui="{
+      root: 'max-desktop:!hidden desktop:!flex',
+      overlay: 'mobile-nav-overlay bg-background max-desktop:!block desktop:!hidden',
+      content: [
+        'mobile-nav-drawer w-[calc(100vw-6rem)] max-w-64',
+        'max-desktop:!block desktop:!hidden',
+        '!bg-[var(--color-navigation-surface)] !ring-0 !shadow-none !border-e !border-e-[var(--color-navigation-border)]',
+        '[&>div]:!bg-[var(--color-navigation-surface)]',
+        '[&>[data-slot=header]]:!bg-[var(--color-navigation-surface)] [&>[data-slot=header]]:!border-b [&>[data-slot=header]]:!border-b-[var(--color-navigation-border)]',
+        '[&>[data-slot=body]]:!bg-[var(--color-navigation-surface)]',
+        '[&>[data-slot=footer]]:!bg-[var(--color-navigation-surface)] [&>[data-slot=footer]]:!border-t [&>[data-slot=footer]]:!border-t-[var(--color-navigation-border)]',
+        '[&_.nav-menu_ul_ul]:!border-s-[var(--color-navigation-border)]',
+        '[&_.border-default]:!border-[var(--color-navigation-border)] [&_.divide-default>*]:!border-[var(--color-navigation-border)]',
+      ].join(' '),
+      toggle: 'mobile-nav-close',
+    }"
     class="nav-sidebar bg-background"
   >
     <!-- ─── Brand header (static, non-interactive) ──────── -->
@@ -237,8 +352,10 @@ async function onLogout() {
         role="img"
         :aria-label="runtimeConfig.public.appName"
       >
-        <span class="nav-brand-mark">
-          <NuxtImg src="/logo.svg" alt="" class="nav-brand-logo" aria-hidden="true" />
+        <span
+          class="nav-brand-mark"
+        >
+          <NuxtImg v-if="appLogo" :src="appLogo" alt="" class="nav-brand-logo" aria-hidden="true" />
         </span>
         <span v-if="!sidebarCollapsed" class="nav-brand-text">
           <span class="nav-brand-name">{{ runtimeConfig.public.appName }}</span>
@@ -256,6 +373,12 @@ async function onLogout() {
           orientation="vertical"
           :items="getLinks(sidebarCollapsed ? 'collapsed' : 'expanded')"
           highlight-color="primary"
+          :ui="{
+            childList: 'w-fit min-w-max max-w-none',
+            childItem: 'w-fit min-w-max max-w-none',
+            childLink: '!w-fit !min-w-max !max-w-none !shrink-0 !px-4',
+            childLinkLabel: 'w-max min-w-max !max-w-none !overflow-visible !text-clip !shrink-0 whitespace-nowrap',
+          }"
           :aria-label="$t('dashboardSidebar.title')"
         />
       </div>
@@ -279,7 +402,7 @@ async function onLogout() {
           :square="sidebarCollapsed"
           :aria-label="$t('profile.navigation.logout')"
           :loading="isLoggingOut"
-          :disabled="isLoggingOut"
+          :disabled="!isSidebarReady || isLoggingOut"
           block
           class="nav-footer-button"
           :class="{ 'is-expanded': !sidebarCollapsed }"
@@ -319,6 +442,38 @@ async function onLogout() {
   padding-inline: 0;
 }
 
+/* Keep the close action equivalent to the 44px mobile navigation trigger. */
+:global(.mobile-nav-close) {
+  flex-shrink: 0;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  justify-content: center;
+}
+
+/* Preserve a 64px usable header row while adding safe-area space only to
+   the portaled mobile drawer. */
+:global(.mobile-nav-drawer > [data-slot='header']) {
+  box-sizing: border-box;
+  height: calc(var(--ui-header-height) + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+}
+:global(.mobile-nav-drawer > [data-slot='body']) {
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+}
+:global(.mobile-nav-drawer > [data-slot='footer']) {
+  padding-inline-start: max(1rem, env(safe-area-inset-left, 0px));
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 40rem) and (max-width: 74.999rem) {
+  :global(.mobile-nav-drawer > [data-slot='header']),
+  :global(.mobile-nav-drawer > [data-slot='body']),
+  :global(.mobile-nav-drawer > [data-slot='footer']) {
+    padding-inline-start: max(1.5rem, env(safe-area-inset-left, 0px));
+  }
+}
+
 /* ─── Brand header ───────────────────────────────── */
 .nav-brand {
   display: flex;
@@ -326,6 +481,19 @@ async function onLogout() {
   gap: 0.75rem;
   padding: 1.125rem 1rem;
   color: var(--color-foreground);
+}
+
+/* Mobile header geometry: remove the brand's vertical padding so its 36px
+   mark fits inside the usable 64px row, and let long branding truncate
+   before it can crowd the close action. */
+:global(.mobile-nav-drawer .nav-brand) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 0 0 0.5rem;
+}
+:global(.mobile-nav-drawer .nav-brand-text) {
+  flex: 1;
 }
 .nav-brand.is-collapsed {
   justify-content: center;
@@ -344,7 +512,7 @@ async function onLogout() {
 .nav-brand-logo {
   width: 1.125rem;
   height: 1.125rem;
-  /* The logo SVG is dark by default — invert it onto the rose-tinted mark. */
+  /* The configured logo is dark by default — invert it onto the themed mark. */
   filter: brightness(0) invert(1);
 }
 .nav-brand-text {
@@ -382,6 +550,12 @@ async function onLogout() {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+}
+/* The Nuxt UI slideover body remains the sole mobile scroll owner. */
+:global(.mobile-nav-drawer .nav-menu) {
+  flex: none;
+  min-height: auto;
+  overflow-y: visible;
 }
 :global(.nav-sidebar[data-collapsed='true']) .nav-menu {
   padding: 0.5rem 0;
@@ -460,25 +634,26 @@ async function onLogout() {
   box-shadow: 0 0 0 var(--ring-width) var(--color-background),
               0 0 0 calc(var(--ring-width) + var(--ring-offset)) var(--color-accent);
 }
-.nav-menu:not(.is-collapsed) :deep(a.is-active),
-.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"]) {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a.is-active),
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) a[aria-current="page"]) {
   color: var(--color-foreground);
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
 }
-.nav-menu:not(.is-collapsed) :deep(a[aria-current="page"] svg) {
-  color: var(--color-foreground);
+:global(.nav-sidebar .nav-menu a[aria-current="page"] [data-slot="linkLeadingIcon"]),
+:global(.mobile-nav-drawer .nav-menu a[aria-current="page"] [data-slot="linkLeadingIcon"]) {
+  /* Nuxt UI gives the leading icon its own primary color. Let active links
+     own both the label and icon color instead. */
+  color: inherit;
 }
-.nav-menu:not(.is-collapsed) :deep(ul ul a:hover),
-.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"]) {
+.nav-menu:not(.is-collapsed) :deep(ul ul a:hover) {
   position: relative;
   isolation: isolate;
   background-color: transparent;
   background-image: none;
   box-shadow: none;
 }
-.nav-menu:not(.is-collapsed) :deep(ul ul a:hover)::after,
-.nav-menu:not(.is-collapsed) :deep(ul ul a[aria-current="page"])::after {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a:hover::after) {
   content: '';
   position: absolute;
   inset: 0.1875rem 0.5rem;
@@ -486,14 +661,201 @@ async function onLogout() {
   border-radius: 0.625rem;
   background-color: var(--color-surface-hover);
 }
-.nav-menu.is-collapsed :deep(a.is-active),
-.nav-menu.is-collapsed :deep(a[aria-current="page"]) {
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a[aria-current="page"]) {
+  position: relative;
+  isolation: isolate;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+}
+:global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul a[aria-current="page"]::after) {
+  content: '';
+  position: absolute;
+  inset: 0.1875rem 0.5rem;
+  z-index: -1;
+  border-radius: 0.625rem;
+  background-color: var(--color-surface-hover);
+}
+
+/* Desktop child navigation uses one fixed option width. These overrides are
+   scoped to the in-layout sidebar; the mobile slideover is portaled outside
+   this root and keeps its own fluid rules below. */
+@media (min-width: 75rem) {
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul) {
+    width: 154px !important;
+    min-width: 154px !important;
+    max-width: 154px !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li) {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a) {
+    display: flex !important;
+    flex-flow: row nowrap !important;
+    align-items: center !important;
+    gap: 6px !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    box-sizing: border-box !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a [data-slot='childLinkIcon']) {
+    display: inline-flex !important;
+    flex: 0 0 20px !important;
+    width: 20px !important;
+    align-items: center !important;
+    justify-content: center !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a [data-slot='childLinkLabel']) {
+    display: block !important;
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    white-space: nowrap !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a::before) {
+    display: none !important;
+    background: transparent !important;
+  }
+  :global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover::after) {
+    content: '' !important;
+    display: block !important;
+    position: absolute !important;
+    top: 3px !important;
+    bottom: 3px !important;
+    left: 0 !important;
+    right: auto !important;
+    width: var(--desktop-highlight-width, 154px) !important;
+    height: auto !important;
+    border-radius: 10px !important;
+    background: var(--color-navigation-hover) !important;
+    z-index: -1 !important;
+    transform: none !important;
+  }
+  :global(html.dark .nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a[aria-current='page']::after) {
+    content: '' !important;
+    display: block !important;
+    position: absolute !important;
+    top: 3px !important;
+    bottom: 3px !important;
+    left: 0 !important;
+    right: auto !important;
+    width: var(--desktop-highlight-width, 154px) !important;
+    height: auto !important;
+    border-radius: 10px !important;
+    background: var(--color-navigation-hover) !important;
+    z-index: -1 !important;
+    transform: none !important;
+  }
+  :global(.nav-sidebar .nav-menu:not(.is-collapsed) ul ul > li > a:hover) {
+    color: var(--color-navigation-hover-foreground) !important;
+  }
+}
+
+:global(.nav-sidebar) {
+  --desktop-highlight-width: 154px;
+}
+
+/* Mobile child links are portaled outside the sidebar root. Keep the
+   Nuxt UI child list fluid, while every option uses the same 42px row and
+   remains a single horizontal flex line. */
+:global(:root) {
+  --mobile-highlight-width: 160px;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul) {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  flex: none !important;
+  align-self: stretch !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a) {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']) {
+  display: flex !important;
+  flex-flow: row nowrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: 100% !important;
+  height: 42px !important;
+  min-height: 42px !important;
+  max-height: 42px !important;
+  box-sizing: border-box !important;
+  line-height: 20px !important;
+  overflow: visible !important;
+  padding-block: 0 !important;
+  padding-inline: 1rem !important;
+  isolation: isolate !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a [data-slot='childLinkIcon']) {
+  display: inline-flex !important;
+  flex: 0 0 20px !important;
+  width: 20px !important;
+  height: 20px !important;
+  align-items: center !important;
+  justify-content: center !important;
+  line-height: 20px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a [data-slot='childLinkLabel']) {
+  display: block !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  overflow: visible !important;
+  white-space: nowrap !important;
+  line-height: 20px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']) {
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover) {
+  color: var(--color-navigation-hover-foreground) !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::before),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::before) {
+  background: transparent !important;
+  display: none !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::after),
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::after) {
+  content: '' !important;
+  display: block !important;
+  position: absolute !important;
+  width: var(--mobile-highlight-width) !important;
+  height: auto !important;
+  left: 0 !important;
+  right: auto !important;
+  z-index: -1 !important;
+  border-radius: 10px !important;
+  background: var(--color-navigation-hover) !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a[aria-current='page']::after) {
+  top: 3px !important;
+  bottom: 3px !important;
+}
+:global(.mobile-nav-drawer .nav-menu ul ul > li > a:hover::after) {
+  top: 2px !important;
+  bottom: 2px !important;
+}
+  :global(html.dark .nav-sidebar .nav-menu.is-collapsed a.is-active),
+  :global(html.dark .nav-sidebar .nav-menu.is-collapsed a[aria-current="page"]) {
   color: var(--color-foreground);
   background-color: var(--color-surface-hover);
   box-shadow: inset 0 0 0 1px var(--color-border-subtle);
-}
-.nav-menu.is-collapsed :deep(a[aria-current="page"] svg) {
-  color: var(--color-foreground);
 }
 
 /* ─── Footer (logout only) ─────────────────────────── */

@@ -1,6 +1,16 @@
 packages:
   - "apps/web"
 
+# Resolve the exact packageManager pin when the active pnpm differs.
+pmOnFail: download
+
+allowBuilds:
+  '@parcel/watcher': true
+  esbuild: true
+  sharp: true
+  unrs-resolver: true
+  vue-demi: true
+
 # Keep pnpm's supply-chain trust checks enabled in every environment.
 trustPolicy: no-downgrade
 trustPolicyExclude:

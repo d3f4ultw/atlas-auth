@@ -36,12 +36,38 @@ target
 .env.*
 **/.env
 **/.env.*
+.env.web.production
+.env.api.production
+
+# Private secret stores and credential files
+.secrets
+**/.secrets
+secrets
+**/secrets
+credentials
+**/credentials
+*.secret
+**/*.secret
+*.secrets
+**/*.secrets
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+*.jks
+**/*.jks
+*.keystore
+**/*.keystore
 
 # Local VPS deployment files
 .env.production
 compose.vps.yaml
 dump.rdb
-.env.production.example
+env-example/
 apps/api/.env.example
 apps/web/.env.example
 
@@ -61,3 +87,6 @@ playwright.config.ts
 .omo
 .codegraph
 .playwright-cli
+
+# Local reports and generated analysis
+/reports/

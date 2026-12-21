@@ -3,88 +3,95 @@ import { test } from 'node:test'
 import { isRegisterResponse } from '../../server/utils/auth-validators'
 import { buildRegisterRouteHarness } from './helpers'
 
-const REGISTER_MESSAGE = 'If this email can be registered, the next steps have been initiated.'
-const CHALLENGE_TOKEN = '550e8400-e29b-41d4-a716-446655440000'
+const SECRET_A = 'a'.repeat(64)
+const SECRET_B = 'b'.repeat(64)
 
-test('register returns only the verification flag and sets a secure challenge cookie', async () => {
-  // Given: AuthServer accepts a new registration and returns a challenge UUID.
-  const harness = buildRegisterRouteHarness({
-    message: REGISTER_MESSAGE,
-    challenge_token: CHALLENGE_TOKEN,
+test('accepted registration uses the fixed public response and registration-only cookie', async () => {
+  const harness = buildRegisterRouteHarness({ continuation_secret: SECRET_A })
+  assert.deepEqual(await harness.run(), { status: 'accepted' })
+  assert.equal(harness.responseStatus(), 202)
+  assert.deepEqual(harness.responseHeaders, { 'Cache-Control': 'no-store' })
+  assert.equal(harness.setCookies.length, 1)
+  assert.deepEqual(harness.setCookies[0], {
+    name: '__Host-atlas-registration-continuation',
+    value: SECRET_A,
+    options: { httpOnly: true, sameSite: 'lax', secure: true, path: '/', maxAge: 86400 },
   })
-
-  // When: the BFF register route handles the validated AuthServer response.
-  const result = await harness.run()
-
-  // Then: the browser receives exactly the safe flag and never receives the UUID.
-  assert.deepEqual(result, { requiresEmailVerification: true })
-  assert.equal(JSON.stringify(result), '{"requiresEmailVerification":true}')
-  assert.doesNotMatch(JSON.stringify(result), new RegExp(CHALLENGE_TOKEN))
-  assert.deepEqual(harness.setCookieHeaders, [
-    `advanced-auth.challenge-token=${CHALLENGE_TOKEN}; Max-Age=900; Path=/; HttpOnly; Secure; SameSite=Lax`,
-  ])
-  assert.deepEqual(harness.clearCookieHeaders, [])
   assert.equal(harness.authCalls[0]?.path, '/auth/register')
-  assert.equal(harness.authCalls[0]?.options.validate?.({ message: REGISTER_MESSAGE }), true)
+  assert.deepEqual(harness.authCalls[0]?.options.body, {
+    first_name: 'New User',
+    last_name: 'Example',
+    email: 'new-user@example.com',
+    password: 'Password123',
+    turnstile_token: 'test-turnstile-token',
+  })
 })
 
-for (const scenario of ['duplicate registration', 'delivery failure'] as const) {
-  test(`register clears a stale challenge cookie for ${scenario} and returns neutral ok`, async () => {
-    // Given: AuthServer returns its message-only response and the browser has a stale challenge.
-    const staleToken = 'stale-challenge-token'
-    const harness = buildRegisterRouteHarness(
-      { message: REGISTER_MESSAGE },
-      `advanced-auth.challenge-token=${staleToken}`,
-    )
+test('existing and new registrations are indistinguishable at the public BFF boundary', async () => {
+  const existing = buildRegisterRouteHarness({ continuation_secret: SECRET_A })
+  const fresh = buildRegisterRouteHarness({ continuation_secret: SECRET_B })
+  const existingBody = await existing.run()
+  const freshBody = await fresh.run()
 
-    // When: the BFF register route handles the neutral AuthServer response.
-    const result = await harness.run()
-
-    // Then: the browser receives exactly ok, with a clearing cookie and no replacement.
-    assert.deepEqual(result, { status: 'ok' })
-    assert.equal(JSON.stringify(result), '{"status":"ok"}')
-    assert.doesNotMatch(JSON.stringify(result), new RegExp(staleToken))
-    assert.deepEqual(harness.setCookieHeaders, [])
-    assert.deepEqual(harness.clearCookieHeaders, [
-      'advanced-auth.challenge-token=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax',
-    ])
-    assert.equal(harness.clearCookies.length, 1)
-  })
-}
-
-test('register response validator accepts message-only and token-present payloads', () => {
-  // Given: the two AuthServer response shapes allowed at the BFF boundary.
-  const messageOnly = { message: REGISTER_MESSAGE }
-  const tokenPresent = { message: REGISTER_MESSAGE, challenge_token: CHALLENGE_TOKEN }
-
-  // When/Then: both valid shapes pass the validator without widening browser data.
-  assert.equal(isRegisterResponse(messageOnly), true)
-  assert.equal(isRegisterResponse(tokenPresent), true)
+  assert.deepEqual(existingBody, freshBody)
+  assert.equal(existing.responseStatus(), fresh.responseStatus())
+  assert.deepEqual(existing.responseHeaders, fresh.responseHeaders)
+  assert.equal(existing.setCookies.length, fresh.setCookies.length)
+  assert.equal(existing.setCookies[0]?.name, fresh.setCookies[0]?.name)
+  assert.deepEqual(existing.setCookies[0]?.options, fresh.setCookies[0]?.options)
+  assert.equal(existing.setCookies[0]?.value.length, fresh.setCookies[0]?.value.length)
+  assert.equal(existing.clearCookies.length, 0)
+  assert.equal(fresh.clearCookies.length, 0)
+  assert.equal(JSON.stringify(existingBody), '{"status":"accepted"}')
 })
 
-for (const [field, value] of [
-  ['user', { id: 'user-1', email: 'user@example.com' }],
-  ['session', { id: 'session-1' }],
-  ['tokens', { access_token: 'access-secret', refresh_token: 'refresh-secret' }],
-  ['access_token', 'access-secret'],
-  ['refresh_token', 'refresh-secret'],
-  ['challenge_type', 'email_verification_login'],
-] as const) {
-  test(`register response validator rejects leaked ${field} data`, () => {
-    // Given: a message response with one forbidden AuthServer field.
-    const payload = { message: REGISTER_MESSAGE, [field]: value }
+test('registration input validation rejects missing names before AuthServer', async () => {
+  for (const requestBody of [
+    { email: 'new-user@example.com', password: 'Password123', lastName: 'Example' },
+    { email: 'new-user@example.com', password: 'Password123', firstName: 'New User' },
+    { email: 'new-user@example.com', password: 'Password123', firstName: '   ', lastName: 'Example' },
+  ]) {
+    const harness = buildRegisterRouteHarness({ continuation_secret: SECRET_A }, undefined, { requestBody })
+    assert.deepEqual(await harness.run(), { error: 'VALIDATION_ERROR' })
+    assert.equal(harness.authCalls.length, 0)
+  }
+})
 
-    // When/Then: the boundary rejects the leaked credential or server field.
-    assert.equal(isRegisterResponse(payload), false)
+test('register trims name boundaries and preserves Unicode names', async () => {
+  const harness = buildRegisterRouteHarness({ continuation_secret: SECRET_A }, undefined, {
+    requestBody: {
+      email: 'new-user@example.com', password: 'Password123',
+      firstName: '  María  José  ', lastName: '  Анна-Мария  ',
+    },
   })
-}
+  await harness.run()
+  assert.equal(harness.authCalls[0]?.options.body?.first_name, 'María  José')
+  assert.equal(harness.authCalls[0]?.options.body?.last_name, 'Анна-Мария')
+})
 
-for (const malformedToken of [undefined, null, 42, {}, []] as const) {
-  test(`register response validator rejects malformed challenge_token ${String(malformedToken)}`, () => {
-    // Given: a response whose optional challenge token is not a string.
-    const payload = { message: REGISTER_MESSAGE, challenge_token: malformedToken }
+test('register enforces the 100 Unicode-code-point name boundary', async () => {
+  for (const [field, value, shouldPass] of [
+    ['firstName', 'é'.repeat(100), true],
+    ['lastName', '山'.repeat(100), true],
+    ['firstName', 'é'.repeat(101), false],
+    ['lastName', '山'.repeat(101), false],
+  ] as const) {
+    const harness = buildRegisterRouteHarness({ continuation_secret: SECRET_A }, undefined, {
+      requestBody: {
+        email: 'new-user@example.com', password: 'Password123',
+        firstName: field === 'firstName' ? value : 'First',
+        lastName: field === 'lastName' ? value : 'Last',
+      },
+    })
+    await harness.run()
+    assert.equal(harness.authCalls.length > 0, shouldPass, field)
+  }
+})
 
-    // When/Then: malformed token values cannot cross the AuthServer boundary.
-    assert.equal(isRegisterResponse(payload), false)
-  })
-}
+test('AuthServer registration response accepts only a fixed-length opaque continuation', () => {
+  assert.equal(isRegisterResponse({ continuation_secret: SECRET_A }), true)
+  assert.equal(isRegisterResponse({ continuation_secret: SECRET_A, challenge_token: 'leak' }), false)
+  assert.equal(isRegisterResponse({ continuation_secret: 'short' }), false)
+  assert.equal(isRegisterResponse({ continuation_secret: 'g'.repeat(64) }), false)
+  assert.equal(isRegisterResponse({ message: 'duplicate or new' }), false)
+})

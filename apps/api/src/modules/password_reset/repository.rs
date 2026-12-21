@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use uuid::Uuid;
 
 use crate::common::errors::{AppError, AppResult};
@@ -33,8 +33,8 @@ pub async fn create_reset_token_pg(
 ) -> AppResult<PasswordResetTokenRow> {
     let expires_at = Utc::now() + Duration::minutes(ttl_minutes);
     sqlx::query_as::<_, PasswordResetTokenRow>(
-        "INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at) \
+         VALUES ($1, $2, $3, $4, clock_timestamp()) \
          RETURNING id, user_id, token_hash, expires_at, used_at, created_at",
     )
     .bind(Uuid::new_v4())
@@ -100,7 +100,7 @@ pub async fn delete_expired_reservations(
 ) -> AppResult<()> {
     sqlx::query(
         "DELETE FROM password_reset_delivery_reservations \
-         WHERE user_id = $1 AND created_at < NOW() - INTERVAL '5 minutes'",
+         WHERE user_id = $1 AND created_at < NOW() - INTERVAL '5 minutes' AND NOT EXISTS (SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.recovery_token_id=token_id AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown','submitted') AND i.token_finalized_at IS NULL AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .execute(executor)
@@ -222,7 +222,7 @@ pub async fn latest_reset_token_within_cooldown(
         "SELECT EXISTS( \
          SELECT 1 FROM password_reset_tokens \
          WHERE user_id = $1 AND created_at > NOW() - INTERVAL '180 seconds' \
-         )",
+         ) OR EXISTS(SELECT 1 FROM administrative_email_intents i JOIN password_reset_tokens t ON t.id=i.recovery_token_id WHERE i.target_user_id=$1 AND i.kind='password_recovery' AND i.state IN ('pending','dispatching','retry_pending','dispatch_unknown') AND t.used_at IS NULL AND t.expires_at>clock_timestamp())",
     )
     .bind(user_id)
     .fetch_one(executor)
@@ -240,6 +240,7 @@ pub async fn find_valid_token_pg(
          FROM password_reset_tokens \
          WHERE user_id = $1 \
            AND token_hash = $2 \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.recovery_token_id=password_reset_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
            AND used_at IS NULL \
            AND expires_at > NOW() \
          ORDER BY created_at DESC \
@@ -248,6 +249,33 @@ pub async fn find_valid_token_pg(
     .bind(user_id)
     .bind(token_hash)
     .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)
+}
+
+/// Authoritative PostgreSQL lookup for reset confirmation. The caller must
+/// keep the transaction alive through token consumption and the password
+/// mutation so a concurrent confirmation cannot observe the same active row.
+pub async fn find_valid_token_pg_for_update(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+    token_hash: &str,
+) -> AppResult<Option<PasswordResetTokenRow>> {
+    sqlx::query_as::<_, PasswordResetTokenRow>(
+        "SELECT id, user_id, token_hash, expires_at, used_at, created_at \
+         FROM password_reset_tokens \
+         WHERE user_id = $1 \
+           AND token_hash = $2 \
+           AND NOT EXISTS(SELECT 1 FROM administrative_email_intents i WHERE i.recovery_token_id=password_reset_tokens.id AND i.state IN ('pending','dispatching','retry_pending','failed','cancelled')) \
+           AND used_at IS NULL \
+           AND expires_at > clock_timestamp() \
+         ORDER BY created_at DESC \
+         LIMIT 1 \
+         FOR UPDATE",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .fetch_optional(executor)
     .await
     .map_err(AppError::from)
 }
@@ -274,21 +302,27 @@ pub async fn find_active_token_identity_pg(
     .map_err(AppError::from)
 }
 
-pub async fn mark_token_used_pg(pool: &PgPool, id: Uuid) -> AppResult<()> {
+pub async fn mark_token_used_pg(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    id: Uuid,
+) -> AppResult<()> {
     sqlx::query("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(executor)
         .await
         .map_err(AppError::from)?;
     Ok(())
 }
 
-pub async fn mark_all_tokens_for_user_used_pg(pool: &PgPool, user_id: Uuid) -> AppResult<()> {
+pub async fn mark_all_tokens_for_user_used_pg(
+    executor: impl Executor<'_, Database = sqlx::Postgres>,
+    user_id: Uuid,
+) -> AppResult<()> {
     sqlx::query(
         "UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL",
     )
     .bind(user_id)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(AppError::from)?;
     Ok(())

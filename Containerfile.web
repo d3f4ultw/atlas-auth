@@ -4,22 +4,25 @@
 
 FROM docker.io/library/node:24-bookworm-slim AS builder
 
+ARG WEB_SOURCE_FINGERPRINT
+
 WORKDIR /repo
 
 # Enable Corepack and pin pnpm to the exact version declared in package.json.
-RUN corepack enable && corepack prepare pnpm@11.4.0 --activate
+RUN corepack enable && corepack prepare pnpm@12.25.1 --activate
 
 # Dependency manifests and config files required for `pnpm install` and
 # `nuxt prepare` must be copied before source to keep layer caching effective.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY Containerfile.web ./Containerfile.web
+COPY scripts/web-source-fingerprint ./scripts/web-source-fingerprint
 COPY apps/web/package.json apps/web/nuxt.config.ts apps/web/app.config.ts apps/web/tsconfig.json ./apps/web/
 COPY apps/web/i18n ./apps/web/i18n
 COPY apps/web/server/client-ip-cidr.ts apps/web/server/client-ip-parser.ts ./apps/web/server/
+COPY apps/web/server/utils/client-ip.ts apps/web/server/utils/client-ip-request.ts apps/web/server/utils/server-secret.ts ./apps/web/server/utils/
+COPY apps/web/server/utils/runtime-secret.mjs apps/web/server/utils/runtime-secret.d.mts ./apps/web/server/utils/
+COPY apps/web/server/utils/dev-ingress-peer-proof.ts ./apps/web/server/utils/
 COPY apps/web/server/utils/client-ip.ts ./apps/web/server/utils/client-ip.ts
-
-# pnpm 11 blocks lifecycle scripts by default. Approve only the native
-# dependencies whose postinstall scripts are required by the Nuxt toolchain.
-RUN printf 'allowBuilds:\n  "@parcel/watcher": true\n  esbuild: true\n  sharp: true\n  unrs-resolver: true\n  vue-demi: true\n' >> pnpm-workspace.yaml
 
 # Install the workspace with the frozen lockfile.
 RUN pnpm install --frozen-lockfile
@@ -37,8 +40,20 @@ COPY apps/web/pages ./apps/web/pages
 COPY apps/web/plugins ./apps/web/plugins
 COPY apps/web/public ./apps/web/public
 COPY apps/web/server ./apps/web/server
+COPY apps/web/test ./apps/web/test
 COPY apps/web/types ./apps/web/types
 COPY apps/web/utils ./apps/web/utils
+
+RUN set -eu; \
+    if ! printf '%s\n' "$WEB_SOURCE_FINGERPRINT" | grep -Eq '^[0-9a-f]{64}$'; then \
+        echo "WEB_SOURCE_FINGERPRINT must be a 64-character lowercase SHA-256" >&2; \
+        exit 1; \
+    fi; \
+    computed_fingerprint="$(/repo/scripts/web-source-fingerprint /repo)"; \
+    if [ "$computed_fingerprint" != "$WEB_SOURCE_FINGERPRINT" ]; then \
+        echo "Web source fingerprint does not match the build argument" >&2; \
+        exit 1; \
+    fi
 
 # Build the `web` workspace for production.
 ENV NODE_ENV=production
@@ -49,6 +64,8 @@ RUN pnpm --filter web build
 # ---------------------------------------------------------------------------
 FROM docker.io/library/node:24-bookworm-slim
 
+ARG WEB_SOURCE_FINGERPRINT
+
 WORKDIR /app
 
 ENV NODE_ENV=production \
@@ -57,9 +74,9 @@ ENV NODE_ENV=production \
     NITRO_HOST=0.0.0.0 \
     NITRO_PORT=3001
 
-# Runtime configuration is injected through environment variables only.
-# Expected (canonical Nuxt runtime overrides): NUXT_WEB_DB_URL, NUXT_SECRET,
-# NUXT_AUTH_SERVER_BASE_URL, NUXT_API_BASE_URL, AUTH_ORIGIN,
+# Runtime secrets are mounted as private files. Non-secret configuration remains
+# in environment variables. Expected: NUXT_WEB_DB_URL_FILE, NUXT_SECRET_FILE,
+# NUXT_AUTH_SERVER_BASE_URL, AUTH_ORIGIN,
 # NUXT_PUBLIC_WEB_URL, and applicable public values.
 
 # Ship only the built Nitro output; no source, node_modules, .env, .git, tests,
@@ -67,6 +84,8 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=node:node /repo/apps/web/.output ./.output
 
 USER node
+
+LABEL app.web-source-fingerprint="$WEB_SOURCE_FINGERPRINT"
 
 EXPOSE 3001
 

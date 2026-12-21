@@ -1,0 +1,22 @@
+# Development-only API image. This is intentionally separate from
+# Containerfile.api, which remains a production release image.
+FROM docker.io/library/rust:1.97.1-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libssl-dev \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add rustfmt --toolchain 1.97.1-x86_64-unknown-linux-gnu \
+    && cargo install cargo-watch --locked
+
+WORKDIR /workspace/apps/api
+
+EXPOSE 3000
+
+# Migrations are explicit operator actions in scripts/atlas-dev. cargo-watch
+# owns only the API process so ordinary Rust edits rebuild/restart the child
+# process without rebuilding or recreating this toolchain container.
+CMD ["cargo", "watch", "--poll", "-x", "run --bin api"]

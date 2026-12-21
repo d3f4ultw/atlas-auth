@@ -1,5 +1,34 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import tailwindcss from "@tailwindcss/vite"
 import { CLIENT_IP_MODE_LOCAL_DEVELOPMENT } from './server/utils/client-ip'
+import devIngressPeerProof from './server/utils/dev-ingress-peer-proof'
+import { readRuntimeSecret } from './server/utils/runtime-secret.mjs'
+
+type DevViteServer = {
+  readonly middlewares: {
+    use(handler: (request: IncomingMessage, response: ServerResponse, next: () => void) => void): void
+  }
+}
+
+const devIngressPeerPlugin = process.env.NODE_ENV === 'development'
+  ? {
+      name: 'atlas-dev-ingress-peer',
+      configureServer(server: DevViteServer): void {
+        server.middlewares.use((request, _response, next) => {
+          Reflect.deleteProperty(request.headers, devIngressPeerProof.DEV_INGRESS_PEER_HEADER)
+          Reflect.deleteProperty(request.headers, devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER)
+
+          const peer = request.socket?.remoteAddress
+          if (peer && readRuntimeSecret('NUXT_SECRET')) {
+            request.headers[devIngressPeerProof.DEV_INGRESS_PEER_HEADER] = peer
+            request.headers[devIngressPeerProof.DEV_INGRESS_PEER_PROOF_HEADER] = devIngressPeerProof.createDevIngressPeerProof(peer)
+          }
+
+          next()
+        })
+      },
+    }
+  : undefined
 
 const clientIpRuntimeConfig = {
   clientIpMode: process.env.NUXT_CLIENT_IP_MODE ?? CLIENT_IP_MODE_LOCAL_DEVELOPMENT,
@@ -9,21 +38,82 @@ const clientIpRuntimeConfig = {
   readonly trustedIngressCidrs: string
 }
 
+const publicDevHmrEnabled = process.env.NODE_ENV === 'development'
+  && process.env.ATLAS_PUBLIC_DEV_HMR === 'true'
+
 // https://nuxt.com/docs/api/configuration/nuxt-config
 export default defineNuxtConfig({
   // Nuxt 4: keep Nuxt 3-style folder layout (srcDir at project root,
   // app code under `app/`). See: https://nuxt.com/docs/4.x/getting-started/upgrade
   srcDir: '.',
 
+  // Keep Nuxt's generated DEV state off the repository bind mount. This path
+  // is relative to the Web root and lives in the existing node_modules volume.
+  ...(process.env.NODE_ENV === 'development' ? {
+    buildDir: 'node_modules/.cache/nuxt-build',
+  } : {}),
+
   dir: {
     app: 'app',
   },
 
+  app: {
+    head: {
+      link: [
+        { rel: 'icon', href: '/favicon.ico' },
+      ],
+    },
+  },
+
   css: ['~/assets/css/main.css', '~/app/design-system/utilities.css'],
+
+  // Light is the fallback for users without a stored preference. Cookie
+  // storage is SSR-readable so saved Dark/System choices survive reloads
+  // without a client-only hydration correction.
+  colorMode: {
+    preference: 'light',
+    fallback: 'light',
+    storage: 'cookie',
+    storageKey: 'nuxt-color-mode',
+    classPrefix: '',
+    classSuffix: '',
+    dataValue: '',
+  },
+
   vite: {
-    plugins: [tailwindcss()],
+    plugins: [tailwindcss(), ...(devIngressPeerPlugin ? [devIngressPeerPlugin] : [])],
     optimizeDeps: {
       include: ['qrcode'],
+    },
+    server: {
+      watch: {
+        // Polling keeps HMR reliable for the Windows -> Podman/WSL bind mount.
+        usePolling: process.env.NODE_ENV === 'development',
+        interval: 300,
+      },
+      ...(process.env.NODE_ENV === 'development' ? {
+        // Vite's versioned dependency URLs are mutable across DEV restarts;
+        // never let the public DEV ingress cache those module responses.
+        headers: {
+          'Cache-Control': 'no-store',
+        },
+      } : {}),
+      // The Cloudflare Tunnel terminates HTTPS and forwards the browser to
+      // Nuxt's internal port 3001. These values are emitted only for the
+      // explicit public fast-dev process; production builds keep the default
+      // Vite configuration untouched. Nuxt's typed Vite surface exposes the
+      // compatible hmr alias; Vite forwards these values to its WebSocket
+      // server and the browser-side client.
+      ...(publicDevHmrEnabled ? {
+        // Vite rejects the public HTTPS Host header by default when the
+        // development server is behind Cloudflare Tunnel.
+        allowedHosts: ['app.atlasauth.xyz'],
+        hmr: {
+          protocol: 'wss',
+          host: 'app.atlasauth.xyz',
+          clientPort: 443,
+        },
+      } : {}),
     },
   },
 
@@ -48,7 +138,7 @@ export default defineNuxtConfig({
   },
 
   devtools: {
-    enabled: true,
+    enabled: process.env.NODE_ENV !== 'production',
   },
 
   experimental: {
@@ -80,21 +170,24 @@ export default defineNuxtConfig({
   },
 
   runtimeConfig: {
-    // Server-only values. In production, Nuxt ONLY applies runtime overrides
-    // from `NUXT_`-prefixed environment variables that match these keys
-    // (camelCase -> UPPER_SNAKE): NUXT_API_BASE_URL, NUXT_AUTH_SERVER_BASE_URL,
-    // NUXT_SECRET, NUXT_WEB_DB_URL. Those canonical names are provided by
-    // `.env.production` / the container environment — see
-    // `.env.production.example`.
-    //
-    // The `process.env` expressions below are build/dev-time defaults only.
-    // The non-canonical names (API_BASE_URL, NUXT_AUTHSERVER_BASE_URL,
-    // WEB_DATABASE_URL) are legacy development fallbacks for existing local
-    // `.env` files; production must use the canonical `NUXT_*` names.
-    apiBaseUrl: process.env.NUXT_API_BASE_URL || process.env.API_BASE_URL || '',
+    // Server-only challenge-cookie namespace. The active value is supplied
+    // at runtime through NUXT_AUTH_CHALLENGE_COOKIE_NAME.
+    authChallengeCookieName: '',
+    // Development-only browser bridge for the local OIDC provider. The
+    // provider remains reachable to AuthServer through the Compose network;
+    // browsers use a same-origin Web route so Windows/Podman port forwarding
+    // is not part of the OAuth proof.
+    localOAuthProviderBaseUrl: process.env.NUXT_LOCAL_OAUTH_PROVIDER_BASE_URL || '',
+    // Server-only sensitive-action re-authentication challenge namespace.
+    // The active value is supplied at runtime through
+    // NUXT_SENSITIVE_REAUTH_COOKIE_NAME.
+    sensitiveReauthCookieName: '',
+    // Server-only endpoint configuration. Server secrets are loaded from
+    // private runtime files after the Nitro process starts
     authServerBaseUrl: process.env.NUXT_AUTH_SERVER_BASE_URL || process.env.NUXT_AUTHSERVER_BASE_URL || '',
-    secret: process.env.NUXT_SECRET || '',
-    webDbUrl: process.env.NUXT_WEB_DB_URL || process.env.WEB_DATABASE_URL || '',
+    authServerCaFile: process.env.NUXT_AUTH_SERVER_CA_FILE || '',
+    secret: '',
+    webDbUrl: '',
     // Deployment environment (development | staging | production). Read
     // from `APP_ENV` or `NODE_ENV` at build/dev time; overridable at
     // runtime via `NUXT_APP_ENV` for container/test environments that
@@ -104,14 +197,21 @@ export default defineNuxtConfig({
     trustedIngressCidrs: clientIpRuntimeConfig.trustedIngressCidrs,
     // Public values are exposed to the browser.
     public: {
-      appName: process.env.NUXT_PUBLIC_APP_NAME || 'AdvancedAuth',
+      appName: process.env.NUXT_PUBLIC_APP_NAME || 'Application',
+      appLogo: '',
       appTagline: process.env.NUXT_PUBLIC_APP_TAGLINE || '',
       webUrl: process.env.NUXT_PUBLIC_WEB_URL || 'http://localhost:3001',
+      postAuthRoute: '',
       turnstileSiteKey: process.env.NUXT_PUBLIC_TURNSTILE_SITE_KEY || '',
     },
   },
 
   routeRules: {
+    ...Object.fromEntries(['/admin', '/admin/**', '/api/bff/admin/**'].map(path => [path, {
+      prerender: false,
+      cache: false,
+      headers: { 'Cache-Control': 'private, no-store' },
+    }])),
     '/**': {
       headers: {
         'Content-Security-Policy': "base-uri 'none'; default-src 'self'; frame-ancestors 'none'; frame-src 'self' https://challenges.cloudflare.com; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; img-src 'self' data: blob: https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; font-src 'self' data:; object-src 'none'",

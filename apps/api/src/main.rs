@@ -14,11 +14,51 @@
 //! tests without re-implementing the boot sequence.
 
 use anyhow::Context;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use api::{
     build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
 };
+
+mod transport;
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("received Ctrl+C; starting graceful shutdown"),
+            Err(error) => {
+                tracing::error!(%error, "failed to install Ctrl+C handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => match signal.recv().await {
+                Some(()) => tracing::info!("received SIGTERM; starting graceful shutdown"),
+                None => {
+                    tracing::error!("SIGTERM listener closed before receiving a signal");
+                    std::future::pending::<()>().await;
+                }
+            },
+            Err(error) => {
+                tracing::error!(%error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -40,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         .validate_production()
         .context("production secret validation failed")?;
     let bind_addr = config.bind_addr();
+    let tls_config = transport::load_tls_config(&config.app_env).await?;
 
     tracing::info!(
         env = %config.app_env,
@@ -82,6 +123,12 @@ async fn main() -> anyhow::Result<()> {
                  Set GOOGLE_OAUTH_REDIRECT_URL in your environment."
             );
         }
+        if config.google_sensitive_reauth_redirect_url.is_empty() {
+            anyhow::bail!(
+                "GOOGLE_OAUTH_ENABLED=true but GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL is empty. \
+                 Set GOOGLE_SENSITIVE_REAUTH_REDIRECT_URL in your environment."
+            );
+        }
         tracing::info!("Google OAuth is enabled");
     } else {
         tracing::info!(
@@ -89,17 +136,31 @@ async fn main() -> anyhow::Result<()> {
         );
     };
 
+    let google_oidc = if config.google_oauth_enabled {
+        let provider = api::modules::oauth::GoogleOidcProvider::discover_with_endpoints_and_sensitive_redirect(
+            config.google_client_id.clone(),
+            config.google_client_secret.clone(),
+            config.google_oauth_redirect_url.clone(),
+            config.google_sensitive_reauth_redirect_url.clone(),
+            config.google_oidc_discovery_url.clone(),
+            config.google_oauth_userinfo_url.clone(),
+        )
+        .await
+        .context("failed to establish trusted Google OIDC provider")?;
+        tracing::info!("trusted Google OIDC provider initialized");
+        Some(Arc::new(provider))
+    } else {
+        None
+    };
+
     // ── Email provider boot validation ───────────────────────────
     //
-    // `EMAIL_PROVIDER=log` writes verification codes to the tracing
-    // output — acceptable in development, never in production.
+    // `EMAIL_PROVIDER=log` records only non-secret delivery metadata.
     // Misconfigured `log`/`smtp` providers fail fast here (via
     // `DynEmailSender::from_config`) rather than on the first send.
     if config.email_provider == "log" && config.app_env == "production" {
         anyhow::bail!(
-            "EMAIL_PROVIDER=log is not allowed when APP_ENV=production — \
-             verification codes would be written to logs. \
-             Use EMAIL_PROVIDER=smtp (or disabled)."
+            "EMAIL_PROVIDER=log is not allowed when APP_ENV=production. Use EMAIL_PROVIDER=smtp (or disabled)."
         );
     }
     let email_sender = DynEmailSender::from_config(&config).map_err(|err| {
@@ -159,24 +220,75 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(config, pool, redis_client, oauth_client, email_sender);
-    let app = build_app(state);
-
+    let state = AppState::new_with_google_oidc(
+        config,
+        pool,
+        redis_client,
+        oauth_client,
+        email_sender,
+        google_oidc,
+    );
+    tokio::spawn(api::modules::registration::worker_loop(state.clone()));
+    let app = build_app(state.clone());
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
-
     let local_addr = listener
         .local_addr()
         .context("listener has no local address")?;
     tracing::info!(%local_addr, "listening");
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .context("axum::serve terminated unexpectedly")?;
+    let (mail_shutdown, mail_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut mail_worker = tokio::spawn(api::administrative_email_worker(
+        state.clone(),
+        mail_shutdown_rx,
+    ));
+
+    let serve_result = if let Some(tls_config) = tls_config {
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        let shutdown_mail = mail_shutdown.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = shutdown_mail.send(true);
+            shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(50)));
+        });
+        let std_listener = listener
+            .into_std()
+            .context("failed to prepare the TLS listener")?;
+        axum_server::from_tcp_rustls(std_listener, tls_config)
+            .context("failed to configure the TLS listener")?
+            .handle(handle)
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .context("TLS API server terminated unexpectedly")
+    } else {
+        let shutdown_mail = mail_shutdown.clone();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_mail.send(true);
+        })
+        .await
+        .context("axum::serve terminated unexpectedly")
+    };
+
+    let _ = mail_shutdown.send(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(55), &mut mail_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!(
+            category = "administrative_email_worker_stopped",
+            "administrative email worker stopped unexpectedly"
+        ),
+        Err(_) => {
+            mail_worker.abort();
+            let _ = mail_worker.await;
+        }
+    }
+    serve_result?;
 
     Ok(())
 }

@@ -8,16 +8,26 @@ import {
 } from '../../server/utils/client-ip-request'
 import { buildAuthServerHeaders } from '../../server/utils/auth-client-headers'
 import { isOAuthCallbackResponse } from '../../server/utils/auth-validators'
+import { resolvePostAuthRoute } from '../../utils/post-auth-route'
+import { normalizeAuthUser } from '../../utils/auth-identity'
 import { extractFunctionBody, readWebSource, transpileTs } from '../logout-session-sync/helpers'
 
 type HeaderValue = string | readonly string[] | undefined
 type FakeEvent = ClientIpRequestEvent & {
   readonly query: Readonly<Record<string, unknown>>
+  readonly oauthBrowserProof?: string
+  readonly existingAuthJsSession?: string
 }
 type FetchCall = { readonly url: string; readonly init: RequestInit }
 type Redirect = { readonly location: string; readonly status: number }
 type RouteHandler = (event: FakeEvent) => Promise<unknown>
 type RouteKind = 'initiation' | 'callback'
+type OAuthCookieSpy = {
+  readonly generatedProofs: string[]
+  readonly setProofs: string[]
+  readonly challengeTokens?: string[]
+  clearCount: number
+}
 
 class FakeBffError extends Error { override readonly name = 'FakeBffError'; constructor(readonly statusCode: number, readonly statusMessage: string) { super(statusMessage) } }
 
@@ -40,14 +50,23 @@ const CALLBACK_PAYLOAD = {
   tokens: { access_token: 'access-token', refresh_token: 'refresh-token' },
 }
 
+const CALLBACK_CHALLENGE_PAYLOAD = {
+  user: { id: 'user-1', email: 'user@example.com', name: 'User' },
+  challenge_token: 'challenge-token',
+  challenge_type: 'totp',
+}
+
 function makeEvent(
   peer: string | undefined,
   headers: Readonly<Record<string, HeaderValue>> = FORGED_HEADERS,
   query: Readonly<Record<string, unknown>> = {},
+  browserProof: string | null = 'browser-proof',
 ): FakeEvent {
   return {
     node: { req: { headers, socket: { remoteAddress: peer } } },
     query,
+    existingAuthJsSession: 'existing-authjs-session',
+    ...(browserProof === null ? {} : { oauthBrowserProof: browserProof }),
   }
 }
 
@@ -67,6 +86,8 @@ function evaluateRoute(
   response: object,
   redirects: Redirect[],
   sessionCorrelationIds: string[],
+  postAuthRoute: unknown = undefined,
+  cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 },
 ): RouteHandler {
   const relativePath = kind === 'initiation'
     ? 'server/api/bff/auth/oauth/google.get.ts'
@@ -78,6 +99,19 @@ function evaluateRoute(
     buildAuthServerHeaders,
     getCanonicalClientIp: (event: ClientIpRequestEvent) => extractCanonicalClientIp(event, config),
     isClientIpBoundaryError,
+    OAUTH_BROWSER_PROOF_HEADER: 'X-Auth-OAuth-Browser-Proof',
+    generateOAuthBrowserProof: () => {
+      const proof = `generated-proof-${cookieSpy.generatedProofs.length + 1}`
+      cookieSpy.generatedProofs.push(proof)
+      return proof
+    },
+    setOAuthBrowserProofCookie: (_event: FakeEvent, proof: string) => {
+      cookieSpy.setProofs.push(proof)
+    },
+    getOAuthBrowserProofCookie: (event: FakeEvent) => event.oauthBrowserProof,
+    clearOAuthBrowserProofCookie: () => {
+      cookieSpy.clearCount += 1
+    },
     BffErrorCode: { RATE_LIMITED: 'RATE_LIMITED', SERVER_ERROR: 'SERVER_ERROR' },
     getH3ErrorMessage: (error: unknown) => error instanceof FakeBffError ? error.statusMessage : undefined,
     sendBffError: (_event: FakeEvent, code: string, status: number): never => {
@@ -88,7 +122,7 @@ function evaluateRoute(
       redirects.push(redirect)
       return redirect
     },
-    fetch: async (url: string, init: RequestInit): Promise<object> => {
+    fetchAuthServer: async (url: string, init: RequestInit): Promise<object> => {
       calls.push({ url, init })
       return response
     },
@@ -98,12 +132,19 @@ function evaluateRoute(
       return typeof value === 'string' ? value : undefined
     },
     isOAuthCallbackResponse,
+    resolvePostAuthRoute,
+    useRuntimeConfig: () => ({ public: { postAuthRoute } }),
     emitTiming: () => undefined,
     genCorrelationId: () => 'correlation-test',
-    createBffSession: async (_event: FakeEvent, _user: unknown, _tokens: unknown, correlationId: string) => {
+    finalizeBffSession: async (_event: FakeEvent, _user: unknown, _tokens: unknown, options: { correlationId?: string }) => {
+      const correlationId = options.correlationId
+      if (!correlationId) throw new Error('missing OAuth correlation ID')
       sessionCorrelationIds.push(correlationId)
     },
-    setChallengeCookie: () => undefined,
+    setChallengeCookie: (_event: FakeEvent, token: string) => {
+      cookieSpy.challengeTokens?.push(token)
+    },
+    normalizeAuthUser,
   }
   const names = Object.keys(scope)
   const factory = Function(...names, `return (${snippet.trim().replace(/;$/, '')})`)
@@ -141,6 +182,7 @@ test('OAuth initiation forwards one canonical IP and preserves the upstream redi
   // Given: a trusted ingress peer and forged public/internal client-IP headers.
   const calls: FetchCall[] = []
   const redirects: Redirect[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
   const handler = evaluateRoute(
     'initiation',
     trustedConfig(),
@@ -148,6 +190,8 @@ test('OAuth initiation forwards one canonical IP and preserves the upstream redi
     makeResponse(302, undefined, 'https://accounts.google.test/consent'),
     redirects,
     [],
+    undefined,
+    cookieSpy,
   )
 
   // When: the manual initiation route forwards the OAuth request.
@@ -161,7 +205,33 @@ test('OAuth initiation forwards one canonical IP and preserves the upstream redi
   assert.equal(call.url, 'http://auth.test/auth/oauth/google')
   const headers = assertSanitizedHeaders(call, '203.0.113.10')
   assert.equal(headers.get('accept'), 'application/json')
+  assert.equal(headers.get('x-auth-oauth-browser-proof'), cookieSpy.setProofs[0])
+  assert.equal(cookieSpy.generatedProofs.length, 1)
+  assert.deepEqual(cookieSpy.setProofs, [cookieSpy.generatedProofs[0]])
+  assert.equal(result.location.includes(cookieSpy.generatedProofs[0] ?? ''), false)
   assert.equal(call.init.redirect, 'manual')
+})
+
+test('OAuth initiation does not commit a browser proof when AuthServer does not return a provider redirect', async () => {
+  const calls: FetchCall[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+  const handler = evaluateRoute(
+    'initiation',
+    trustedConfig(),
+    calls,
+    makeResponse(503, { error: 'unavailable' }),
+    [],
+    [],
+    undefined,
+    cookieSpy,
+  )
+
+  assert.deepEqual(
+    await handler(makeEvent('198.51.100.7')),
+    { location: '/login?error=oauth', status: 302 },
+  )
+  assert.equal(cookieSpy.generatedProofs.length, 1)
+  assert.deepEqual(cookieSpy.setProofs, [])
 })
 
 test('OAuth callback forwards canonical IP, correlation ID, User-Agent, query, and response semantics', async () => {
@@ -169,6 +239,7 @@ test('OAuth callback forwards canonical IP, correlation ID, User-Agent, query, a
   const calls: FetchCall[] = []
   const redirects: Redirect[] = []
   const sessionCorrelationIds: string[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
   const handler = evaluateRoute(
     'callback',
     trustedConfig(),
@@ -176,6 +247,8 @@ test('OAuth callback forwards canonical IP, correlation ID, User-Agent, query, a
     makeResponse(200, CALLBACK_PAYLOAD),
     redirects,
     sessionCorrelationIds,
+    undefined,
+    cookieSpy,
   )
   const event = makeEvent(
     '198.51.100.7',
@@ -201,6 +274,255 @@ test('OAuth callback forwards canonical IP, correlation ID, User-Agent, query, a
   assert.equal(call.init.method, 'GET')
   assert.equal(call.init.body, undefined)
   assert.deepEqual(sessionCorrelationIds, ['correlation-test'])
+  assert.equal(cookieSpy.clearCount, 1)
+})
+
+test('OAuth callback binds AuthServer forwarding and finalization to the same browser proof', async () => {
+  const initiationCalls: FetchCall[] = []
+  const initiationCookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+  const initiationHandler = evaluateRoute(
+    'initiation',
+    trustedConfig(),
+    initiationCalls,
+    makeResponse(302, undefined, 'https://accounts.google.test/consent'),
+    [],
+    [],
+    undefined,
+    initiationCookieSpy,
+  )
+  await initiationHandler(makeEvent('198.51.100.7'))
+
+  const browserProof = initiationCookieSpy.setProofs[0]
+  assert.ok(browserProof)
+
+  const callbackCalls: FetchCall[] = []
+  const sessionCorrelationIds: string[] = []
+  const callbackCookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+  const callbackHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    callbackCalls,
+    makeResponse(200, CALLBACK_PAYLOAD),
+    [],
+    sessionCorrelationIds,
+    '/home',
+    callbackCookieSpy,
+  )
+
+  const result = await callbackHandler(
+    makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }, browserProof),
+  )
+
+  assert.deepEqual(result, { location: '/home', status: 302 })
+  assert.equal(new Headers(firstCall(callbackCalls).init.headers).get('x-auth-oauth-browser-proof'), browserProof)
+  assert.deepEqual(sessionCorrelationIds, ['correlation-test'])
+  assert.equal(callbackCookieSpy.clearCount, 1)
+})
+
+test('OAuth callback preserves the existing 2FA challenge path without Auth.js finalization', async () => {
+  const calls: FetchCall[] = []
+  const redirects: Redirect[] = []
+  const sessionCorrelationIds: string[] = []
+  const cookieSpy: OAuthCookieSpy = {
+    generatedProofs: [],
+    setProofs: [],
+    challengeTokens: [],
+    clearCount: 0,
+  }
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    calls,
+    makeResponse(200, CALLBACK_CHALLENGE_PAYLOAD),
+    redirects,
+    sessionCorrelationIds,
+    undefined,
+    cookieSpy,
+  )
+
+  const result = await handler(
+    makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }),
+  )
+
+  assert.deepEqual(result, { location: '/2fa/challenge', status: 302 })
+  assert.deepEqual(cookieSpy.challengeTokens, ['challenge-token'])
+  assert.deepEqual(sessionCorrelationIds, [])
+  assert.equal(cookieSpy.clearCount, 1)
+  assert.equal(calls.length, 1)
+})
+
+test('OAuth provider cancellation forwards the proof, consumes no Auth.js session, and clears only the proof slot', async () => {
+  const calls: FetchCall[] = []
+  const sessionCorrelationIds: string[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    calls,
+    makeResponse(400, { error: 'oauth authorization denied' }),
+    [],
+    sessionCorrelationIds,
+    '/home',
+    cookieSpy,
+  )
+  const event = makeEvent(
+    '198.51.100.7',
+    FORGED_HEADERS,
+    { error: 'access_denied', state: 'cancel-state' },
+  )
+
+  const result = await handler(event)
+
+  assert.deepEqual(result, { location: '/login?error=oauth', status: 302 })
+  assert.equal(
+    firstCall(calls).url,
+    'http://auth.test/auth/oauth/google/callback?error=access_denied&state=cancel-state',
+  )
+  assert.equal(new Headers(firstCall(calls).init.headers).get('x-auth-oauth-browser-proof'), 'browser-proof')
+  assert.deepEqual(sessionCorrelationIds, [])
+  assert.equal(cookieSpy.clearCount, 1)
+  assert.equal(event.existingAuthJsSession, 'existing-authjs-session')
+})
+
+test('OAuth callback rejects missing or different browser proofs before AuthServer and finalization', async () => {
+  for (const [label, proof] of [['missing', null], ['different', 'different-browser-proof']] as const) {
+    const calls: FetchCall[] = []
+    const sessionCorrelationIds: string[] = []
+    const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+    const handler = evaluateRoute(
+      'callback',
+      trustedConfig(),
+      calls,
+      proof === null
+        ? makeResponse(200, CALLBACK_PAYLOAD)
+        : makeResponse(400, { error: 'state mismatch' }),
+      [],
+      sessionCorrelationIds,
+      '/home',
+      cookieSpy,
+    )
+
+    const event = makeEvent(
+      '198.51.100.7',
+      FORGED_HEADERS,
+      { code: 'code', state: 'state' },
+      proof,
+    )
+    const result = await handler(event)
+
+    assert.deepEqual(result, { location: '/login?error=oauth', status: 302 }, label)
+    assert.equal(calls.length, proof === null ? 0 : 1, label)
+    assert.deepEqual(sessionCorrelationIds, [], label)
+    assert.equal(cookieSpy.clearCount, 1, label)
+    assert.equal(event.existingAuthJsSession, 'existing-authjs-session', label)
+  }
+})
+
+test('a second successful OAuth initiation replaces the single browser proof slot', async () => {
+  const calls: FetchCall[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+  const handler = evaluateRoute(
+    'initiation',
+    trustedConfig(),
+    calls,
+    makeResponse(302, undefined, 'https://accounts.google.test/consent'),
+    [],
+    [],
+    undefined,
+    cookieSpy,
+  )
+
+  await handler(makeEvent('198.51.100.7'))
+  await handler(makeEvent('198.51.100.7'))
+
+  assert.equal(cookieSpy.generatedProofs.length, 2)
+  assert.notEqual(cookieSpy.generatedProofs[0], cookieSpy.generatedProofs[1])
+  assert.deepEqual(cookieSpy.setProofs, cookieSpy.generatedProofs)
+
+  const firstAttemptCallbackCalls: FetchCall[] = []
+  const firstAttemptHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    firstAttemptCallbackCalls,
+    makeResponse(400, { error: 'state mismatch' }),
+    [],
+    [],
+    '/home',
+  )
+  assert.deepEqual(
+    await firstAttemptHandler(
+      makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'first-code', state: 'first-state' }, cookieSpy.setProofs[1]),
+    ),
+    { location: '/login?error=oauth', status: 302 },
+  )
+  assert.equal(firstAttemptCallbackCalls.length, 1)
+})
+
+test('OAuth callback uses a configured internal post-auth route after creating the session', async () => {
+  const calls: FetchCall[] = []
+  const redirects: Redirect[] = []
+  const sessionCorrelationIds: string[] = []
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    calls,
+    makeResponse(200, CALLBACK_PAYLOAD),
+    redirects,
+    sessionCorrelationIds,
+    '/home',
+  )
+
+  const result = await handler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }))
+
+  assert.deepEqual(sessionCorrelationIds, ['correlation-test'])
+  assert.deepEqual(result, { location: '/home', status: 302 })
+  assert.deepEqual(redirects, [result])
+})
+
+test('OAuth callback falls back to /dashboard for an invalid configured route', async () => {
+  const handler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(200, CALLBACK_PAYLOAD),
+    [],
+    [],
+    'https://evil.example',
+  )
+
+  const result = await handler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' }))
+
+  assert.deepEqual(result, { location: '/dashboard', status: 302 })
+})
+
+test('OAuth callback errors never use the configured post-auth route', async () => {
+  const missingQueryHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(200, CALLBACK_PAYLOAD),
+    [],
+    [],
+    '/home',
+  )
+  const upstreamErrorHandler = evaluateRoute(
+    'callback',
+    trustedConfig(),
+    [],
+    makeResponse(500, { error: 'upstream failure' }),
+    [],
+    [],
+    '/home',
+  )
+
+  assert.deepEqual(await missingQueryHandler(makeEvent('198.51.100.7', FORGED_HEADERS)), {
+    location: '/login?error=oauth',
+    status: 302,
+  })
+  assert.deepEqual(await upstreamErrorHandler(makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' })), {
+    location: '/login?error=oauth',
+    status: 302,
+  })
 })
 
 test('explicit local development uses only the direct peer for manual OAuth initiation', async () => {
@@ -270,6 +592,7 @@ for (const kind of ['initiation', 'callback'] as const) {
       makeResponse(429, { error: 'rate limited' }),
       [],
       [],
+      '/home',
     )
 
     // When/Then: the route rethrows the typed BFF 429 instead of redirecting or remapping it.

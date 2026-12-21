@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { refreshAuthMe } from '~/composables/useAuthMe'
+import { displayAuthIdentity, shouldShowAuthIdentityLoadError } from '~/utils/auth-identity'
+import { normalizeRequiredNamePart } from '~/utils/name-validation'
+import type { AuthMeResponse } from '~/composables/useAuthMe'
+import { isConfirmedSessionLoss } from '~/composables/useAuthSessionLoss'
+import { normalizeThemePreference } from '~/utils/theme'
+import type { ThemeMode } from '~/utils/theme'
 
 definePageMeta({
   layout: 'authenticated',
@@ -7,6 +12,7 @@ definePageMeta({
 })
 
 const { toast, toastClass } = useScopedToast('settings')
+const { handleSessionLoss } = useAuthSessionLoss()
 const compactSettingsCardUi = {
   body: 'px-6 py-4 sm:px-7 sm:py-4',
 }
@@ -33,6 +39,12 @@ function getBffErrorMessage(err: unknown, fallback: string): string {
   return fallback
 }
 
+async function handleConfirmedSessionLoss(err: unknown): Promise<boolean> {
+  if (!import.meta.client || !isConfirmedSessionLoss(err)) return false
+  await handleSessionLoss()
+  return true
+}
+
 // Use Sidebase Auth state for identity fields (id, email, name).
 // The layout's SSR /me call already populates useAuth() on first
 // mount; subsequent navigations are refreshed by the auth-refresh
@@ -48,14 +60,11 @@ const user = computed(() => {
 
 const fetchStatus = computed(() => authStatus.value)
 const hasError = computed(() => false) // useAuth() has no error state; layout handles auth failures
-const isHydrated = ref(false)
-onMounted(() => {
-  isHydrated.value = true
-})
 
 const {
   data: authMeData,
   pending: authMePending,
+  error: authMeError,
 } = useAuthMe()
 
 type EmailVerificationState = 'loading' | 'verified' | 'unverified'
@@ -74,89 +83,53 @@ const displayedEmail = computed(() => authMeData.value?.user?.email ?? user.valu
 const isGoogleManagedAccount = computed(() =>
   !authMePending.value && authMeData.value?.user?.has_password === false,
 )
+const canEditName = computed(() =>
+  !authMePending.value && authMeData.value?.user?.has_password === true,
+)
+const showNameLoadError = computed(() => shouldShowAuthIdentityLoadError(authMeData.value, authMeError.value))
 
-// App Profile
-const {
-  profile,
-  pending: profilePending,
-  error: profileError,
-  refresh: refreshProfile,
-  updateProfile,
-} = useProfile()
+// AuthServer owns identity; opening the form never infers legacy name parts.
+const fullName = computed(() => displayAuthIdentity(authMeData.value?.user) ?? t('settings.fullName.empty'))
+const isNameModalOpen = ref(false)
+const firstName = ref('')
+const lastName = ref('')
+const isSavingName = ref(false)
+const nameSaveError = ref<string | null>(null)
+const nameSubmitted = ref(false)
+const firstNameError = computed(() => nameSubmitted.value && !normalizeRequiredNamePart(firstName.value) ? t('settings.fullName.invalid') : undefined)
+const lastNameError = computed(() => nameSubmitted.value && !normalizeRequiredNamePart(lastName.value) ? t('settings.fullName.invalid') : undefined)
 
-const localProfile = ref({
-  display_name: '',
-})
+function openNameModal() {
+  firstName.value = authMeData.value?.user?.firstName ?? ''
+  lastName.value = authMeData.value?.user?.lastName ?? ''
+  nameSaveError.value = null
+  nameSubmitted.value = false
+  isNameModalOpen.value = true
+}
 
-const isSavingProfile = ref(false)
-const profileSaveError = ref<string | null>(null)
-
-watchEffect(() => {
-  if (profile.value) {
-    localProfile.value.display_name = profile.value.display_name ?? ''
-  }
-})
-
-async function saveProfile() {
-  isSavingProfile.value = true
-  profileSaveError.value = null
-
-  const submittedName = localProfile.value.display_name
-
+async function saveName() {
+  if (isSavingName.value) return
+  nameSubmitted.value = true
+  const first = normalizeRequiredNamePart(firstName.value)
+  const last = normalizeRequiredNamePart(lastName.value)
+  if (!first || !last) return
+  isSavingName.value = true
+  nameSaveError.value = null
   try {
-    const result = await updateProfile({
-      display_name: submittedName || null,
+    const result = await $fetch<AuthMeResponse>('/api/bff/auth/me', {
+      method: 'PATCH', body: { firstName: first, lastName: last },
     })
-    // Use the PATCH response as the immediate source of truth for local
-    // state so the card and modal never show a stale cached value.
-    const updatedDisplayName = result.profile.display_name ?? ''
-    localProfile.value.display_name = updatedDisplayName
-    await refreshProfile()
-    await refreshAuthMe()
-    // Re-apply the response value after the refresh in case the 30s cache
-    // briefly served stale data and the watchEffect wrote it back.
-    localProfile.value.display_name = updatedDisplayName
-    toast.add({
-      title: t('settings.displayName.toasts.updated'),
-      icon: 'i-lucide-check-circle-2',
-      color: 'success',
-      class: toastClass,
-    })
+    // Replace the existing shared AUTH_ME_KEY data with the authoritative response.
+    authMeData.value = result
+    isNameModalOpen.value = false
+    toast.add({ title: t('settings.fullName.updated'), icon: 'i-lucide-check-circle-2', color: 'success', class: toastClass })
   }
   catch (err) {
-    profileSaveError.value = getBffErrorMessage(err, t('settings.displayName.errors.saveDescription'))
-    toast.add({
-      title: t('settings.displayName.errors.updateTitle'),
-      description: profileSaveError.value,
-      icon: 'i-lucide-circle-alert',
-      color: 'error',
-      class: toastClass,
-    })
+    if (await handleConfirmedSessionLoss(err)) return
+    nameSaveError.value = getBffErrorMessage(err, t('settings.fullName.saveError'))
   }
   finally {
-    isSavingProfile.value = false
-  }
-}
-
-// Display name modal
-const isDisplayNameModalOpen = ref(false)
-const modalDisplayName = ref('')
-
-function openDisplayNameModal() {
-  modalDisplayName.value = localProfile.value.display_name ?? ''
-  profileSaveError.value = null
-  isDisplayNameModalOpen.value = true
-}
-
-function closeDisplayNameModal() {
-  isDisplayNameModalOpen.value = false
-}
-
-async function saveDisplayNameFromModal() {
-  localProfile.value.display_name = modalDisplayName.value
-  await saveProfile()
-  if (!profileSaveError.value) {
-    isDisplayNameModalOpen.value = false
+    isSavingName.value = false
   }
 }
 
@@ -165,15 +138,20 @@ const {
   preferences,
   pending: preferencesPending,
   error: preferencesError,
-  refresh: refreshPreferences,
   updatePreferences,
 } = usePreferences()
+
+watch([authMeError, preferencesError], (errors) => {
+  if (!import.meta.client) return
+  const confirmedLoss = errors.find(error => isConfirmedSessionLoss(error))
+  if (confirmedLoss) void handleSessionLoss()
+}, { immediate: true })
 
 const colorMode = useColorMode()
 const { setLocale, t } = useI18n()
 
 const localPreferences = ref<{ theme: string; locale: SupportedWebLocale; timezone: string }>({
-  theme: colorMode.preference,
+  theme: normalizeThemePreference(colorMode.preference),
   locale: DEFAULT_WEB_LOCALE,
   timezone: '',
 })
@@ -188,7 +166,7 @@ const localeOptions = computed<LocaleOption[]>(() => [
   { label: t('settings.language.spanish'), value: 'es' },
 ])
 
-type ThemePreference = 'system' | 'light' | 'dark'
+type ThemePreference = ThemeMode
 
 interface ThemeOption {
   readonly label: string
@@ -196,21 +174,16 @@ interface ThemeOption {
   readonly icon: string
 }
 
-const systemThemeOption = computed<ThemeOption>(() => ({
-  label: t('settings.appearance.system'),
-  value: 'system',
-  icon: 'i-lucide-monitor',
-}))
-
 const themeOptions = computed<ThemeOption[]>(() => [
-  systemThemeOption.value,
+  { label: t('settings.appearance.system'), value: 'system', icon: 'i-lucide-monitor' },
   { label: t('settings.appearance.light'), value: 'light', icon: 'i-lucide-sun' },
   { label: t('settings.appearance.dark'), value: 'dark', icon: 'i-lucide-moon' },
 ])
 
 const selectedThemeOption = computed<ThemeOption>({
   get() {
-    return themeOptions.value.find(option => option.value === colorMode.preference) ?? systemThemeOption.value
+    const preference = normalizeThemePreference(colorMode.preference)
+    return themeOptions.value.find(option => option.value === preference) ?? themeOptions.value[1]!
   },
   set(option) {
     colorMode.preference = option.value
@@ -272,14 +245,13 @@ watch(preferences, async (value) => {
   isSyncingThemeFromPreferences.value = true
   localPreferences.value.locale = normalizeWebLocale(value.locale)
   localPreferences.value.timezone = normalizeTimezoneValue(value.timezone)
-  localPreferences.value.theme = value.theme
-  colorMode.preference = value.theme
+  localPreferences.value.theme = normalizeThemePreference(value.theme)
   await nextTick()
   isSyncingThemeFromPreferences.value = false
 }, { immediate: true })
 
 watch(() => colorMode.preference, (newTheme) => {
-  localPreferences.value.theme = newTheme
+  localPreferences.value.theme = normalizeThemePreference(newTheme)
 })
 
 const isSavingTheme = ref(false)
@@ -323,7 +295,6 @@ async function saveLocale(locale: string) {
 
   try {
     await updatePreferences({ locale: normalizedLocale })
-    await refreshPreferences()
     await setLocale(normalizedLocale)
     localPreferences.value.locale = normalizeWebLocale(preferences.value?.locale ?? normalizedLocale)
     clearLocaleToasts()
@@ -335,6 +306,7 @@ async function saveLocale(locale: string) {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     localeSaveError.value = getBffErrorMessage(err, t('settings.language.errors.saveDescription'))
     clearLocaleToasts()
     toast.add({
@@ -356,7 +328,7 @@ function handleLocaleSelection(value: unknown): void {
   }
 }
 
-async function saveTheme(theme: string) {
+async function saveTheme(theme: string, previousTheme = preferences.value?.theme ?? 'system') {
   if (isSavingTheme.value) return
 
   isSavingTheme.value = true
@@ -366,8 +338,7 @@ async function saveTheme(theme: string) {
 
   try {
     await updatePreferences({ theme: submittedTheme })
-    await refreshPreferences()
-    localPreferences.value.theme = preferences.value?.theme ?? submittedTheme
+    localPreferences.value.theme = normalizeThemePreference(preferences.value?.theme ?? submittedTheme)
     clearThemeToasts()
     toast.add({
       title: t('settings.appearance.toasts.updated'),
@@ -377,6 +348,15 @@ async function saveTheme(theme: string) {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
+
+    // The runtime change is optimistic so the UI responds immediately. If
+    // account persistence fails, restore the previous account/runtime value.
+    const rollbackTheme = normalizeThemePreference(previousTheme)
+    if (colorMode.preference === submittedTheme) {
+      colorMode.preference = rollbackTheme
+    }
+    localPreferences.value.theme = rollbackTheme
     themeSaveError.value = getBffErrorMessage(err, t('settings.appearance.errors.saveDescription'))
     clearThemeToasts()
     toast.add({
@@ -398,21 +378,19 @@ watch(() => colorMode.preference, async (newTheme, oldTheme) => {
   if (!newTheme || newTheme === oldTheme) return
   if (newTheme === preferences.value?.theme) return
 
-  await saveTheme(newTheme)
+  await saveTheme(newTheme, oldTheme)
 })
 
 async function saveTimezone() {
   isSavingTimezone.value = true
   timezoneSaveError.value = null
 
-  // Snapshot the submitted value so we can re-apply it after the refresh —
-  // the in-memory preferences cache can still serve the pre-PATCH value for
-  // one tick, which would otherwise make the input visually revert.
+  // Snapshot the submitted value so the control remains stable while the
+  // PATCH response updates the shared preferences owner.
   const submittedTimezone = localPreferences.value.timezone
 
   try {
     await updatePreferences({ timezone: submittedTimezone })
-    await refreshPreferences()
     localPreferences.value.timezone = preferences.value?.timezone ?? submittedTimezone
     clearTimezoneToasts()
     toast.add({
@@ -423,6 +401,7 @@ async function saveTimezone() {
     })
   }
   catch (err) {
+    if (await handleConfirmedSessionLoss(err)) return
     timezoneSaveError.value = getBffErrorMessage(err, t('settings.timezone.errors.saveDescription'))
     clearTimezoneToasts()
     toast.add({
@@ -442,9 +421,9 @@ async function saveTimezone() {
 
 <template>
   <UToaster :expand="false">
-    <div class="mx-auto max-w-5xl space-y-4">
+    <div class="mx-auto w-full max-w-5xl space-y-4">
       <div v-if="fetchStatus === 'loading'" class="space-y-4">
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:items-center sm:gap-4">
             <div class="flex items-center gap-2">
               <h2 class="text-sm font-medium text-default">
@@ -456,10 +435,10 @@ async function saveTimezone() {
           </div>
         </UCard>
 
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
             <h2 class="text-sm font-medium text-default">
-              {{ $t('settings.displayName.label') }}
+              {{ $t('settings.fullName.label') }}
             </h2>
             <USkeleton class="h-10 w-full rounded-lg" />
             <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
@@ -470,7 +449,7 @@ async function saveTimezone() {
           v-for="label in ['Language', 'Appearance', 'Timezone']"
           :key="label"
           :ui="compactSettingsCardUi"
-          class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+          class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
             <div class="min-w-0 flex-1">
@@ -496,7 +475,7 @@ async function saveTimezone() {
 
       <template v-else-if="user">
         <!-- Email / Identity card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div
             :class="isGoogleManagedAccount
               ? 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4'
@@ -508,27 +487,21 @@ async function saveTimezone() {
                   Email
                 </h2>
                 <USkeleton
-                  v-if="!isHydrated"
+                  v-if="emailVerificationState === 'loading'"
                   class="h-5 w-16 rounded-full"
                 />
-                <template v-else>
-                  <USkeleton
-                    v-if="emailVerificationState === 'loading'"
-                    class="h-5 w-16 rounded-full"
-                  />
-                  <UBadge
-                    v-else-if="emailVerificationState === 'verified'"
-                    color="success"
-                    variant="subtle"
-                    label="Verified"
-                  />
-                  <UBadge
-                    v-else
-                    color="neutral"
-                    variant="subtle"
-                    label="Not verified"
-                  />
-                </template>
+                <UBadge
+                  v-else-if="emailVerificationState === 'verified'"
+                  color="success"
+                  variant="subtle"
+                  label="Verified"
+                />
+                <UBadge
+                  v-else
+                  color="neutral"
+                  variant="subtle"
+                  label="Not verified"
+                />
               </div>
             </div>
             <div class="min-w-0">
@@ -558,126 +531,71 @@ async function saveTimezone() {
           </div>
         </UCard>
 
-        <!-- Display name card -->
-        <UCard :ui="compactSettingsCardUi" class="!bg-surface !max-w-5xl !mx-auto">
+        <!-- Authoritative full name -->
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
           <div
-            v-if="!isHydrated"
-            class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4"
+            :class="canEditName
+              ? 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4'
+              : 'grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:items-center sm:gap-4'"
           >
-            <h2 class="text-sm font-medium text-default">
-              Display name
-            </h2>
-            <USkeleton class="h-10 w-full rounded-lg" />
-            <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
-          </div>
-
-          <template v-else>
-            <div v-if="profilePending" class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
-              <h2 class="text-sm font-medium text-default">
-                Display name
-              </h2>
-              <USkeleton class="h-10 w-full rounded-lg" />
-              <USkeleton class="h-8 w-full rounded-md sm:w-[8rem]" />
-            </div>
-
-            <UAlert
-              v-else-if="profileError"
-              role="alert"
-              color="error"
-              variant="soft"
-              :title="$t('settings.displayName.errors.loadTitle')"
-              :description="$t('settings.displayName.errors.loadDescription')"
+            <h2 class="text-sm font-medium text-default">{{ $t('settings.fullName.label') }}</h2>
+            <USkeleton v-if="authMePending && !authMeData?.user" class="h-10 w-full rounded-lg" />
+            <UInput
+              v-else
+              id="auth-full-name"
+              :model-value="fullName"
+              :aria-label="$t('settings.fullName.label')"
+              disabled
+              readonly
+              class="w-full"
             />
-
-            <div v-else>
-              <div class="grid gap-3 py-1 sm:grid-cols-[11rem_minmax(0,1fr)_8rem] sm:items-center sm:gap-4">
-                <div class="min-w-0">
-                  <h2 class="text-sm font-medium text-default">
-                    {{ $t('settings.displayName.label') }}
-                  </h2>
-                </div>
-                <div class="min-w-0">
-                  <UInput
-                    id="app-profile-display-name"
-                    :model-value="localProfile.display_name"
-                    :placeholder="$t('settings.displayName.placeholder')"
-                    disabled
-                    readonly
-                    class="w-full"
-                  />
-                </div>
-                <UButton
-                  class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
-                  size="xs"
-                  @click="openDisplayNameModal"
-                >
-                  {{ $t('settings.displayName.actions.update') }}
-                </UButton>
-              </div>
-            </div>
-          </template>
+            <UButton
+              v-if="canEditName"
+              class="btn-dark-secondary !h-8 !min-h-8 !rounded-md w-full shrink-0 whitespace-nowrap !px-2.5 text-[0.75rem]! sm:w-[8rem]"
+              size="xs"
+              @click="openNameModal"
+            >{{ $t('settings.fullName.edit') }}</UButton>
+          </div>
+          <p v-if="showNameLoadError" role="alert" class="mt-2 text-sm text-error">{{ $t('settings.fullName.loadError') }}</p>
         </UCard>
 
-        <!-- Display name update modal -->
         <UModal
-          v-model:open="isDisplayNameModalOpen"
-          :title="$t('settings.displayName.modal.title')"
-
-  :ui="{
-    overlay: 'bg-black/75',
-    content: 'bg-surface',
-    footer: 'justify-end',
-  }"
->
+          v-model:open="isNameModalOpen"
+          :title="$t('settings.fullName.edit')"
+          :dismissible="!isSavingName"
+          :close="!isSavingName"
+          :ui="{ overlay: 'bg-[var(--color-backdrop)]', content: 'bg-[var(--color-modal-surface)]', footer: 'justify-end' }"
+        >
           <template #body>
-            <div class="space-y-4">
-              <UAlert
-                v-if="profileSaveError"
-                role="alert"
-                color="error"
-                variant="soft"
-                :title="$t('settings.displayName.errors.saveTitle')"
-                :description="profileSaveError || ''"
-              />
-              <UFormField :label="$t('settings.displayName.label')" required>
-                <UInput
-                  v-model="modalDisplayName"
-                  :placeholder="$t('settings.displayName.placeholder')"
-                  :disabled="isSavingProfile"
-                  class="w-full"
-                  @keydown.enter="saveDisplayNameFromModal"
-                />
-              </UFormField>
-            </div>
+            <form id="edit-name-form" class="space-y-4" @submit.prevent="saveName">
+              <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <UFormField :label="$t('auth.register.firstName')" :error="firstNameError" required>
+                  <UInput v-model="firstName" autocomplete="given-name" autofocus :disabled="isSavingName" class="w-full" />
+                </UFormField>
+                <UFormField :label="$t('auth.register.lastName')" :error="lastNameError" required>
+                  <UInput v-model="lastName" autocomplete="family-name" :disabled="isSavingName" class="w-full" />
+                </UFormField>
+              </div>
+              <p v-if="nameSaveError" role="alert" class="text-sm text-error">{{ nameSaveError }}</p>
+            </form>
           </template>
-
           <template #footer>
-            <UButton
-              class="btn-dark-secondary"
-              :disabled="isSavingProfile"
-              @click="closeDisplayNameModal"
-            >
-              {{ $t('settings.displayName.actions.cancel') }}
+            <UButton class="btn-dark-secondary" :disabled="isSavingName" @click="() => { isNameModalOpen = false }">
+              {{ $t('settings.fullName.actions.cancel') }}
             </UButton>
-            <UButton
-              class="btn-cream"
-              :loading="isSavingProfile"
-              :disabled="isSavingProfile"
-              @click="saveDisplayNameFromModal"
-            >
-              {{ $t('settings.displayName.actions.save') }}
+            <UButton class="btn-cream" type="submit" form="edit-name-form" :loading="isSavingName" :disabled="isSavingName">
+              {{ $t('settings.fullName.actions.save') }}
             </UButton>
           </template>
         </UModal>
 
         <!-- Preferences group -->
-        <template v-if="!isHydrated">
-          <div class="space-y-4">
+        <div v-if="preferencesPending && !hasLoadedPreferences" class="space-y-4">
             <UCard
               v-for="label in ['Language', 'Appearance', 'Timezone']"
               :key="label"
               :ui="compactSettingsCardUi"
-              class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
+              class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto"
             >
               <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
                 <div class="min-w-0 flex-1">
@@ -690,42 +608,20 @@ async function saveTimezone() {
                 </div>
               </div>
             </UCard>
-          </div>
-        </template>
+        </div>
+
+        <UAlert
+          v-else-if="preferencesError"
+          role="alert"
+          color="error"
+          variant="soft"
+          :title="$t('settings.errors.preferencesLoadTitle')"
+          :description="$t('settings.errors.preferencesLoadDescription')"
+        />
 
         <template v-else>
-          <div v-if="preferencesPending && !hasLoadedPreferences" class="space-y-4">
-            <UCard
-              v-for="label in ['Language', 'Appearance', 'Timezone']"
-              :key="label"
-              :ui="compactSettingsCardUi"
-              class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto"
-            >
-              <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
-                <div class="min-w-0 flex-1">
-                  <h2 class="text-sm font-medium text-default">
-                    {{ label }}
-                  </h2>
-                </div>
-                <div class="flex w-full items-center sm:w-auto">
-                  <USkeleton class="h-10 w-full rounded-lg sm:w-[10rem]" />
-                </div>
-              </div>
-            </UCard>
-          </div>
-
-          <UAlert
-            v-else-if="preferencesError"
-            role="alert"
-            color="error"
-            variant="soft"
-            :title="$t('settings.errors.preferencesLoadTitle')"
-            :description="$t('settings.errors.preferencesLoadDescription')"
-          />
-
-          <template v-else>
           <!-- Language card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -749,19 +645,10 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="localeSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="localeSaveError || ''"
-            />
           </UCard>
 
           <!-- Appearance / Theme card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -782,19 +669,10 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="themeSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="themeSaveError || ''"
-            />
           </UCard>
 
           <!-- Timezone card -->
-          <UCard :ui="compactSettingsCardUi" class="!bg-surface !w-full sm:!w-[55rem] !max-w-full !mx-auto">
+        <UCard :ui="compactSettingsCardUi" class="!bg-surface w-full sm:!w-[48rem] !max-w-full !mx-auto">
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-5 py-1">
               <div class="min-w-0 flex-1">
                 <h2 class="text-sm font-medium text-default">
@@ -818,18 +696,8 @@ async function saveTimezone() {
                 />
               </div>
             </div>
-            <UAlert
-              v-if="timezoneSaveError"
-              role="alert"
-              class="mt-3"
-              color="error"
-              variant="soft"
-              :title="$t('settings.preferences.saveFailed')"
-              :description="timezoneSaveError || ''"
-            />
           </UCard>
 
-        </template>
         </template>
       </template>
 

@@ -24,9 +24,9 @@ const {
   displayedVerificationCodeError,
   hasMinimumPasswordLength,
   hasUppercaseLetter,
+  isNewPasswordSameAsCurrent,
   isAuthenticatorMode,
   isChangingPassword,
-  isPasswordFormValid,
   newPassword,
   passwordChangeError,
   passwordFieldsTouched,
@@ -72,8 +72,8 @@ watch(open, (isOpen) => {
     v-model:open="open"
     :title="$t('profile.password.modal.title')"
     :ui="{
-      overlay: 'bg-black/75',
-      content: 'bg-surface',
+      overlay: 'bg-[var(--color-backdrop)]',
+      content: 'bg-[var(--color-modal-surface)]',
       footer: 'justify-end',
     }"
   >
@@ -173,7 +173,7 @@ watch(open, (isOpen) => {
             :type="showConfirmPassword ? 'text' : 'password'"
             :placeholder="$t('profile.password.fields.confirmPlaceholder')"
             autocomplete="new-password"
-            :disabled="isChangingPassword"
+            :disabled="isChangingPassword || isNewPasswordSameAsCurrent"
             :ui="{ trailing: 'pe-1' }"
             class="w-full"
             @blur="passwordFieldsTouched.confirm = true"
@@ -243,10 +243,10 @@ watch(open, (isOpen) => {
       <UButton
         class="btn-cream"
         :loading="isChangingPassword"
-        :disabled="isChangingPassword || !isPasswordFormValid"
+        :disabled="isChangingPassword"
         @click="submitPasswordChange"
       >
-        {{ $t('profile.password.actions.save') }}
+        {{ $t('profile.password.actions.update') }}
       </UButton>
     </template>
   </UModal>
@@ -254,15 +254,16 @@ watch(open, (isOpen) => {
 
 <style scoped>
 .secondary-link {
-  color: #60a5fa;
+  color: var(--color-link);
 }
 
 .secondary-link:hover:not(:disabled) {
-  color: #93c5fd;
+  color: var(--color-link-hover);
 }
 
 .secondary-link:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--color-link-focus);
   outline-offset: 2px;
 }
+
 </style>

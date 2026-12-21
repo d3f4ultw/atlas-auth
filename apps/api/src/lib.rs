@@ -12,7 +12,10 @@ pub mod modules;
 
 use axum::{extract::DefaultBodyLimit, Router};
 use sqlx::PgPool;
-use tower_http::{cors::AllowOrigin, trace::TraceLayer};
+use tower_http::{
+    cors::AllowOrigin,
+    trace::{DefaultMakeSpan, MakeSpan, TraceLayer},
+};
 
 use std::sync::Arc;
 
@@ -52,12 +55,17 @@ pub struct AppState {
     pub redis: Option<RedisClient>,
     /// Shared HTTP client for outbound requests (OAuth, Turnstile).
     pub oauth_client: reqwest::Client,
+    /// Optional trusted Google OIDC provider state.  It is initialized only
+    /// when Google OAuth is enabled; the cache and provider endpoints are
+    /// never exposed to the browser.
+    pub(crate) google_oidc: Option<Arc<modules::oauth::GoogleOidcProvider>>,
     /// Provider-dispatched email sender built from `EMAIL_PROVIDER`.
     pub email_sender: DynEmailSender,
     /// Phase 2 bounded volatile rate limiter for identity + IP buckets.
     /// Keyed on the JWT access secret for opaque account digests.
     /// Constructed once at boot; all state is process-local.
     pub rate_limiter: Arc<VolatileRateLimiter>,
+    pub(crate) administrative_read_admission: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -70,17 +78,37 @@ impl AppState {
         oauth_client: reqwest::Client,
         email_sender: DynEmailSender,
     ) -> Self {
+        Self::new_with_google_oidc(config, db, redis, oauth_client, email_sender, None)
+    }
+
+    /// Builds application state with an explicitly initialized trusted Google
+    /// OIDC provider.  Application startup uses this only after successful
+    /// discovery/JWKS bootstrap; tests may inject the deterministic provider
+    /// seam without changing runtime configuration.
+    pub fn new_with_google_oidc(
+        config: AppConfig,
+        db: PgPool,
+        redis: Option<RedisClient>,
+        oauth_client: reqwest::Client,
+        email_sender: DynEmailSender,
+        google_oidc: Option<Arc<modules::oauth::GoogleOidcProvider>>,
+    ) -> Self {
         let jwt_access_secret = config.jwt_access_secret.clone();
         let digest_provider = Box::new(HmacSha256Digest::new(&jwt_access_secret));
         let rate_limiter = Arc::new(VolatileRateLimiter::new(digest_provider));
+        let administrative_budget = (db.options().get_max_connections() / 2).min(4) as usize;
+        let administrative_read_admission =
+            Arc::new(tokio::sync::Semaphore::new(administrative_budget));
         Self {
             config,
             db,
             jwt_access_secret,
             redis,
             oauth_client,
+            google_oidc,
             email_sender,
             rate_limiter,
+            administrative_read_admission,
         }
     }
 }
@@ -95,9 +123,10 @@ impl AppState {
 ///    email-verification.
 /// 2. `attach_canonical_client_ip` — resolves trusted client identity; applied
 ///    only to the `protected` router (all non-health routes).
-/// 3. `TraceLayer` — observes every request and emits the default HTTP span.
+/// 3. `TraceLayer` — omits administrative query strings from HTTP spans.
 /// 4. `CorsLayer` — handles preflight `OPTIONS` and injects CORS headers.
-/// 5. `DefaultBodyLimit` — caps request bodies at 1 MiB (outermost).
+/// 5. `DefaultBodyLimit` — caps request bodies at 1 MiB.
+/// 6. Administrative cache and error protection — applies only to `/admin`.
 ///
 /// Rate-limited sub-routers each clone the `AppState` — cheap because
 /// `PgPool` and `reqwest::Client` are `Arc`-backed.
@@ -124,6 +153,23 @@ pub fn build_app(state: AppState) -> Router {
     let two_factor_rl = modules::two_factor::rate_limited_router()
         .with_state(state.clone())
         .layer(governor_5_60);
+
+    // Sensitive 2FA lifecycle routes are authenticated/session-bound but do
+    // not consume a password or factor credential-attempt budget.
+    let sensitive_reauth_lifecycle =
+        modules::two_factor::sensitive_reauth_lifecycle_router().with_state(state.clone());
+
+    // Keep independent canonical-IP Governors for password and factor proof.
+    // Each preserves the existing burst 5 / replenish one token per 12s
+    // policy, while preventing one proof type from consuming the other.
+    let sensitive_reauth_password_rl =
+        modules::two_factor::sensitive_reauth_password_rate_limited_router()
+            .with_state(state.clone())
+            .layer(middleware::make_governor_layer(5, 12));
+    let sensitive_reauth_factor_rl =
+        modules::two_factor::sensitive_reauth_factor_rate_limited_router()
+            .with_state(state.clone())
+            .layer(middleware::make_governor_layer(5, 12));
 
     // Rate-limited OAuth routes: 10 req / 60s
     let oauth_rl = modules::oauth::router()
@@ -152,24 +198,42 @@ pub fn build_app(state: AppState) -> Router {
             .with_state(state.clone())
             .layer(middleware::make_governor_layer(5, 12));
 
+    let registration_continuation_status_rl = modules::registration::continuation_status_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(10, 6));
+    let registration_continuation_verify_rl = modules::registration::continuation_verify_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(10, 6));
+    let registration_continuation_resend_rl = modules::registration::continuation_resend_router()
+        .with_state(state.clone())
+        .layer(middleware::make_governor_layer(5, 12));
+
     // Protected application routes — canonical-IP enforced (outermost for these routes)
     let protected = Router::new()
         .merge(modules::auth::router())
+        .merge(modules::rbac::admin_http::router())
         .merge(modules::two_factor::router())
         .merge(modules::security_events::router())
         .merge(modules::openapi::router(
             openapi_enabled,
             openapi_swagger_ui_enabled,
+            &state.config.api_name,
         ))
         .with_state(state.clone())
         .merge(auth_rl)
         .merge(password_reset_rl)
         .merge(two_factor_rl)
+        .merge(sensitive_reauth_lifecycle)
+        .merge(sensitive_reauth_password_rl)
+        .merge(sensitive_reauth_factor_rl)
         .merge(oauth_rl)
         .merge(email_verification_send_rl)
         .merge(email_verification_verify_rl)
         .merge(email_verification_challenge_verify_rl)
         .merge(email_verification_challenge_resend_rl)
+        .merge(registration_continuation_status_rl)
+        .merge(registration_continuation_verify_rl)
+        .merge(registration_continuation_resend_rl)
         .layer(axum::middleware::from_fn_with_state(
             client_ip_config,
             middleware::attach_canonical_client_ip,
@@ -179,9 +243,26 @@ pub fn build_app(state: AppState) -> Router {
     Router::new()
         .merge(modules::health::router().with_state(state))
         .merge(protected)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(make_request_span))
         .layer(cors)
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn(
+            modules::rbac::admin_http::private_admin_cache,
+        ))
+}
+
+fn make_request_span(request: &http::Request<axum::body::Body>) -> tracing::Span {
+    let path = request.uri().path();
+    if path == "/admin" || path.starts_with("/admin/") {
+        tracing::debug_span!(
+            "request",
+            method = %request.method(),
+            uri = %path,
+            version = ?request.version(),
+        )
+    } else {
+        DefaultMakeSpan::new().make_span(request)
+    }
 }
 
 /// Translates the comma-separated `CORS_ALLOWED_ORIGINS` config into a
@@ -226,4 +307,65 @@ fn build_cors_layer(config: &AppConfig) -> tower_http::cors::CorsLayer {
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
         .allow_credentials(true)
+}
+
+#[cfg(test)]
+mod administrative_trace_tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use super::make_request_span;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn administrative_trace_hides_query_and_preserves_other_request_spans() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let capture = Capture(output.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for uri in [
+                "/admin/users?search=private_marker",
+                "/health?probe=public_marker",
+            ] {
+                let request = http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let span = make_request_span(&request);
+                let _entered = span.enter();
+                tracing::debug!("span evidence");
+            }
+        });
+        let contents = String::from_utf8(output.lock().expect("capture lock").clone()).unwrap();
+        assert!(contents.contains("/admin/users"));
+        assert!(!contents.contains("private_marker"));
+        assert!(contents.contains("/health?probe=public_marker"));
+    }
+}
+
+/// Runs the bounded administrative mail processor owned by the application lifecycle
+pub async fn administrative_email_worker(
+    state: AppState,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    modules::rbac::email_worker::worker_loop(state, shutdown).await
 }

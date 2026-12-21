@@ -1,6 +1,8 @@
+import { createHmac } from 'node:crypto'
 import type { CredentialsProvider as CredentialsProviderFn } from 'next-auth/providers/credentials'
 import CredentialsProviderImport from 'next-auth/providers/credentials'
 import { NuxtAuthHandler } from '#auth'
+import { getRequiredServerSecret } from '~/server/utils/server-secret'
 
 // next-auth/providers/credentials is a CJS module. Under Vite/Nitro ESM
 // interop the function lives on the `.default` property.
@@ -25,7 +27,9 @@ const CredentialsProvider = (
 export interface AuthJwtUser {
   id: string
   email: string
-  name?: string
+  name?: string | null
+  firstName?: string | null
+  lastName?: string | null
 }
 
 export interface AuthJwtTokens {
@@ -38,10 +42,31 @@ export interface AuthJwtPayload {
   tokens?: AuthJwtTokens
 }
 
+const authSecret = getRequiredServerSecret()
+
+function adminSessionContinuity(accessToken: unknown): string | undefined {
+  if (typeof accessToken !== 'string') return
+  const parts = accessToken.split('.')
+  if (parts.length !== 3 || !parts[1]) return
+  try {
+    // Read only the session ID from the BFF-held token in the authenticated cookie
+    // Rust remains responsible for token verification and authorization
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'))
+    const sid: unknown = claims?.sid
+    if (typeof sid !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sid)) return
+    return createHmac('sha256', authSecret)
+      .update('admin-operation-session:')
+      .update(sid.toLowerCase())
+      .digest('base64url')
+  } catch {
+    return undefined
+  }
+}
+
 export default NuxtAuthHandler({
   // Auth.js secret for signing/sealing the session cookie.
-  // Use the same value as Nuxt runtimeConfig.secret (NUXT_SECRET).
-  secret: process.env.NUXT_SECRET,
+  // Load the session secret through the server-only runtime-secret helper
+  secret: authSecret,
 
   // The BFF-only credentials provider is used exclusively for server-side
   // session creation. The BFF routes call `/api/auth/callback/bff` internally
@@ -57,7 +82,7 @@ export default NuxtAuthHandler({
         // Server-only gate: only the BFF routes know the secret, so a direct
         // browser POST to `/api/auth/callback/bff` cannot create a session.
         const creds = credentials as Record<string, string> | undefined
-        if (creds?.serverToken !== process.env.NUXT_SECRET) {
+        if (creds?.serverToken !== authSecret) {
           return null
         }
 
@@ -97,6 +122,8 @@ export default NuxtAuthHandler({
           id: payload.id,
           email: payload.email,
           name: payload.name,
+          firstName: payload.firstName,
+          lastName: payload.lastName,
         }
         token.tokens = payload.tokens
       }
@@ -104,16 +131,28 @@ export default NuxtAuthHandler({
     },
 
     async session({ session, token }) {
-      // Expose ONLY safe, non-sensitive user fields to the client.
-      // accessToken / refreshToken are deliberately omitted here.
+      // Expose the safe user fields and an opaque session continuity marker
       const user = token.user as AuthJwtUser | undefined
       if (user) {
-        const sessionUser: { id: string; email: string; name?: string | null } = {
+        const sessionUser: {
+          id: string
+          email: string
+          name?: string | null
+          firstName?: string | null
+          lastName?: string | null
+        } = {
           id: user.id,
           email: user.email,
           name: user.name,
+          firstName: user.firstName,
+          lastName: user.lastName,
         }
-        session.user = sessionUser
+        const tokens = token.tokens as AuthJwtTokens | undefined
+        return {
+          ...session,
+          user: sessionUser,
+          adminSessionContinuity: adminSessionContinuity(tokens?.accessToken),
+        }
       }
       return session
     },

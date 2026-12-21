@@ -1,22 +1,19 @@
 use std::net::IpAddr;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 
+use crate::common::authz;
 use crate::common::crypto;
-use crate::common::email::template::{
-    render_verification_email, resolve_app_name, EmailVerificationContext,
-};
-use crate::common::email::OutgoingEmail;
 use crate::common::errors::{AppError, AppResult};
 use crate::common::rate_limit::key::MfaOperation;
 use crate::common::rate_limit::{RateLimitFlow, RateLimitKey, RateLimitPolicy};
 use crate::common::tokens::{self, RAW_REFRESH_TOKEN_LEN};
 use crate::common::{self, validation};
-use crate::modules::{
-    anti_bot, email_verification, refresh_tokens, security_events, sessions, two_factor, users,
-};
+use crate::modules::{anti_bot, refresh_tokens, security_events, sessions, two_factor, users};
 use crate::AppState;
 
 use super::dto::{
@@ -24,6 +21,137 @@ use super::dto::{
     LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse, RevokeSessionResponse,
     SessionListItem, SessionListResponse, SessionResponse, TokenResponse,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimaryAuthenticationMethod {
+    Password,
+    Google,
+}
+
+impl PrimaryAuthenticationMethod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Google => "google",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "password" => Some(Self::Password),
+            "google" => Some(Self::Google),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedPrimaryAuthentication {
+    pub(crate) user_id: uuid::Uuid,
+    pub(crate) method: PrimaryAuthenticationMethod,
+    pub(crate) verified_at: DateTime<Utc>,
+    pub(crate) security_epoch: i64,
+}
+
+impl VerifiedPrimaryAuthentication {
+    pub(crate) fn from_user(
+        user: &users::repository::UserRow,
+        method: PrimaryAuthenticationMethod,
+        verified_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            user_id: user.id,
+            method,
+            verified_at,
+            security_epoch: user.administrative_security_epoch,
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        user_id: uuid::Uuid,
+        method: Option<String>,
+        verified_at: Option<DateTime<Utc>>,
+        security_epoch: Option<i64>,
+    ) -> Option<Self> {
+        let method = PrimaryAuthenticationMethod::from_str(method.as_deref()?)?;
+        let security_epoch = security_epoch.filter(|epoch| *epoch >= 0)?;
+        Some(Self {
+            user_id,
+            method,
+            verified_at: verified_at?,
+            security_epoch,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VerifiedSecondFactor {
+    Totp,
+    RecoveryCode,
+}
+
+impl VerifiedSecondFactor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+        }
+    }
+}
+
+/// Server-verified evidence for one user at a single security epoch
+#[derive(Debug)]
+pub(crate) struct VerifiedAuthentication {
+    user_id: uuid::Uuid,
+    primary: Option<VerifiedPrimaryAuthentication>,
+    second_factor: Option<(VerifiedSecondFactor, DateTime<Utc>)>,
+    security_epoch: i64,
+}
+
+impl VerifiedAuthentication {
+    fn matches_current_account(&self, user_id: uuid::Uuid, security_epoch: i64) -> bool {
+        self.user_id == user_id && self.security_epoch >= 0 && self.security_epoch == security_epoch
+    }
+
+    fn has_current_local_password_primary(&self, user_id: uuid::Uuid, security_epoch: i64) -> bool {
+        let Some(primary) = self.primary.as_ref() else {
+            return false;
+        };
+        let now = Utc::now();
+
+        self.matches_current_account(user_id, security_epoch)
+            && primary.user_id == user_id
+            && primary.method == PrimaryAuthenticationMethod::Password
+            && primary.security_epoch == security_epoch
+            && primary.verified_at <= now
+    }
+
+    pub(crate) fn primary(primary: VerifiedPrimaryAuthentication) -> Self {
+        Self {
+            user_id: primary.user_id,
+            primary: Some(primary),
+            second_factor: None,
+            security_epoch: primary.security_epoch,
+        }
+    }
+
+    pub(crate) fn factor(
+        user_id: uuid::Uuid,
+        primary: Option<VerifiedPrimaryAuthentication>,
+        factor: VerifiedSecondFactor,
+        verified_at: DateTime<Utc>,
+        security_epoch: i64,
+    ) -> Self {
+        let primary = primary
+            .filter(|proof| proof.user_id == user_id && proof.security_epoch == security_epoch);
+        Self {
+            user_id,
+            primary,
+            second_factor: Some((factor, verified_at)),
+            security_epoch,
+        }
+    }
+}
 
 pub(crate) fn create_token_response(
     state: &AppState,
@@ -54,16 +182,82 @@ pub(crate) fn create_token_response(
 pub(crate) async fn issue_session_and_tokens(
     state: &AppState,
     user: &users::repository::UserRow,
+    authentication: Option<VerifiedAuthentication>,
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<LoginResponse> {
-    let session = sessions::repository::create_session(&state.db, user.id, ua, ip).await?;
+    let mut tx = state.db.begin().await?;
+    let response =
+        issue_session_and_tokens_in_transaction(state, &mut tx, user, authentication, ip, ua)
+            .await?;
+    tx.commit().await?;
+    Ok(response)
+}
+
+/// Create a session in the caller's transaction so authentication proof and
+/// session state can commit or roll back together.
+pub(crate) async fn issue_session_and_tokens_in_transaction(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: &users::repository::UserRow,
+    authentication: Option<VerifiedAuthentication>,
+    ip: Option<&str>,
+    ua: Option<&str>,
+) -> AppResult<LoginResponse> {
+    // Re-read and lock the account in the same transaction as session and
+    // refresh-token creation. The caller's earlier lookup is not sufficient
+    // because users.status may have changed in the meantime.
+    let current_user = users::repository::find_user_by_id_for_update(&mut **tx, user.id)
+        .await?
+        .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+    authz::require_authentication_eligibility(&current_user)?;
+
+    let effective_role =
+        crate::modules::rbac::repository::find_effective_role(&mut **tx, current_user.id)
+            .await?
+            .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+    if matches!(
+        effective_role,
+        crate::modules::rbac::policy::EffectiveRole::Owner
+            | crate::modules::rbac::policy::EffectiveRole::Admin
+            | crate::modules::rbac::policy::EffectiveRole::Support
+    ) && !authentication.as_ref().is_some_and(|evidence| {
+        evidence.has_current_local_password_primary(
+            current_user.id,
+            current_user.administrative_security_epoch,
+        )
+    }) {
+        return Err(AppError::Authentication("invalid credentials".into()));
+    }
+
+    let session = sessions::repository::create_session(&mut **tx, current_user.id, ua, ip).await?;
+
+    if let Some(authentication) = authentication.filter(|authentication| {
+        authentication
+            .matches_current_account(current_user.id, current_user.administrative_security_epoch)
+    }) {
+        sessions::repository::record_authentication(
+            &mut **tx,
+            session.id,
+            current_user.id,
+            authentication.primary.map(|proof| proof.method.as_str()),
+            authentication.primary.map(|proof| proof.verified_at),
+            authentication
+                .second_factor
+                .map(|(factor, _)| factor.as_str()),
+            authentication
+                .second_factor
+                .map(|(_, verified_at)| verified_at),
+            authentication.security_epoch,
+        )
+        .await?;
+    }
 
     let raw_refresh = tokens::generate_refresh_token();
     let token_hash = tokens::hash_refresh_token(&raw_refresh);
     let token_family_id = session.id;
     let _ = refresh_tokens::repository::create_refresh_token(
-        &state.db,
+        &mut **tx,
         session.id,
         &token_hash,
         token_family_id,
@@ -72,18 +266,9 @@ pub(crate) async fn issue_session_and_tokens(
     )
     .await?;
 
-    let tokens = create_token_response(state, user.id, session.id, raw_refresh)?;
+    let tokens = create_token_response(state, current_user.id, session.id, raw_refresh)?;
 
-    let user_resp = AuthUserResponse {
-        id: user.id,
-        email: user.email.clone(),
-        has_password: user.password_hash.is_some(),
-        email_verified_at: user.email_verified_at,
-        name: user.name.clone(),
-        status: user.status.clone(),
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-    };
+    let user_resp = AuthUserResponse::from_user(&current_user);
     let session_resp = SessionResponse {
         id: session.id,
         user_id: session.user_id,
@@ -110,31 +295,10 @@ pub async fn register(
 ) -> AppResult<RegisterResponse> {
     let email = validation::validate_email(&req.email)?;
     validation::validate_password(&req.password)?;
-    let name = validation::validate_name(req.name.as_deref())?;
-
-    // ── Registration evidence gate (independent of IP Governor) ──────────
-    //
-    // IP evidence: flow-scoped 10/60 mirroring the Governor's canonical-IP
-    // budget for in-process observability. All attempts (valid and invalid)
-    // increment this bucket. The Governor remains authoritative.
-    //
-    // Identity evidence: Disabled — registration has no numeric identity
-    // policy. The AccountDigest key is constructed and always allows. The
-    // disabled hook serves as an explicit typed integration point that can
-    // be given a policy later without changing the failure-site wiring.
-    let account_digest = state
-        .rate_limiter
-        .digest_provider()
-        .digest_normalized_email(&email);
-    let account_evidence_key = RateLimitKey::Composite(Box::new([
-        RateLimitKey::Flow(RateLimitFlow::Registration),
-        RateLimitKey::AccountDigest(account_digest),
-    ]));
-    let account_evidence_policy = RateLimitPolicy::disabled();
-
-    // All-attempt IP evidence: increment before any further work.
-    // When ip_address is None (test-only path) the Governor still handles
-    // IP rate limiting; the evidence gate is skipped.
+    let first_name = validation::validate_required_name_part(&req.first_name, "first name")?;
+    let last_name = validation::validate_required_name_part(&req.last_name, "last name")?;
+    // Keep the existing all-attempt IP registration policy. Email identity
+    // is deliberately not looked up on the request path.
     if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         let ip_evidence_key = RateLimitKey::Composite(Box::new([
             RateLimitKey::Flow(RateLimitFlow::Registration),
@@ -170,14 +334,6 @@ pub async fn register(
         .await?;
 
         if !verified {
-            // Account evidence: increment on anti-bot proof failure
-            // (Disabled policy — never blocks, records integration point)
-            let _ = state.rate_limiter.check_and_increment(
-                &account_evidence_key,
-                &account_evidence_policy,
-                Instant::now(),
-            );
-
             let metadata = json!({
                 "ip_address": ip_address,
                 "user_agent": user_agent,
@@ -200,136 +356,16 @@ pub async fn register(
     }
 
     let password_hash = crypto::hash_password(&req.password)
-        .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))?;
+        .map_err(|_| AppError::Internal("password hashing failed".into()))?;
 
-    let user = match users::repository::create_user(
-        &state.db,
+    crate::modules::registration::enqueue_registration_payload(
+        state,
         &email,
         &password_hash,
-        name.as_deref(),
-        "active",
+        &first_name,
+        &last_name,
     )
     .await
-    {
-        Ok(u) => u,
-        Err(AppError::Conflict(_)) => {
-            // Account evidence: increment on duplicate registration attempt
-            // (Disabled policy — never blocks, records integration point)
-            let _ = state.rate_limiter.check_and_increment(
-                &account_evidence_key,
-                &account_evidence_policy,
-                Instant::now(),
-            );
-
-            let metadata = json!({
-                "ip_address": ip_address,
-                "user_agent": user_agent,
-            });
-            if let Err(_e) = security_events::repository::create_security_event(
-                &state.db,
-                None,
-                None,
-                "auth.register.duplicate_detected",
-                ip_address,
-                user_agent,
-                metadata,
-            )
-            .await
-            {
-                tracing::warn!("failed to write security event (auth.register.duplicate_detected)");
-            }
-
-            return Ok(RegisterResponse {
-                message: "If this email can be registered, the next steps have been initiated."
-                    .into(),
-                challenge_token: None,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-
-    let metadata = json!({
-        "ip_address": ip_address,
-        "user_agent": user_agent,
-    });
-
-    let _event = security_events::repository::create_security_event(
-        &state.db,
-        Some(user.id),
-        None,
-        "auth.register",
-        ip_address,
-        user_agent,
-        metadata,
-    )
-    .await?;
-
-    // ── Email-verification flow (no session created) ─────────────
-
-    let raw_code = tokens::generate_verification_code();
-    let code_hash = tokens::sha256_hex(&raw_code);
-
-    let token_id =
-        email_verification::repository::insert_token(&state.db, user.id, &code_hash).await?;
-
-    let ctx = EmailVerificationContext {
-        user_email: &user.email,
-        user_name: user.name.as_deref(),
-        verification_code: &raw_code,
-        expires_in_minutes: 15,
-        application_name: resolve_app_name(&state.config),
-    };
-    let (subject, plain_body, html_body) = render_verification_email(&ctx);
-    let outgoing = OutgoingEmail {
-        to: user.email.clone(),
-        subject,
-        plain_body,
-        html_body,
-        template_kind: "email_verification".to_string(),
-        sensitive_code: raw_code.clone(),
-    };
-    if let Err(err) = state.email_sender.send(outgoing).await {
-        tracing::error!(%err, %user.id, "email verification delivery failed on register");
-        email_verification::repository::delete_token(&state.db, token_id).await?;
-
-        return Ok(RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated.".into(),
-            challenge_token: None,
-        });
-    }
-
-    let challenge = two_factor::repository::create_challenge(
-        &state.db,
-        user.id,
-        "email_verification_login",
-        Utc::now() + Duration::minutes(15),
-    )
-    .await?;
-
-    // Best-effort security event for the emitted code.
-    let sent_metadata = json!({
-        "ip_address": ip_address,
-        "user_agent": user_agent,
-        "token_id": token_id.to_string(),
-    });
-    if let Err(_e) = security_events::repository::create_security_event(
-        &state.db,
-        Some(user.id),
-        None,
-        "auth.email_verification.sent",
-        ip_address,
-        user_agent,
-        sent_metadata,
-    )
-    .await
-    {
-        tracing::warn!("failed to write security event (auth.email_verification.sent)");
-    }
-
-    Ok(RegisterResponse {
-        message: "If this email can be registered, the next steps have been initiated.".into(),
-        challenge_token: Some(challenge.id),
-    })
 }
 
 pub async fn login(
@@ -484,18 +520,46 @@ pub async fn login(
         return Err(AppError::Authentication("invalid credentials".into()));
     }
 
+    let primary = VerifiedPrimaryAuthentication::from_user(
+        &user,
+        PrimaryAuthenticationMethod::Password,
+        Utc::now(),
+    );
+
+    // Password proof succeeded, but a non-active account cannot continue to
+    // any challenge or session-issuance branch.
+    authz::require_authentication_eligibility(&user)?;
+
     // Password proof succeeded — clear the matching account failure state.
     state.rate_limiter.clear_key(&account_key);
 
     // Email verification gate — if email is not verified, issue a challenge instead of a session.
     if user.email_verified_at.is_none() {
+        let mut challenge_tx = state.db.begin().await?;
+        let locked_user =
+            users::repository::find_user_by_id_for_update(&mut *challenge_tx, user.id)
+                .await?
+                .ok_or_else(|| AppError::Authentication("invalid credentials".into()))?;
+        authz::require_authentication_eligibility(&locked_user)?;
         let challenge = crate::modules::two_factor::repository::create_challenge(
-            &state.db,
+            &mut *challenge_tx,
             user.id,
             "email_verification_login",
             Utc::now() + Duration::minutes(15),
         )
         .await?;
+        if primary.security_epoch == locked_user.administrative_security_epoch {
+            two_factor::repository::record_challenge_primary_authentication(
+                &mut *challenge_tx,
+                challenge.id,
+                primary.user_id,
+                primary.method.as_str(),
+                primary.verified_at,
+                primary.security_epoch,
+            )
+            .await?;
+        }
+        challenge_tx.commit().await?;
 
         let metadata = json!({
             "ip_address": ip_address,
@@ -518,16 +582,7 @@ pub async fn login(
             );
         }
 
-        let user_resp = AuthUserResponse {
-            id: user.id,
-            email: user.email,
-            has_password: user.password_hash.is_some(),
-            email_verified_at: user.email_verified_at,
-            name: user.name,
-            status: user.status,
-            created_at: user.created_at,
-            updated_at: user.updated_at,
-        };
+        let user_resp = AuthUserResponse::from_user(&user);
 
         return Ok(LoginResponse {
             user: user_resp,
@@ -543,8 +598,13 @@ pub async fn login(
         crate::modules::two_factor::repository::get_user_totp_status(&state.db, user.id).await?;
     if totp_status.is_some() {
         let (challenge_id, challenge_type) =
-            crate::modules::two_factor::service::create_login_challenge(
-                state, user.id, ip_address, user_agent,
+            crate::modules::two_factor::service::create_login_challenge_with_primary(
+                state,
+                user.id,
+                crate::modules::two_factor::service::LoginChallengeMethod::Password,
+                Some(&primary),
+                ip_address,
+                user_agent,
             )
             .await?;
 
@@ -567,16 +627,7 @@ pub async fn login(
             tracing::warn!("failed to write security event (auth.2fa.challenge_required)");
         }
 
-        let user_resp = AuthUserResponse {
-            id: user.id,
-            email: user.email,
-            has_password: user.password_hash.is_some(),
-            email_verified_at: user.email_verified_at,
-            name: user.name,
-            status: user.status,
-            created_at: user.created_at,
-            updated_at: user.updated_at,
-        };
+        let user_resp = AuthUserResponse::from_user(&user);
 
         return Ok(LoginResponse {
             user: user_resp,
@@ -587,21 +638,19 @@ pub async fn login(
         });
     }
 
-    let session =
-        sessions::repository::create_session(&state.db, user.id, user_agent, ip_address).await?;
-
-    let raw_refresh = tokens::generate_refresh_token();
-    let token_hash = tokens::hash_refresh_token(&raw_refresh);
-    let token_family_id = session.id;
-    let _ = refresh_tokens::repository::create_refresh_token(
-        &state.db,
-        session.id,
-        &token_hash,
-        token_family_id,
-        None,
-        state.config.refresh_token_ttl_days,
+    let response = issue_session_and_tokens(
+        state,
+        &user,
+        Some(VerifiedAuthentication::primary(primary)),
+        ip_address,
+        user_agent,
     )
     .await?;
+    let session_id = response
+        .session
+        .as_ref()
+        .map(|session| session.id)
+        .ok_or_else(|| AppError::Internal("session issuance returned no session".into()))?;
 
     let metadata = json!({
         "ip_address": ip_address,
@@ -611,7 +660,7 @@ pub async fn login(
     security_events::repository::create_security_event(
         &state.db,
         Some(user.id),
-        Some(session.id),
+        Some(session_id),
         "auth.login.success",
         ip_address,
         user_agent,
@@ -619,34 +668,41 @@ pub async fn login(
     )
     .await?;
 
-    let user_resp = AuthUserResponse {
-        id: user.id,
-        email: user.email,
-        has_password: user.password_hash.is_some(),
-        email_verified_at: user.email_verified_at,
-        name: user.name,
-        status: user.status,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-    };
-    let session_resp = SessionResponse {
-        id: session.id,
-        user_id: session.user_id,
-        user_agent: session.user_agent,
-        ip_address: session.ip_address,
-        expires_at: session.expires_at,
-        created_at: session.created_at,
-    };
+    Ok(response)
+}
 
-    let tokens = create_token_response(state, user.id, session.id, raw_refresh)?;
+#[cfg(test)]
+pub(crate) struct RefreshCommitTestControl {
+    service_attempts: AtomicUsize,
+    commit_attempts: AtomicUsize,
+    acknowledgment_losses: AtomicUsize,
+    lose_next_acknowledgment: AtomicBool,
+}
 
-    Ok(LoginResponse {
-        user: user_resp,
-        session: Some(session_resp),
-        tokens: Some(tokens),
-        challenge_token: None,
-        challenge_type: None,
-    })
+#[cfg(test)]
+impl RefreshCommitTestControl {
+    pub(crate) fn lose_next_acknowledgment() -> Self {
+        Self {
+            service_attempts: AtomicUsize::new(0),
+            commit_attempts: AtomicUsize::new(0),
+            acknowledgment_losses: AtomicUsize::new(0),
+            lose_next_acknowledgment: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn observed_counts(&self) -> (usize, usize, usize) {
+        (
+            self.service_attempts.load(Ordering::SeqCst),
+            self.commit_attempts.load(Ordering::SeqCst),
+            self.acknowledgment_losses.load(Ordering::SeqCst),
+        )
+    }
+}
+
+enum RefreshCommitMode<'a> {
+    Normal(std::marker::PhantomData<&'a ()>),
+    #[cfg(test)]
+    SimulateAcknowledgmentLoss(&'a RefreshCommitTestControl),
 }
 
 pub async fn refresh(
@@ -655,6 +711,46 @@ pub async fn refresh(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<TokenResponse> {
+    refresh_with_commit_mode(
+        state,
+        req,
+        ip_address,
+        user_agent,
+        RefreshCommitMode::Normal(std::marker::PhantomData),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn refresh_with_test_commit_control(
+    state: &AppState,
+    req: RefreshRequest,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    control: &RefreshCommitTestControl,
+) -> AppResult<TokenResponse> {
+    refresh_with_commit_mode(
+        state,
+        req,
+        ip_address,
+        user_agent,
+        RefreshCommitMode::SimulateAcknowledgmentLoss(control),
+    )
+    .await
+}
+
+async fn refresh_with_commit_mode(
+    state: &AppState,
+    req: RefreshRequest,
+    ip_address: Option<&str>,
+    user_agent: Option<&str>,
+    _commit_mode: RefreshCommitMode<'_>,
+) -> AppResult<TokenResponse> {
+    #[cfg(test)]
+    if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+        control.service_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+
     if req.refresh_token.len() != RAW_REFRESH_TOKEN_LEN {
         return Err(AppError::Authentication("invalid refresh token".into()));
     }
@@ -740,13 +836,29 @@ pub async fn refresh(
 
         // Another request already consumed (or revoked) this token.
         // Perform reuse detection atomically inside the transaction.
-        let _ = refresh_tokens::repository::set_reuse_detected(&mut *tx, token.id).await;
-        let _ = sessions::repository::revoke_session(&mut *tx, token.session_id).await;
-        let _ =
-            refresh_tokens::repository::revoke_all_tokens_for_session(&mut *tx, token.session_id)
-                .await;
+        refresh_tokens::repository::set_reuse_detected(&mut *tx, token.id).await?;
+        sessions::repository::revoke_session(&mut *tx, token.session_id).await?;
+        refresh_tokens::repository::revoke_all_tokens_for_session(&mut *tx, token.session_id)
+            .await?;
 
+        #[cfg(test)]
+        if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+            control.commit_attempts.fetch_add(1, Ordering::SeqCst);
+        }
         tx.commit().await?;
+
+        #[cfg(test)]
+        if let RefreshCommitMode::SimulateAcknowledgmentLoss(control) = &_commit_mode {
+            if control
+                .lose_next_acknowledgment
+                .swap(false, Ordering::SeqCst)
+            {
+                control.acknowledgment_losses.fetch_add(1, Ordering::SeqCst);
+                return Err(AppError::Internal(
+                    "refresh transaction commit outcome is unknown".into(),
+                ));
+            }
+        }
 
         // Security event — best-effort, outside the transaction so a
         // failure here does not roll back the reuse-detection writes.
@@ -805,6 +917,11 @@ pub async fn refresh(
             return Err(AppError::Authentication("invalid refresh token".into()));
         }
     };
+
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, session.user_id)
+        .await?
+        .ok_or_else(|| AppError::Authentication("invalid refresh token".into()))?;
+    authz::require_refresh_eligibility(&user)?;
 
     // --- Mutate — still inside the same transaction -----------------
 
@@ -934,46 +1051,45 @@ pub async fn logout(
     Ok(())
 }
 
-async fn decode_claims_with_live_session(
+pub async fn update_name(
     state: &AppState,
     access_token: &str,
-) -> AppResult<common::jwt::AccessTokenClaims> {
-    let claims = common::jwt::decode_access_token(access_token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Authentication("invalid or expired access token".into()))?;
-    sessions::repository::find_session_by_id(&state.db, claims.sid)
+    request: super::dto::UpdateNameRequest,
+) -> AppResult<AuthUserResponse> {
+    // Resolve the owner from the live authoritative session, then repeat the
+    // active check while the user row is locked for the mutation.
+    let context = authz::require_live_session(state, access_token).await?;
+    let first = common::validation::validate_required_name_part(&request.first_name, "first_name")?;
+    let last = common::validation::validate_required_name_part(&request.last_name, "last_name")?;
+    let compatibility_name = format!("{first} {last}");
+
+    let mut tx = state.db.begin().await?;
+    let owner = users::repository::find_user_by_id_for_update(&mut *tx, context.claims.sub)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
-    Ok(claims)
+    authz::require_active(
+        &owner,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
+    let _ = sessions::repository::update_last_seen(&mut *tx, context.session.id).await;
+
+    let user =
+        users::repository::update_user_name(&mut *tx, owner.id, &first, &last, &compatibility_name)
+            .await?;
+    tx.commit().await?;
+    Ok(AuthUserResponse::from_user(&user))
 }
 
 pub async fn me(state: &AppState, access_token: &str) -> AppResult<AuthUserResponse> {
-    let claims = common::jwt::decode_access_token(access_token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Authentication("invalid or expired access token".into()))?;
+    let context = authz::require_live_session(state, access_token).await?;
+    let _ = sessions::repository::update_last_seen(&state.db, context.session.id).await;
 
-    let session = sessions::repository::find_session_by_id(&state.db, claims.sid)
-        .await?
-        .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
-
-    let _ = sessions::repository::update_last_seen(&state.db, session.id).await;
-
-    let user = users::repository::find_user_by_id(&state.db, session.user_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("user not found".into()))?;
-
-    Ok(AuthUserResponse {
-        id: user.id,
-        email: user.email,
-        has_password: user.password_hash.is_some(),
-        email_verified_at: user.email_verified_at,
-        name: user.name,
-        status: user.status,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-    })
+    Ok(AuthUserResponse::from_user(&context.user))
 }
 
 pub async fn list_sessions(state: &AppState, access_token: &str) -> AppResult<SessionListResponse> {
-    let claims = decode_claims_with_live_session(state, access_token).await?;
+    let context = authz::require_live_session(state, access_token).await?;
+    let claims = context.claims;
 
     let rows = sessions::repository::list_sessions_for_user(&state.db, claims.sub).await?;
 
@@ -994,6 +1110,10 @@ pub async fn list_sessions(state: &AppState, access_token: &str) -> AppResult<Se
     Ok(SessionListResponse { sessions: items })
 }
 
+fn is_revoke_target_allowed(target_session_id: uuid::Uuid, current_session_id: uuid::Uuid) -> bool {
+    target_session_id != current_session_id
+}
+
 pub async fn revoke_session(
     state: &AppState,
     access_token: &str,
@@ -1001,7 +1121,12 @@ pub async fn revoke_session(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<RevokeSessionResponse> {
-    let claims = decode_claims_with_live_session(state, access_token).await?;
+    let context = authz::require_revocation_session(state, access_token).await?;
+    let claims = context.claims;
+
+    if !is_revoke_target_allowed(target_session_id, claims.sid) {
+        return Ok(RevokeSessionResponse { revoked: false });
+    }
 
     // ── Session-mutation evidence gate (disabled) ────────────────────────
     //
@@ -1013,7 +1138,7 @@ pub async fn revoke_session(
     //
     // Key: Composite(Flow(Session), UserId(claims.sub), Ip)
     // Liveness failures (invalid/expired JWT or session) are caught by
-    // decode_claims_with_live_session before this gate runs — they never
+    // require_revocation_session before this gate runs — they never
     // increment any credential-failure bucket.
     if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         let session_mutation_key = RateLimitKey::Composite(Box::new([
@@ -1067,7 +1192,8 @@ pub async fn logout_others(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) -> AppResult<LogoutOthersResponse> {
-    let claims = decode_claims_with_live_session(state, access_token).await?;
+    let context = authz::require_revocation_session(state, access_token).await?;
+    let claims = context.claims;
 
     // ── Session-mutation evidence gate (disabled) ────────────────────────
     //
@@ -1078,7 +1204,7 @@ pub async fn logout_others(
     // an explicit typed integration point.
     //
     // Key: Composite(Flow(Session), UserId(claims.sub), Ip)
-    // Liveness failures are caught by decode_claims_with_live_session before
+    // Liveness failures are caught by require_revocation_session before
     // this gate runs — they never increment any credential-failure bucket.
     if let Some(ip_addr) = ip_address.and_then(|ip| ip.parse::<IpAddr>().ok()) {
         let session_mutation_key = RateLimitKey::Composite(Box::new([
@@ -1137,16 +1263,32 @@ pub async fn change_password(
     ip: Option<&str>,
     ua: Option<&str>,
 ) -> AppResult<()> {
-    let claims = common::jwt::decode_access_token(access_token, &state.jwt_access_secret)
-        .map_err(|_| AppError::Authentication("invalid or expired access token".into()))?;
+    let live = authz::require_live_session(state, access_token).await?;
+    let claims = live.claims;
 
-    let session = sessions::repository::find_session_by_id(&state.db, claims.sid)
+    // Keep the session, current 2FA status, grant, password verification, and
+    // mutation in one transaction boundary. The grant is only meaningful for
+    // this exact live session and must be independently rechecked here even
+    // when the page middleware already allowed the route.
+    let mut tx = state.db.begin().await?;
+
+    let session = sessions::repository::find_session_by_id(&mut *tx, claims.sid)
         .await?
         .ok_or_else(|| AppError::Authentication("invalid or expired session".into()))?;
 
-    let user = users::repository::find_user_by_id(&state.db, session.user_id)
+    if claims.sub != session.user_id {
+        return Err(AppError::Authentication(
+            "invalid or expired session".into(),
+        ));
+    }
+
+    let user = users::repository::find_user_by_id_for_update(&mut *tx, session.user_id)
         .await?
         .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+    authz::require_active(
+        &user,
+        AppError::Authentication("invalid or expired session".into()),
+    )?;
 
     // ── Password-change credential-proof rate-limit keys ──────────────────
     //
@@ -1156,11 +1298,10 @@ pub async fn change_password(
     //
     // • Current-password failures → PasswordChange flow (separate namespace
     //   from the MFA flow, preventing cross-flow collision)
-    // • TOTP proof failures   → Mfa flow + MfaOperation::Totp discriminator
-    // • Recovery-code failures → Mfa flow + MfaOperation::Recovery discriminator
-    //
-    // Invalid/expired access tokens and sessions are liveness failures and
-    // never update any credential-proof bucket.
+    // • TOTP/recovery identity keys are cleared on success for compatibility
+    //   with the existing password-change contract. Factor verification for
+    //   the new page happens on its dedicated sensitive route and uses its own
+    //   MfaOperation::PasswordUpdate bucket.
 
     let password_failure_key = RateLimitKey::Composite(Box::new([
         RateLimitKey::Flow(RateLimitFlow::PasswordChange),
@@ -1182,6 +1323,25 @@ pub async fn change_password(
         AppError::Validation("cannot change password: no local password set".into())
     })?;
 
+    let totp_status = two_factor::repository::get_user_totp_status(&mut *tx, user.id).await?;
+    let access_grant = if totp_status.is_some() {
+        let grant_id = req
+            .password_update_access_grant_id
+            .as_ref()
+            .map(|id| *id.expose())
+            .ok_or(AppError::PasswordUpdateAccessRequired)?;
+
+        Some(
+            two_factor::repository::find_password_update_access_for_update(
+                &mut *tx, grant_id, user.id, session.id,
+            )
+            .await?
+            .ok_or(AppError::PasswordUpdateAccessRequired)?,
+        )
+    } else {
+        None
+    };
+
     let valid = crypto::verify_password(&req.current_password, current_hash)
         .map_err(|e| AppError::Internal(format!("password verification failed: {e}")))?;
     if !valid {
@@ -1202,60 +1362,23 @@ pub async fn change_password(
         ));
     }
 
-    // Step-up authentication: if TOTP is enabled, require a valid code.
-    let totp_status =
-        crate::modules::two_factor::repository::get_user_totp_status(&state.db, user.id).await?;
-    if let Some((encrypted_secret, _enabled_at)) = totp_status {
-        let code = req
-            .totp_code
-            .as_deref()
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| AppError::Validation("totp code is required".into()))?;
+    if req.current_password == req.new_password {
+        return Err(AppError::Validation(
+            "new password must differ from current password".into(),
+        ));
+    }
 
-        let key =
-            crate::common::crypto::totp::parse_totp_key_hex(&state.config.totp_encryption_key)?;
-        let secret_bytes =
-            crate::common::crypto::totp::decrypt_totp_secret(&key, &encrypted_secret)?;
-        let totp = crate::modules::two_factor::service::build_totp(
-            &secret_bytes,
-            &state.config.totp_issuer,
-            &user.email,
-        )?;
-
-        let totp_valid = totp
-            .check_current(code)
-            .map_err(|e| AppError::Internal(format!("TOTP verification failed: {e}")))?;
-
-        if !totp_valid {
-            // TOTP proof failure: increment user-scoped TOTP identity bucket.
-            // Exhaustion returns RateLimited; otherwise fall back to recovery.
-            let totp_decision = state.rate_limiter.check_and_increment(
-                &totp_failure_key,
-                &identity_policy,
-                Instant::now(),
-            );
-            if !totp_decision.is_allowed() {
-                return Err(AppError::RateLimited);
-            }
-
-            // Fall back to recovery code.
-            let consumed = crate::modules::two_factor::service::try_consume_recovery_code(
-                &state.db, user.id, code, ip,
-            )
-            .await?;
-            if !consumed {
-                // Recovery-code proof failure: increment user-scoped recovery
-                // identity bucket.  Exhaustion returns RateLimited; otherwise
-                // the public "invalid totp or recovery code" message is preserved.
-                let recovery_decision = state.rate_limiter.check_and_increment(
-                    &recovery_failure_key,
-                    &identity_policy,
-                    Instant::now(),
-                );
-                if !recovery_decision.is_allowed() {
-                    return Err(AppError::RateLimited);
-                }
-                return Err(AppError::Validation("invalid totp or recovery code".into()));
+    if let Some(grant) = access_grant.as_ref() {
+        if let Some(recovery_code_id) = grant.factor_recovery_code_id {
+            let recovery_is_usable =
+                two_factor::repository::find_usable_recovery_code_by_id_for_update(
+                    &mut *tx,
+                    recovery_code_id,
+                    user.id,
+                )
+                .await?;
+            if !recovery_is_usable {
+                return Err(AppError::PasswordUpdateAccessRequired);
             }
         }
     }
@@ -1265,8 +1388,6 @@ pub async fn change_password(
     let new_hash = crypto::hash_password(&req.new_password)
         .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))?;
 
-    let mut tx = state.db.begin().await?;
-
     users::repository::update_password_hash(&mut *tx, user.id, &new_hash).await?;
 
     let revoked_ids =
@@ -1274,6 +1395,28 @@ pub async fn change_password(
 
     if !revoked_ids.is_empty() {
         refresh_tokens::repository::revoke_tokens_for_session_ids(&mut *tx, &revoked_ids).await?;
+    }
+
+    if let Some(grant) = access_grant.as_ref() {
+        if let Some(recovery_code_id) = grant.factor_recovery_code_id {
+            let consumed = two_factor::repository::consume_recovery_code(
+                &mut *tx,
+                recovery_code_id,
+                ip.unwrap_or("0.0.0.0"),
+            )
+            .await?;
+            if !consumed {
+                return Err(AppError::PasswordUpdateAccessRequired);
+            }
+        }
+
+        let marked = two_factor::repository::mark_password_update_access_used(
+            &mut *tx, grant.id, user.id, session.id,
+        )
+        .await?;
+        if !marked {
+            return Err(AppError::PasswordUpdateAccessRequired);
+        }
     }
 
     tx.commit().await?;
@@ -1311,6 +1454,200 @@ pub async fn change_password(
 mod tests {
     use super::*;
 
+    #[test]
+    fn administrative_assurance_rejects_incomplete_or_invalid_primary_proofs() {
+        let user_id = uuid::Uuid::new_v4();
+        let verified_at = Utc::now();
+        for (method, time, epoch) in [
+            (None, Some(verified_at), Some(2)),
+            (Some("password"), None, Some(2)),
+            (Some("password"), Some(verified_at), None),
+            (Some("password"), Some(verified_at), Some(-1)),
+            (Some("unknown"), Some(verified_at), Some(2)),
+            (Some("PASSWORD"), Some(verified_at), Some(2)),
+        ] {
+            assert!(VerifiedPrimaryAuthentication::from_persisted(
+                user_id,
+                method.map(str::to_owned),
+                time,
+                epoch,
+            )
+            .is_none());
+        }
+
+        for (method, expected) in [
+            ("password", PrimaryAuthenticationMethod::Password),
+            ("google", PrimaryAuthenticationMethod::Google),
+        ] {
+            let proof = VerifiedPrimaryAuthentication::from_persisted(
+                user_id,
+                Some(method.to_owned()),
+                Some(verified_at),
+                Some(2),
+            )
+            .expect("complete recognized proof");
+            assert_eq!(proof.user_id, user_id);
+            assert_eq!(proof.method, expected);
+            assert_eq!(proof.verified_at, verified_at);
+            assert_eq!(proof.security_epoch, 2);
+        }
+    }
+
+    #[test]
+    fn administrative_assurance_binds_factor_to_primary_user_and_epoch() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let primary_time = Utc::now() - Duration::minutes(1);
+        let factor_time = Utc::now();
+        let primary = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Password,
+            verified_at: primary_time,
+            security_epoch: 4,
+        };
+
+        let matching = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            4,
+        );
+        let retained = matching.primary.expect("matching primary proof");
+        assert_eq!(retained.method, PrimaryAuthenticationMethod::Password);
+        assert_eq!(retained.verified_at, primary_time);
+        assert_eq!(retained.security_epoch, 4);
+        let (factor, at) = matching.second_factor.expect("verified TOTP proof");
+        assert_eq!(factor.as_str(), "totp");
+        assert_eq!(at, factor_time);
+
+        for (proof, epoch) in [
+            (
+                VerifiedPrimaryAuthentication {
+                    user_id: other_user,
+                    ..primary
+                },
+                4,
+            ),
+            (primary, 5),
+        ] {
+            let unrelated = VerifiedAuthentication::factor(
+                user_id,
+                Some(proof),
+                VerifiedSecondFactor::Totp,
+                factor_time,
+                epoch,
+            );
+            assert!(unrelated.primary.is_none());
+            assert_eq!(unrelated.user_id, user_id);
+            assert_eq!(unrelated.security_epoch, epoch);
+            assert_eq!(
+                unrelated.second_factor.expect("factor proof").1,
+                factor_time
+            );
+        }
+
+        let recovery = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::RecoveryCode,
+            factor_time,
+            4,
+        );
+        let (recovery_factor, recovery_at) = recovery.second_factor.expect("recovery proof");
+        assert_eq!(recovery_factor.as_str(), "recovery_code");
+        assert_ne!(recovery_factor.as_str(), factor.as_str());
+        assert_eq!(recovery_at, factor_time);
+    }
+
+    #[test]
+    fn administrative_assurance_issuance_requires_exact_current_account_epoch() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let now = Utc::now();
+        let primary = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Google,
+            verified_at: now,
+            security_epoch: 9,
+        };
+        let authentication = VerifiedAuthentication::factor(
+            user_id,
+            Some(primary),
+            VerifiedSecondFactor::Totp,
+            now,
+            9,
+        );
+        assert!(authentication.matches_current_account(user_id, 9));
+        assert!(!authentication.matches_current_account(other_user, 9));
+        assert!(!authentication.matches_current_account(user_id, 10));
+        assert!(!authentication.matches_current_account(user_id, -1));
+
+        let invalid_epoch =
+            VerifiedAuthentication::factor(user_id, None, VerifiedSecondFactor::Totp, now, -1);
+        assert!(!invalid_epoch.matches_current_account(user_id, -1));
+    }
+
+    #[test]
+    fn privileged_session_issuance_requires_current_local_password_primary() {
+        let user_id = uuid::Uuid::new_v4();
+        let other_user = uuid::Uuid::new_v4();
+        let primary_time = Utc::now() - Duration::minutes(1);
+        let factor_time = Utc::now();
+        let password = VerifiedPrimaryAuthentication {
+            user_id,
+            method: PrimaryAuthenticationMethod::Password,
+            verified_at: primary_time,
+            security_epoch: 12,
+        };
+        let google = VerifiedPrimaryAuthentication {
+            method: PrimaryAuthenticationMethod::Google,
+            ..password
+        };
+
+        let local_totp = VerifiedAuthentication::factor(
+            user_id,
+            Some(password),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(local_totp.has_current_local_password_primary(user_id, 12));
+
+        let google_totp = VerifiedAuthentication::factor(
+            user_id,
+            Some(google),
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(!google_totp.has_current_local_password_primary(user_id, 12));
+
+        let password_only = VerifiedAuthentication::primary(password);
+        assert!(password_only.has_current_local_password_primary(user_id, 12));
+
+        let recovery = VerifiedAuthentication::factor(
+            user_id,
+            Some(password),
+            VerifiedSecondFactor::RecoveryCode,
+            factor_time,
+            12,
+        );
+        assert!(recovery.has_current_local_password_primary(user_id, 12));
+
+        assert!(!local_totp.has_current_local_password_primary(user_id, 13));
+        assert!(!local_totp.has_current_local_password_primary(other_user, 12));
+
+        let missing_primary = VerifiedAuthentication::factor(
+            user_id,
+            None,
+            VerifiedSecondFactor::Totp,
+            factor_time,
+            12,
+        );
+        assert!(!missing_primary.has_current_local_password_primary(user_id, 12));
+    }
+
     // ── Guard-clause tests (no database needed) ──────────────────
 
     #[test]
@@ -1334,6 +1671,23 @@ mod tests {
     #[test]
     fn raw_token_length_constant_is_64() {
         assert_eq!(RAW_REFRESH_TOKEN_LEN, 64);
+    }
+
+    #[test]
+    fn revoke_current_session_is_noop() {
+        let current_session_id =
+            uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let other_session_id =
+            uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+
+        assert!(!is_revoke_target_allowed(
+            current_session_id,
+            current_session_id
+        ));
+        assert!(is_revoke_target_allowed(
+            other_session_id,
+            current_session_id
+        ));
     }
 
     // ── Token hashing (no database needed) ───────────────────────
@@ -1383,45 +1737,18 @@ mod tests {
 
     #[test]
     fn register_response_serializes_correctly() {
-        let message = "If this email can be registered, the next steps have been initiated.";
-        let message_only = RegisterResponse {
-            message: message.to_string(),
-            challenge_token: None,
+        let response = RegisterResponse {
+            continuation_secret: "a".repeat(64),
         };
-        let message_only_json = serde_json::to_value(&message_only).unwrap();
-        assert_eq!(message_only_json, serde_json::json!({ "message": message }));
-
-        let challenge_token =
-            uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
-        let with_token = RegisterResponse {
-            message: message.to_string(),
-            challenge_token: Some(challenge_token),
-        };
-        let with_token_json = serde_json::to_value(&with_token).unwrap();
-        assert_eq!(
-            with_token_json,
-            serde_json::json!({
-                "message": message,
-                "challenge_token": challenge_token.to_string(),
-            })
-        );
-        assert_eq!(
-            with_token_json["challenge_token"].as_str().unwrap(),
-            challenge_token.to_string()
-        );
-        assert!(
-            uuid::Uuid::parse_str(with_token_json["challenge_token"].as_str().unwrap()).is_ok()
-        );
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        assert_eq!(value["continuation_secret"].as_str().unwrap().len(), 64);
     }
 
     #[test]
     fn register_response_has_no_leak_fields() {
         let resp = RegisterResponse {
-            message: "If this email can be registered, the next steps have been initiated."
-                .to_string(),
-            challenge_token: Some(
-                uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
-            ),
+            continuation_secret: "b".repeat(64),
         };
         let json = serde_json::to_value(&resp).unwrap();
         let obj = json.as_object().unwrap();
@@ -1432,6 +1759,8 @@ mod tests {
             "tokens",
             "access_token",
             "refresh_token",
+            "email",
+            "password",
         ] {
             assert!(
                 !obj.contains_key(forbidden),
