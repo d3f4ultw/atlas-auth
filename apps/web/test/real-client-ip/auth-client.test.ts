@@ -191,7 +191,7 @@ test('shared boundary sanitizes public and caller-supplied client-IP headers', (
   assert.match(headersSource, /X-Auth-Client-IP/i)
   assert.match(headersSource, /headers\.set\(['"]X-Auth-Client-IP['"]/i)
   assert.match(source, /isClientIpBoundaryError\(err\)[\s\S]*statusCode: 500[\s\S]*AuthErrorCode\.SERVER_ERROR/)
-  assert.ok(source.indexOf('getCanonicalClientIp(event)') < source.indexOf('fetch(url,'))
+  assert.ok(source.indexOf('getCanonicalClientIp(event)') < source.indexOf('fetchAuthServer(url,'))
 })
 
 test('manual OAuth initiation and callback remain outside the shared-helper matrix', () => {

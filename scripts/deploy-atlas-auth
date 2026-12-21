@@ -697,48 +697,34 @@ verify_api_container_parity() {
     app.api-source-fingerprint
 }
 
-read_api_runtime_fingerprint() {
-  podman run --rm \
-    --network "$DEPLOYMENT_NETWORK" \
-    --entrypoint node \
-    -e "EXPECTED_API_SOURCE_FINGERPRINT=$API_SOURCE_FINGERPRINT" \
-    "$DEPLOYMENT_WEB_IMAGE" \
-    -e '
-      const expected = process.env.EXPECTED_API_SOURCE_FINGERPRINT;
-      fetch("http://api:3000/api/health")
-        .then(async (response) => {
-          const body = await response.json().catch(() => ({}));
-          const actual = body?.build?.source_fingerprint;
-          if (!response.ok || actual !== expected) {
-            console.error("API runtime fingerprint validation failed");
-            process.exit(1);
-          }
-          process.stdout.write(actual);
-        })
-        .catch(() => process.exit(1));
-    '
+resolve_api_probe_ca_mount() {
+  run_external standard node "$APP_DIR/scripts/deployment-preflight.mjs" \
+    --resolve-ca-mount true --compose-config "$PREFLIGHT_TMP_DIR/compose.rendered" \
+    --compose-file "$COMPOSE_FILE" --api-env "$API_ENV_FILE" --web-env "$WEB_ENV_FILE" \
+    --expected-web-port "$DEPLOYMENT_WEB_HOST_PORT" --api-replicas "$DEPLOYMENT_API_REPLICAS"
 }
 
-check_api_endpoint() {
-  local path="$1"
+read_api_runtime_fingerprint() {
+  local ca_source ca_target ca_mount
+  ca_mount="$(resolve_api_probe_ca_mount)" || return 1
+  IFS=$'\t' read -r ca_source ca_target <<< "$ca_mount"
+  [[ -n "$ca_source" && -n "$ca_target" ]] || return 1
 
-  podman run --rm \
+  podman run --rm -i \
     --network "$DEPLOYMENT_NETWORK" \
     --entrypoint node \
-    -e "API_HEALTH_PATH=$path" \
+    --volume "$ca_source:$ca_target:ro" \
+    -e "NUXT_AUTH_SERVER_CA_FILE=$ca_target" \
+    -e "EXPECTED_API_SOURCE_FINGERPRINT=${API_SOURCE_FINGERPRINT:-}" \
     "$DEPLOYMENT_WEB_IMAGE" \
-    -e '
-      fetch(`http://api:3000${process.env.API_HEALTH_PATH}`)
-        .then((response) => process.exit(response.ok ? 0 : 1))
-        .catch(() => process.exit(1));
-    '
+    --input-type=module - < "$APP_DIR/scripts/deployment-api-probe.mjs"
 }
 
 verify_api_runtime() {
   for attempt in {1..20}; do
     if API_RUNTIME_FINGERPRINT="$(read_api_runtime_fingerprint 2>/dev/null)" \
       && [[ "$API_RUNTIME_FINGERPRINT" == "$API_SOURCE_FINGERPRINT" ]]; then
-      echo "API source/image/runtime parity verified"
+      echo "Private TLS API database readiness and source/image/runtime parity verified"
       return 0
     fi
 
@@ -764,11 +750,16 @@ inspect_api_logs() {
 deploy_web() {
   preserve_web_rollback
   build_web
+  if ! read_api_runtime_fingerprint >/dev/null; then
+    echo "Web-only deployment requires a running API compatible with the candidate Web trust bundle" >&2
+    return 1
+  fi
 
   compose \
     up -d --no-build --no-deps --force-recreate web
 
   verify_web_runtime_parity
+  verify_running_web_transport
   wait_for_web
 
   if ! prune_old_rollback_tags \
@@ -778,7 +769,32 @@ deploy_web() {
   fi
 }
 
+verify_running_web_transport() {
+  local ca_source ca_target ca_mount ca_hash
+  ca_mount="$(resolve_api_probe_ca_mount)" || return 1
+  IFS=$'\t' read -r ca_source ca_target <<< "$ca_mount"
+  [[ -n "$ca_source" && -n "$ca_target" ]] || return 1
+  ca_hash="$(run_external standard sha256sum -- "$ca_source" | run_external standard cut -d ' ' -f 1)" || return 1
+  podman exec -i -e API_PROBE_WEB_CONFIG=true -e "API_PROBE_CANDIDATE_CA_SHA256=$ca_hash" \
+    -e "EXPECTED_API_SOURCE_FINGERPRINT=${API_SOURCE_FINGERPRINT:-}" \
+    "${DEPLOYMENT_SLUG}-web" node --input-type=module - \
+    < "$APP_DIR/scripts/deployment-api-probe.mjs" >/dev/null
+}
+
+require_compatible_running_web() {
+  local running_fingerprint
+  compute_web_source_fingerprint || return 1
+  running_fingerprint="$(podman container inspect \
+    --format '{{index .Config.Labels "app.web-source-fingerprint"}}' "${DEPLOYMENT_SLUG}-web")" || return 1
+  if [[ "$running_fingerprint" != "$WEB_SOURCE_FINGERPRINT" ]]; then
+    echo "API-only deployment requires the matching private-transport Web image" >&2
+    return 1
+  fi
+  verify_running_web_transport
+}
+
 deploy_api() {
+  require_compatible_running_web
   preserve_api_rollback
   build_api
   run_production_api_migrations
@@ -791,7 +807,7 @@ deploy_api() {
 
   verify_api_container_parity
   verify_api_runtime
-  check_api_endpoint /api/health/db
+  verify_running_web_transport
   wait_for_web
   inspect_api_logs
 
@@ -820,13 +836,13 @@ deploy_all() {
 
   verify_api_container_parity
   verify_api_runtime
-  check_api_endpoint /api/health/db
   echo "API service is healthy and provenance-verified"
 
   compose \
     up -d --no-build --no-deps --force-recreate web
 
   verify_web_runtime_parity
+  verify_running_web_transport
   wait_for_web
 
   if ! prune_old_rollback_tags \

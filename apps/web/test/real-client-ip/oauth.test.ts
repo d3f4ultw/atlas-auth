@@ -122,7 +122,7 @@ function evaluateRoute(
       redirects.push(redirect)
       return redirect
     },
-    fetch: async (url: string, init: RequestInit): Promise<object> => {
+    fetchAuthServer: async (url: string, init: RequestInit): Promise<object> => {
       calls.push({ url, init })
       return response
     },
