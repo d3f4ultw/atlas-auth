@@ -390,7 +390,9 @@ mod tests {
         // This inventory mirrors the route declarations merged by build_app
         let expected: BTreeSet<String> = [
             "POST /admin/operation-references",
+            "POST /admin/operation-references/v2",
             "POST /admin/confirmations",
+            "POST /admin/confirmations/v2",
             "POST /admin/users/{user_id}/password-recovery",
             "POST /admin/users/{user_id}/email-verification",
             "PATCH /admin/users/{user_id}/role",
@@ -400,6 +402,8 @@ mod tests {
             "POST /admin/users/{user_id}/sessions/{management_id}/revoke",
             "GET /admin/users/{user_id}/manageable-sessions",
             "GET /admin/operations/{operation_id}",
+            "POST /admin/operations/{operation_id}/resolve",
+            "GET /admin/operations",
             "GET /admin/context",
             "GET /admin/users",
             "GET /admin/users/{user_id}",

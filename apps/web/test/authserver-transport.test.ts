@@ -62,11 +62,11 @@ test('AuthServer transport stays on its configured origin and never replays redi
   mock.module(authserverUrl, {
     namedExports: { getAuthServerBaseUrl: () => configuredBaseUrl },
   });
-  (globalThis as typeof globalThis & { useRuntimeConfig: () => unknown }).useRuntimeConfig = () => ({
+  Object.assign(globalThis, { useRuntimeConfig: () => ({
     appEnv: 'development',
     authServerBaseUrl: baseUrl,
     authServerCaFile: '',
-  }) as never
+  }) })
 
   const { fetchAuthServer, closeAuthServerTransport } = await import(transportUrl)
   try {
@@ -90,11 +90,11 @@ test('AuthServer transport stays on its configured origin and never replays redi
     await closeAuthServerTransport()
     process.env.APP_ENV = 'production'
     configuredBaseUrl = baseUrl
-    ;(globalThis as typeof globalThis & { useRuntimeConfig: () => unknown }).useRuntimeConfig = () => ({
+    Object.assign(globalThis, { useRuntimeConfig: () => ({
       appEnv: 'production',
       authServerBaseUrl: configuredBaseUrl,
       authServerCaFile: '',
-    }) as never
+    }) })
     await assert.rejects(fetchAuthServer(`${baseUrl}/must-not-dispatch`))
     assert.equal(upstreamRequests, 4)
 
