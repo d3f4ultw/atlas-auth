@@ -62,6 +62,7 @@ const ordinaryActor = computed(() => {
   return actor
 })
 const ordinaryNavigationContext = shallowRef<AdminContext | null>(null)
+let ordinaryContextController: AbortController | undefined
 const mobileToggle = computed(() => isAdministrative.value
   ? { color: 'neutral' as const, 'aria-label': t('admin.navigation.close') }
   : true)
@@ -186,23 +187,51 @@ const logoutError = ref<string | null>(null)
 
 onMounted(() => {
   isSidebarReady.value = true
+  window.addEventListener('focus', refreshOrdinaryNavigationContext)
+  document.addEventListener('visibilitychange', refreshOrdinaryNavigationContext)
 })
 
-// Discover menu capabilities after hydration, independently of route admission
-watch([ordinaryActor, () => session.value?.adminSessionContinuity], async ([actor], _, onCleanup) => {
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', refreshOrdinaryNavigationContext)
+  document.removeEventListener('visibilitychange', refreshOrdinaryNavigationContext)
+  invalidateOrdinaryNavigationContext()
+})
+
+function invalidateOrdinaryNavigationContext(): void {
+  ordinaryContextController?.abort()
+  ordinaryContextController = undefined
   ordinaryNavigationContext.value = null
-  if (!actor) return
-  const controller = new AbortController()
-  onCleanup(() => controller.abort())
-  try {
-    const context = await readAdmin('context', '', {}, controller.signal)
-    if (!controller.signal.aborted && context.actor_user_id === actor
-      && context.capabilities.includes('access_administrative_panel')) {
-      ordinaryNavigationContext.value = context
-    }
-  } catch {
-    // C01 denial or unavailability leaves the ordinary menu usable
+}
+
+function refreshOrdinaryNavigationContext(): void {
+  const actor = ordinaryActor.value
+  if (!actor) {
+    invalidateOrdinaryNavigationContext()
+    return
   }
+  if (document.visibilityState !== 'visible') {
+    invalidateOrdinaryNavigationContext()
+    return
+  }
+  if (ordinaryContextController) return
+
+  const controller = new AbortController()
+  ordinaryContextController = controller
+  void readAdmin('context', '', {}, controller.signal).then((context) => {
+    if (controller.signal.aborted || ordinaryActor.value !== actor) return
+    ordinaryNavigationContext.value = context.actor_user_id === actor
+      && context.capabilities.includes('access_administrative_panel') ? context : null
+  }).catch(() => {
+    if (!controller.signal.aborted && ordinaryActor.value === actor) ordinaryNavigationContext.value = null
+  }).finally(() => {
+    if (ordinaryContextController === controller) ordinaryContextController = undefined
+  })
+}
+
+// Discover menu capabilities after hydration, independently of route admission
+watch([ordinaryActor, () => session.value?.adminSessionContinuity], () => {
+  invalidateOrdinaryNavigationContext()
+  refreshOrdinaryNavigationContext()
 })
 
 async function onLogout() {

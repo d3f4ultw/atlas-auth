@@ -6,12 +6,14 @@ definePageMeta({
   middleware: 'admin',
   layout: 'authenticated',
   adminSection: 'users',
-  key: route => route.fullPath,
+  key: route => route.path,
 })
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
 const pageSize = 20
-const request = ref(parseAdminUsersQuery(useRoute().query))
+const request = computed(() => parseAdminUsersQuery(route.query))
 const searchText = ref(request.value.search)
 const invalidSearch = ref(false)
 const returnQuery = computed(() => adminUsersLocationQuery(request.value))
@@ -34,10 +36,22 @@ const canGoPrevious = computed(() => request.value.offset > 0)
 const nextOffset = computed(() => Math.min(request.value.offset + pageLimit.value, 100000))
 const canGoNext = computed(() => nextOffset.value > request.value.offset && nextOffset.value < total.value)
 
+watch(() => route.query, (query) => {
+  searchText.value = parseAdminUsersQuery(query).search
+  invalidSearch.value = false
+}, { deep: true })
+
+function navigateToRequest(state: typeof request.value, replace = false) {
+  const query = adminUsersLocationQuery(state)
+  if (state.search === request.value.search && state.offset === request.value.offset) return
+  const location = { path: route.path, query }
+  void (replace ? router.replace(location) : router.push(location))
+}
+
 watch(users.data, (page) => {
   if (!page || page.offset === 0 || page.items.length > 0) return
   const lastOffset = Math.floor(Math.max(0, page.total - 1) / pageSize) * pageSize
-  if (lastOffset < page.offset) request.value = { ...request.value, offset: lastOffset }
+  if (lastOffset < page.offset) navigateToRequest({ ...request.value, offset: lastOffset }, true)
 })
 
 function submitSearch() {
@@ -45,23 +59,23 @@ function submitSearch() {
   invalidSearch.value = [...search].length > 254 || search.includes('\0')
   if (invalidSearch.value) return
   searchText.value = search
-  request.value = { search, offset: 0 }
+  navigateToRequest({ search, offset: 0 })
 }
 
 function clearSearch() {
   invalidSearch.value = false
   searchText.value = ''
-  request.value = { search: '', offset: 0 }
+  navigateToRequest({ search: '', offset: 0 })
 }
 
 function goToPreviousPage() {
   if (!canGoPrevious.value) return
-  request.value = { ...request.value, offset: Math.max(0, request.value.offset - pageLimit.value) }
+  navigateToRequest({ ...request.value, offset: Math.max(0, request.value.offset - pageLimit.value) })
 }
 
 function goToNextPage() {
   if (!canGoNext.value) return
-  request.value = { ...request.value, offset: nextOffset.value }
+  navigateToRequest({ ...request.value, offset: nextOffset.value })
 }
 
 function roleLabel(role: 'user' | 'support' | 'admin') {
