@@ -129,6 +129,7 @@ unreviewed host network.
 | --- | --- |
 | Web `GET /api/health` | Web liveness only. |
 | API `GET /health` or `/api/health` | API liveness only. |
+| Web `GET /api/health/ready` | Checks configuration of challenge cookie names and derived names. Returns 503 for missing or invalid configuration. Does not probe dependencies. |
 | API `GET /api/health/db` | PostgreSQL readiness using `SELECT 1`. |
 | API `GET /api/health/redis` | Redis is disabled, connected, or unavailable. |
 

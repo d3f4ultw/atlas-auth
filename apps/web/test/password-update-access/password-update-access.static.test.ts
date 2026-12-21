@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { resolve } from 'node:path'
+import { resolveSensitiveCookieName } from '../../server/utils/auth-challenge-cookie'
+import { extractFunctionBody, transpileTs } from '../logout-session-sync/helpers'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..', '..', '..')
 
@@ -48,7 +50,9 @@ test('password-update cookie is private, action-specific, and not product-TTL re
   const finalize = readRepoSource('apps/web/server/api/bff/auth/2fa/sensitive/password-update/finalize.post.ts')
   const mutation = readRepoSource('apps/web/server/api/bff/auth/change-password.post.ts')
 
-  assert.match(cookie, /PASSWORD_UPDATE_ACCESS_COOKIE_SUFFIX = '\.password-update'/)
+  const names = readRepoSource('apps/web/server/utils/auth-challenge-cookie.ts')
+  assert.match(names, /passwordUpdate: '\.password-update'/)
+  assert.match(cookie, /requireSensitiveCookieName\(event, 'passwordUpdate'\)/)
   assert.match(cookie, /httpOnly: true/)
   assert.match(cookie, /sameSite: 'lax'/)
   assert.match(cookie, /secure: true/)
@@ -101,4 +105,41 @@ test('final mutation accepts only server-injected grant state and keeps current 
   assert.match(repository, /action = 'access_password_update'/)
   assert.match(repository, /JOIN sessions s/)
   assert.match(repository, /used_at IS NULL/)
+})
+
+test('HTML exit distinguishes configuration failures from revocation failures', async () => {
+  const source = readRepoSource('apps/web/server/middleware/password-update-access-exit.ts')
+  const expression = transpileTs(extractFunctionBody(source, 'defineEventHandler')).trim().replace(/;$/, '')
+  const navigation = { node: { req: { url: '/login' } } }
+
+  let configuredName = 'test-sensitive'
+  let revocations = 0
+  let revokeFails = false
+  const scope = {
+    defineEventHandler: (handler: (event: typeof navigation) => Promise<void>) => handler,
+    PASSWORD_UPDATE_PATH: '/profile/password/update',
+    isHtmlDocumentRequest: () => true,
+    useRuntimeConfig: () => ({ sensitiveReauthCookieName: configuredName }),
+    resolveSensitiveCookieName,
+    endPasswordUpdateAccess: async () => {
+      revocations++
+      if (revokeFails) throw new Error('test upstream failure')
+    },
+    createError: (error: { statusCode: number, statusMessage: string }) =>
+      Object.assign(new Error(error.statusMessage), error),
+  }
+  const factory = new Function(...Object.keys(scope), `return (${expression})`)
+  const handler = factory(...Object.values(scope)) as (event: typeof navigation) => Promise<void>
+
+  await handler(navigation)
+  assert.equal(revocations, 1)
+
+  revokeFails = true
+  await assert.rejects(handler(navigation), { statusCode: 503, message: 'Password-update access could not be ended' })
+  assert.equal(revocations, 2)
+
+  configuredName = 'invalid name'
+  await assert.rejects(handler(navigation), { statusCode: 503, message: 'Challenge cookie configuration is missing or invalid' })
+  await handler({ node: { req: { url: '/api/health' } } })
+  assert.equal(revocations, 2)
 })

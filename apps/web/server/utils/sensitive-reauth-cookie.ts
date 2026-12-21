@@ -1,11 +1,10 @@
 import {
-  createError,
   deleteCookie,
   getCookie,
   setCookie,
   type H3Event,
 } from 'h3'
-import { resolveAuthChallengeCookieName } from './auth-challenge-cookie'
+import { requireSensitiveCookieName } from './sensitive-cookie-runtime'
 
 // The route middleware must validate the access grant during the target page's
 // SSR request as well as through the BFF during client navigation. A root path
@@ -16,56 +15,8 @@ const SENSITIVE_REAUTH_ACCESS_COOKIE_PATH = '/'
 const SENSITIVE_REAUTH_COOKIE_MAX_AGE = 300
 const SENSITIVE_REAUTH_MUTATION_COOKIE_MAX_AGE = 1_800
 const SENSITIVE_REAUTH_ACCESS_VISIT_MAX_AGE = 1_800
-const SENSITIVE_REAUTH_ACCESS_COOKIE_SUFFIX = '.access'
-const PASSWORD_UPDATE_ACCESS_COOKIE_SUFFIX = '.password-update'
-
-function getSensitiveReauthCookieName(event: H3Event): string {
-  const name = resolveAuthChallengeCookieName(
-    useRuntimeConfig(event).sensitiveReauthCookieName,
-  )
-
-  if (!name) {
-    throw createError({
-      statusCode: 500,
-      statusMessage: 'NUXT_SENSITIVE_REAUTH_COOKIE_NAME is missing or invalid',
-    })
-  }
-
-  return name
-}
-
-function getSensitiveReauthAccessCookieName(event: H3Event): string {
-  const name = resolveAuthChallengeCookieName(
-    `${getSensitiveReauthCookieName(event)}${SENSITIVE_REAUTH_ACCESS_COOKIE_SUFFIX}`,
-  )
-
-  if (!name) {
-    throw createError({
-      statusCode: 500,
-      statusMessage: 'derived sensitive re-auth access cookie name is invalid',
-    })
-  }
-
-  return name
-}
-
-function getPasswordUpdateAccessCookieName(event: H3Event): string {
-  const name = resolveAuthChallengeCookieName(
-    `${getSensitiveReauthCookieName(event)}${PASSWORD_UPDATE_ACCESS_COOKIE_SUFFIX}`,
-  )
-
-  if (!name) {
-    throw createError({
-      statusCode: 500,
-      statusMessage: 'derived password-update access cookie name is invalid',
-    })
-  }
-
-  return name
-}
-
 export function setSensitiveReauthCookie(event: H3Event, handle: string): void {
-  setCookie(event, getSensitiveReauthCookieName(event), handle, {
+  setCookie(event, requireSensitiveCookieName(event, 'mutation'), handle, {
     httpOnly: true,
     sameSite: 'lax',
     secure: true,
@@ -78,11 +29,11 @@ export function setSensitiveReauthCookie(event: H3Event, handle: string): void {
 }
 
 export function getSensitiveReauthCookie(event: H3Event): string | undefined {
-  return getCookie(event, getSensitiveReauthCookieName(event))
+  return getCookie(event, requireSensitiveCookieName(event, 'mutation'))
 }
 
 export function clearSensitiveReauthCookie(event: H3Event): void {
-  deleteCookie(event, getSensitiveReauthCookieName(event), {
+  deleteCookie(event, requireSensitiveCookieName(event, 'mutation'), {
     path: SENSITIVE_REAUTH_COOKIE_PATH,
     httpOnly: true,
     sameSite: 'lax',
@@ -91,7 +42,7 @@ export function clearSensitiveReauthCookie(event: H3Event): void {
 }
 
 export function setSensitiveReauthAccessCookie(event: H3Event, handle: string): void {
-  setCookie(event, getSensitiveReauthAccessCookieName(event), handle, {
+  setCookie(event, requireSensitiveCookieName(event, 'access'), handle, {
     httpOnly: true,
     sameSite: 'lax',
     secure: true,
@@ -108,7 +59,7 @@ export function setSensitiveReauthAccessCookie(event: H3Event, handle: string): 
  * the 300-second pending-challenge deadline.
  */
 export function setSensitiveReauthAccessVisitCookie(event: H3Event, handle: string): void {
-  setCookie(event, getSensitiveReauthAccessCookieName(event), handle, {
+  setCookie(event, requireSensitiveCookieName(event, 'access'), handle, {
     httpOnly: true,
     sameSite: 'lax',
     secure: true,
@@ -118,11 +69,11 @@ export function setSensitiveReauthAccessVisitCookie(event: H3Event, handle: stri
 }
 
 export function getSensitiveReauthAccessCookie(event: H3Event): string | undefined {
-  return getCookie(event, getSensitiveReauthAccessCookieName(event))
+  return getCookie(event, requireSensitiveCookieName(event, 'access'))
 }
 
 export function clearSensitiveReauthAccessCookie(event: H3Event): void {
-  deleteCookie(event, getSensitiveReauthAccessCookieName(event), {
+  deleteCookie(event, requireSensitiveCookieName(event, 'access'), {
     path: SENSITIVE_REAUTH_ACCESS_COOKIE_PATH,
     httpOnly: true,
     sameSite: 'lax',
@@ -141,7 +92,7 @@ export function setPasswordUpdateAccessCookie(
   handle: string,
   state: 'pending' | 'active',
 ): void {
-  const name = getPasswordUpdateAccessCookieName(event)
+  const name = requireSensitiveCookieName(event, 'passwordUpdate')
   const options = {
     httpOnly: true,
     sameSite: 'lax' as const,
@@ -163,11 +114,11 @@ export function setPasswordUpdateAccessCookie(
 }
 
 export function getPasswordUpdateAccessCookie(event: H3Event): string | undefined {
-  return getCookie(event, getPasswordUpdateAccessCookieName(event))
+  return getCookie(event, requireSensitiveCookieName(event, 'passwordUpdate'))
 }
 
 export function clearPasswordUpdateAccessCookie(event: H3Event): void {
-  deleteCookie(event, getPasswordUpdateAccessCookieName(event), {
+  deleteCookie(event, requireSensitiveCookieName(event, 'passwordUpdate'), {
     path: '/',
     httpOnly: true,
     sameSite: 'lax',

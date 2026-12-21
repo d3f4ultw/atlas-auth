@@ -162,6 +162,7 @@
         "title": "User account",
         "description": "Review the account details available to your administrative role.",
         "accountSection": "User account details",
+        "promotionEligibility": "Promotion requires an eligible active, verified local account and current proof of a local password and Atlas authenticator. If the account supports these methods, ask the user to complete setup and sign in with both, then refresh the details.",
         "roleActions": "Role administration",
         "accountActions": "Account state actions",
         "emailActions": "Email actions",

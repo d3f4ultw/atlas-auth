@@ -1,4 +1,5 @@
-import { sendRedirect } from 'h3'
+import { getQuery, sendRedirect } from 'h3'
+import { clearOAuthReturnPath, setOAuthReturnPath } from '~/server/utils/oauth-return-path'
 import { buildAuthServerUrl } from '~/server/utils/authserver'
 import { fetchAuthServer } from '~/server/utils/authserver-transport'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
@@ -27,6 +28,7 @@ import {
 export default defineEventHandler(async (event) => {
   const browserProof = generateOAuthBrowserProof()
 
+  let issuedProof = false
   try {
     const clientIp = getCanonicalClientIp(event)
     const headers = buildAuthServerHeaders({
@@ -50,7 +52,9 @@ export default defineEventHandler(async (event) => {
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location')
       if (location) {
+        setOAuthReturnPath(event, getQuery(event).returnTo)
         setOAuthBrowserProofCookie(event, browserProof)
+        issuedProof = true
         return sendRedirect(event, location, 302)
       }
     }
@@ -66,6 +70,8 @@ export default defineEventHandler(async (event) => {
     // Network failures or unexpected upstream responses fall through to
     // the generic error redirect below. Never expose the error to the
     // browser.
+  } finally {
+    if (!issuedProof) clearOAuthReturnPath(event)
   }
 
   return sendRedirect(event, '/login?error=oauth', 302)

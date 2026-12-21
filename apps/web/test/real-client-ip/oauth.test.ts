@@ -8,7 +8,7 @@ import {
 } from '../../server/utils/client-ip-request'
 import { buildAuthServerHeaders } from '../../server/utils/auth-client-headers'
 import { isOAuthCallbackResponse } from '../../server/utils/auth-validators'
-import { resolvePostAuthRoute } from '../../utils/post-auth-route'
+import { resolveRequestedPostAuthRoute, resolveReturnPath } from '../../utils/post-auth-route'
 import { normalizeAuthUser } from '../../utils/auth-identity'
 import { extractFunctionBody, readWebSource, transpileTs } from '../logout-session-sync/helpers'
 
@@ -16,6 +16,7 @@ type HeaderValue = string | readonly string[] | undefined
 type FakeEvent = ClientIpRequestEvent & {
   readonly query: Readonly<Record<string, unknown>>
   readonly oauthBrowserProof?: string
+  readonly oauthReturnPath?: string
   readonly existingAuthJsSession?: string
 }
 type FetchCall = { readonly url: string; readonly init: RequestInit }
@@ -27,6 +28,8 @@ type OAuthCookieSpy = {
   readonly setProofs: string[]
   readonly challengeTokens?: string[]
   clearCount: number
+  returnPaths?: Array<string | null>
+  returnClearCount?: number
 }
 
 class FakeBffError extends Error { override readonly name = 'FakeBffError'; constructor(readonly statusCode: number, readonly statusMessage: string) { super(statusMessage) } }
@@ -132,7 +135,14 @@ function evaluateRoute(
       return typeof value === 'string' ? value : undefined
     },
     isOAuthCallbackResponse,
-    resolvePostAuthRoute,
+    resolveRequestedPostAuthRoute,
+    setOAuthReturnPath: (_event: FakeEvent, hint: unknown) => {
+      cookieSpy.returnPaths?.push(resolveReturnPath(hint))
+    },
+    getOAuthReturnPath: (event: FakeEvent) => resolveReturnPath(event.oauthReturnPath),
+    clearOAuthReturnPath: () => {
+      cookieSpy.returnClearCount = (cookieSpy.returnClearCount ?? 0) + 1
+    },
     useRuntimeConfig: () => ({ public: { postAuthRoute } }),
     emitTiming: () => undefined,
     genCorrelationId: () => 'correlation-test',
@@ -605,3 +615,39 @@ for (const kind of ['initiation', 'callback'] as const) {
     assert.equal(calls.length, 1)
   })
 }
+
+test('OAuth initiation retains a safe path only in the local cookie lifecycle', async () => {
+  const calls: FetchCall[] = []
+  const redirects: Redirect[] = []
+  const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0, returnPaths: [] }
+  const url = 'https://issuer.example/authorize'
+  const handler = evaluateRoute('initiation', trustedConfig(), calls, makeResponse(302, {}, url), redirects, [], undefined, cookieSpy)
+
+  for (const hint of ['/profile/sessions', '//external.example', undefined]) {
+    await handler(makeEvent('198.51.100.7', FORGED_HEADERS, { returnTo: hint }))
+  }
+  assert.deepEqual(cookieSpy.returnPaths, ['/profile/sessions', null, null])
+  assert.ok(calls.every(call => !call.url.includes('returnTo')))
+  assert.ok(redirects.every(redirect => redirect.location === url))
+})
+
+test('OAuth callback resumes success or 2FA and clears the local hint on terminal responses', async () => {
+  const event = makeEvent('198.51.100.7', FORGED_HEADERS, { code: 'code', state: 'state' })
+  for (const [status, payload, expected] of [
+    [200, CALLBACK_PAYLOAD, '/profile/sessions'],
+    [200, CALLBACK_CHALLENGE_PAYLOAD, '/2fa/challenge?returnTo=%2Fprofile%2Fsessions'],
+    [400, {}, '/login?error=oauth'],
+  ] as const) {
+    const redirects: Redirect[] = []
+    const cookieSpy: OAuthCookieSpy = { generatedProofs: [], setProofs: [], clearCount: 0 }
+    const handler = evaluateRoute('callback', trustedConfig(), [], makeResponse(status, payload), redirects, [], '/home', cookieSpy)
+    await handler({ ...event, oauthReturnPath: '/profile/sessions' })
+    assert.equal(redirects[0]?.location, expected)
+    assert.equal(cookieSpy.returnClearCount, 1)
+  }
+
+  const redirects: Redirect[] = []
+  const handler = evaluateRoute('callback', trustedConfig(), [], makeResponse(200, CALLBACK_PAYLOAD), redirects, [], '/home')
+  await handler({ ...event, oauthReturnPath: '//external.example' })
+  assert.equal(redirects[0]?.location, '/home')
+})

@@ -2,7 +2,7 @@
 import type { LoginResponse } from '~/composables/useWebAuth'
 import { clearAuthMe } from '~/composables/useAuthMe'
 import { clearTwoFactorStatus } from '~/composables/useSecurity'
-import { resolvePostAuthRoute } from '~/utils/post-auth-route'
+import { resolveRequestedPostAuthRoute, resolveReturnPath } from '~/utils/post-auth-route'
 
 definePageMeta({
   layout: 'auth',
@@ -13,7 +13,7 @@ const { login } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const route = useRoute()
 const runtimeConfig = useRuntimeConfig()
-const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
+const returnPath = computed(() => resolveReturnPath(route.query.returnTo))
 const { t } = useI18n()
 
 const email = ref('')
@@ -118,10 +118,15 @@ function continueWithGoogle(): void {
   }
 
   isGoogleOAuthRedirecting.value = true
-  window.location.assign('/api/bff/auth/oauth/google')
+  const start = new URL('/api/bff/auth/oauth/google', window.location.origin)
+  if (returnPath.value) start.searchParams.set('returnTo', returnPath.value)
+  window.location.assign(start.pathname + start.search)
 }
 
 async function onSubmit() {
+  if (!isAppMounted.value || isLoading.value || isGoogleOAuthRedirecting.value || !canLogin.value) return
+
+  const returnTo = returnPath.value ?? undefined
   errorMessage.value = null
   successMessage.value = null
   isLoading.value = true
@@ -130,13 +135,13 @@ async function onSubmit() {
     const response = await login(email.value, password.value, turnstileToken.value || undefined)
 
     if (response.requiresEmailVerification) {
-      await navigateTo('/email-verification/challenge?codeSent=0')
+      await navigateTo({ path: '/email-verification/challenge', query: { codeSent: '0', returnTo } })
       return
     }
 
     if (response.requires2fa) {
       clearTwoFactorStatus()
-      await navigateTo('/2fa/challenge')
+      await navigateTo({ path: '/2fa/challenge', query: { returnTo } })
       return
     }
 
@@ -149,7 +154,7 @@ async function onSubmit() {
       // newly-created Auth.js session cookie. `sessionRefresh` is disabled in
       // `nuxt.config.ts`, so this explicit refresh is required.
       await refreshAuth()
-      await navigateTo(postAuthRoute)
+      await navigateTo(resolveRequestedPostAuthRoute(returnTo, runtimeConfig.public.postAuthRoute))
       return
     }
 
@@ -197,9 +202,9 @@ async function onSubmit() {
         <p class="text-sm font-medium text-foreground-muted">
           {{ $t('auth.login.welcomeBack') }}
         </p>
-        <h2 class="mt-2 text-3xl font-semibold tracking-tight text-foreground">
+        <h1 class="mt-2 text-3xl font-semibold tracking-tight text-foreground">
           {{ $t('auth.login.title') }}
-        </h2>
+        </h1>
       </div>
 
       <UAlert
@@ -261,7 +266,7 @@ async function onSubmit() {
         </div>
       </div>
 
-      <form :class="isAppMounted && showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
+      <form method="post" :class="isAppMounted && showGoogleOAuthSection ? 'mt-0' : 'mt-6'" class="flex flex-col gap-5" @submit.prevent="onSubmit">
         <div class="flex flex-col gap-2">
           <label for="login-email" class="text-sm font-medium text-foreground">
             {{ $t('auth.fields.email') }}
@@ -326,7 +331,7 @@ async function onSubmit() {
           type="submit"
           color="primary"
           :loading="isLoading"
-          :disabled="isLoading || isGoogleOAuthRedirecting || !canLogin"
+          :disabled="!isAppMounted || isLoading || isGoogleOAuthRedirecting || !canLogin"
           block
           class="btn-auth-blue mt-1"
         >

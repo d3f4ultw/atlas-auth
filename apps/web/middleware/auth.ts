@@ -1,3 +1,5 @@
+import { loginReturnLocation } from '~/utils/post-auth-route'
+
 import { clearTwoFactorStatus } from '~/composables/useSecurity'
 
 /**
@@ -23,12 +25,12 @@ import { clearTwoFactorStatus } from '~/composables/useSecurity'
  *   - `unauthenticated` — redirect to `/login` immediately.
  *   - `authenticated` / `loading` — let the layout/plugin verify the session.
  */
-export default defineNuxtRouteMiddleware(() => {
+export default defineNuxtRouteMiddleware((to) => {
   const { status } = useAuth()
 
   if (status.value === 'unauthenticated') {
     clearTwoFactorStatus()
-    return navigateTo('/login')
+    return navigateTo(loginReturnLocation(to.path))
   }
 
   // authenticated / loading: the layout performs the real verification.

@@ -174,11 +174,29 @@ dotenv automatically; the subshells below export its configuration explicitly.
 )
 ```
 
-The fresh API database must record 30 successful `_sqlx_migrations` entries,
-ending at `20261214000001`. Web records six versions, `000` through `005`, in
-`web_schema_migrations`. Verify those counts through the corresponding
-migration connections before starting the services. Application tables start
-empty, including `owner_assignment`.
+Compare the API migration history with the forward migration files from this
+checkout. With the API migration connection selected through your local
+PostgreSQL connection settings, run this from the repository root in Bash.
+
+```bash
+(
+  set -e -o pipefail
+  expected_versions=$(printf '%s\n' apps/api/migrations/*.up.sql |
+    sed -E 's|.*/([0-9]+)_.*|\1|' | LC_ALL=C sort)
+  actual_versions=$(psql -XAt -v ON_ERROR_STOP=1 -c \
+    'SELECT version FROM _sqlx_migrations WHERE success IS TRUE ORDER BY version')
+  failed_count=$(psql -XAt -v ON_ERROR_STOP=1 -c \
+    'SELECT count(*) FROM _sqlx_migrations WHERE success IS NOT TRUE')
+  diff -u <(printf '%s\n' "$expected_versions") <(printf '%s\n' "$actual_versions")
+  test "$failed_count" = 0
+  printf 'Latest API migration %s\n' "${expected_versions##*$'\n'}"
+)
+```
+
+The release baseline has 33 successful API versions through `20261217000003`.
+Verify six Web versions, `000` through `005`, in `web_schema_migrations` using the
+Web migration connection. Application tables start empty, including
+`owner_assignment`.
 
 ## Grant the runtime permissions
 
@@ -218,7 +236,7 @@ unconfigured; ordinary installation does not provision a privileged account.
 ## Preflight the private provisioner
 
 Keep the provisioner offline during ordinary development setup. Before any
-authorized provisioning use, after the 30 canonical API migrations and runtime
+authorized provisioning use, after the API migration history check and runtime
 grants are complete, run the read-only checks below as the authorized API
 migrator selecting `atlas_auth_owner`. Repeat them after role or ACL
 maintenance. Keep trusted role and privilege administration quiescent while

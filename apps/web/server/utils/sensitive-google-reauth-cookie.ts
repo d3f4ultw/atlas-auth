@@ -1,25 +1,9 @@
-import { createError, deleteCookie, getCookie, setCookie, type H3Event } from 'h3'
-import { resolveAuthChallengeCookieName } from './auth-challenge-cookie'
+import { deleteCookie, getCookie, setCookie, type H3Event } from 'h3'
+import { requireSensitiveCookieName } from './sensitive-cookie-runtime'
 import { secureCookieForDeletion, secureCookieForRequest } from './oauth-browser-proof'
 
 const COOKIE_PATH = '/api/bff/auth/2fa/sensitive/google'
 const COOKIE_MAX_AGE = 300
-const BROWSER_PROOF_SUFFIX = '.google-proof'
-const TRANSACTION_SUFFIX = '.google-transaction'
-
-function baseCookieName(event: H3Event): string {
-  const name = resolveAuthChallengeCookieName(
-    useRuntimeConfig(event).sensitiveReauthCookieName,
-  )
-  if (!name) {
-    throw createError({
-      statusCode: 500,
-      statusMessage: 'NUXT_SENSITIVE_REAUTH_COOKIE_NAME is missing or invalid',
-    })
-  }
-  return name
-}
-
 function cookieOptions(event: H3Event) {
   return {
     httpOnly: true,
@@ -30,29 +14,21 @@ function cookieOptions(event: H3Event) {
   }
 }
 
-function browserProofName(event: H3Event): string {
-  return `${baseCookieName(event)}${BROWSER_PROOF_SUFFIX}`
-}
-
-function transactionName(event: H3Event): string {
-  return `${baseCookieName(event)}${TRANSACTION_SUFFIX}`
-}
-
 export function setSensitiveGoogleReauthCookies(
   event: H3Event,
   browserProof: string,
   transactionId: string,
 ): void {
-  setCookie(event, browserProofName(event), browserProof, cookieOptions(event))
-  setCookie(event, transactionName(event), transactionId, cookieOptions(event))
+  setCookie(event, requireSensitiveCookieName(event, 'googleProof'), browserProof, cookieOptions(event))
+  setCookie(event, requireSensitiveCookieName(event, 'googleTransaction'), transactionId, cookieOptions(event))
 }
 
 export function getSensitiveGoogleBrowserProof(event: H3Event): string | undefined {
-  return getCookie(event, browserProofName(event))
+  return getCookie(event, requireSensitiveCookieName(event, 'googleProof'))
 }
 
 export function getSensitiveGoogleTransactionId(event: H3Event): string | undefined {
-  return getCookie(event, transactionName(event))
+  return getCookie(event, requireSensitiveCookieName(event, 'googleTransaction'))
 }
 
 export function clearSensitiveGoogleReauthCookies(event: H3Event): void {
@@ -62,6 +38,6 @@ export function clearSensitiveGoogleReauthCookies(event: H3Event): void {
     sameSite: 'lax' as const,
     secure: secureCookieForDeletion(event),
   }
-  deleteCookie(event, browserProofName(event), options)
-  deleteCookie(event, transactionName(event), options)
+  deleteCookie(event, requireSensitiveCookieName(event, 'googleProof'), options)
+  deleteCookie(event, requireSensitiveCookieName(event, 'googleTransaction'), options)
 }

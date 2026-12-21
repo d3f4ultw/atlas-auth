@@ -10,7 +10,8 @@ import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/cl
 import { isOAuthCallbackResponse } from '~/server/utils/auth-validators'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
 import { emitTiming, genCorrelationId } from '~/server/utils/timing'
-import { resolvePostAuthRoute } from '~/utils/post-auth-route'
+import { clearOAuthReturnPath, getOAuthReturnPath } from '~/server/utils/oauth-return-path'
+import { resolveRequestedPostAuthRoute } from '~/utils/post-auth-route'
 import { normalizeAuthUser } from '~/utils/auth-identity'
 import {
   clearOAuthBrowserProofCookie,
@@ -24,7 +25,8 @@ export default defineEventHandler(async (event) => {
 
   try {
     const runtimeConfig = useRuntimeConfig(event)
-    const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
+    const returnTo = getOAuthReturnPath(event)
+    const postAuthRoute = resolveRequestedPostAuthRoute(returnTo, runtimeConfig.public.postAuthRoute)
     const browserProof = getOAuthBrowserProofCookie(event)
 
     if (!browserProof) {
@@ -111,7 +113,10 @@ export default defineEventHandler(async (event) => {
     // never written to the URL, response body, or logs.
     if (payload.challenge_token) {
       setChallengeCookie(event, payload.challenge_token)
-      return sendRedirect(event, '/2fa/challenge', 302)
+      const destination = returnTo
+        ? '/2fa/challenge?' + new URLSearchParams({ returnTo })
+        : '/2fa/challenge'
+      return sendRedirect(event, destination, 302)
     }
 
     // Validator enforces tokens+session XOR challenge_token+challenge_type;
@@ -154,6 +159,7 @@ export default defineEventHandler(async (event) => {
   } finally {
     try {
       clearOAuthBrowserProofCookie(event)
+      clearOAuthReturnPath(event)
     } catch {
       // Cleanup must never replace the existing generic OAuth response. A
       // valid deployment has a configured public origin, so this is only a
