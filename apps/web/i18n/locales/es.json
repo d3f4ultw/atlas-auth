@@ -162,6 +162,7 @@
         "title": "Cuenta de usuario",
         "description": "Consulta los datos de la cuenta disponibles para tu rol administrativo.",
         "accountSection": "Datos de la cuenta de usuario",
+        "promotionEligibility": "Para ascender de rol, la cuenta local debe ser elegible, estar activa y verificada, y contar con una prueba vigente de contraseña local y del autenticador de Atlas. Si la cuenta admite estos métodos, pide al usuario que termine la configuración e inicie sesión con ambos. Después, actualiza los detalles.",
         "roleActions": "Administración de roles",
         "accountActions": "Acciones de estado de la cuenta",
         "emailActions": "Acciones de correo electrónico",

@@ -1,6 +1,8 @@
 import { createError, getRequestHeader, type H3Event } from 'h3'
 import { endPasswordUpdateAccess } from '~/server/utils/end-password-update-access'
 
+import { resolveSensitiveCookieName } from '~/server/utils/auth-challenge-cookie'
+
 const PASSWORD_UPDATE_PATH = '/profile/password/update'
 
 function isHtmlDocumentRequest(event: H3Event): boolean {
@@ -22,6 +24,13 @@ export default defineEventHandler(async (event) => {
     || rawPath.startsWith('/_nuxt/')
     || !isHtmlDocumentRequest(event)
   ) return
+
+  if (!resolveSensitiveCookieName(useRuntimeConfig(event).sensitiveReauthCookieName, 'passwordUpdate')) {
+    throw createError({
+      statusCode: 503,
+      statusMessage: 'Challenge cookie configuration is missing or invalid',
+    })
+  }
 
   try {
     await endPasswordUpdateAccess(event)

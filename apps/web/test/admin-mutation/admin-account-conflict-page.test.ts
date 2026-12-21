@@ -21,9 +21,11 @@ interface PageState {
   canConfirmAction: vue.ComputedRef<boolean>
   accountActionReviewNotice: vue.Ref<boolean>
   accountStateActions: vue.ComputedRef<string[]>
+  showPromotionEligibility: vue.ComputedRef<boolean>
+  canChangeRole: vue.ComputedRef<boolean>
 }
 
-test('account detail clears the old intent and refreshes the target after conflict', async () => {
+async function createAccountDetailFixture() {
   const source = readFileSync(new URL('../../pages/admin/users/[id].vue', import.meta.url), 'utf8')
   const { descriptor, errors } = parse(source)
   assert.deepEqual(errors, [])
@@ -43,6 +45,10 @@ test('account detail clears the old intent and refreshes the target after confli
     available_operations: ['suspend_account', 'disable_account', 'reactivate_account'],
   })
   let refreshCount = 0
+  const pending = vue.ref(false)
+  const error = vue.ref<Error | null>(null)
+  const revalidationPending = vue.ref(false)
+  const revalidationInterrupted = vue.ref(false)
   const modules: Record<string, unknown> = {
     vue,
     h3: { setResponseStatus() {} },
@@ -65,8 +71,8 @@ test('account detail clears the old intent and refreshes the target after confli
     definePageMeta() {},
     useRoute: () => ({ params: { id: userId }, query: {} }),
     useI18n: () => ({ t: (key: string) => key }),
-    useAdminUser: () => ({ data, pending: vue.ref(false), error: vue.ref(null), refresh: () => { refreshCount++ } }),
-    useAdminContext: () => ({ context, revalidationPending: vue.ref(false), revalidationInterrupted: vue.ref(false),
+    useAdminUser: () => ({ data, pending, error, refresh: () => { refreshCount++ } }),
+    useAdminContext: () => ({ context, revalidationPending, revalidationInterrupted,
       markRevalidationInterrupted() {}, clearRevalidationInterrupted() {} }),
     useAuth: () => ({
       status: vue.ref('authenticated'),
@@ -79,6 +85,14 @@ test('account detail clears the old intent and refreshes the target after confli
   const component = (exports as { default: { setup: (props: object, context: object) => Promise<PageState> } }).default
   const scope = vue.effectScope()
   const state = await scope.run(() => component.setup({}, { expose() {} }))!
+  return { state, scope, data, context, pending, error, revalidationPending, revalidationInterrupted,
+    get refreshCount() { return refreshCount },
+  }
+}
+
+test('account detail clears the old intent and refreshes the target after conflict', async () => {
+  const fixture = await createAccountDetailFixture()
+  const { state, scope, data } = fixture
   try {
     state.beginAccountStateAction('suspend_account')
     assert.equal(state.actionIntent.value?.action, 'suspend_account')
@@ -87,7 +101,7 @@ test('account detail clears the old intent and refreshes the target after confli
     // Match the modal's stale then close event sequence for a state conflict
     state.refreshActionTarget()
     state.closeActionConfirmation()
-    assert.equal(refreshCount, 1)
+    assert.equal(fixture.refreshCount, 1)
     assert.equal(state.actionIntent.value, null)
     assert.equal(state.accountActionReviewNotice.value, true)
     assert.equal(state.canConfirmAction.value, false)
@@ -99,6 +113,42 @@ test('account detail clears the old intent and refreshes the target after confli
     const nextIntent = state.actionIntent.value as AdminMutationIntent | null
     assert.equal(nextIntent?.action, 'reactivate_account')
     assert.equal(nextIntent?.expected_target.status, 'suspended')
+  } finally {
+    scope.stop()
+  }
+})
+
+test('promotion guidance appears only for a fresh Owner viewing the matching ineligible User', async () => {
+  const { state, scope, data, context, pending, error, revalidationPending, revalidationInterrupted }
+    = await createAccountDetailFixture()
+  try {
+    assert.equal(state.showPromotionEligibility.value, false)
+    context.value.available_operations.push('change_role')
+    assert.equal(state.showPromotionEligibility.value, true)
+    assert.equal(state.canChangeRole.value, false)
+
+    for (const signal of [pending, revalidationPending, revalidationInterrupted]) {
+      signal.value = true
+      assert.equal(state.showPromotionEligibility.value, false)
+      signal.value = false
+    }
+    error.value = new Error('synthetic detail load failure')
+    assert.equal(state.showPromotionEligibility.value, false)
+    error.value = null
+
+    const targetId = data.value.user_id
+    data.value.user_id = context.value.actor_user_id
+    assert.equal(state.showPromotionEligibility.value, false)
+    data.value.user_id = targetId
+
+    for (const role of ['support', 'admin']) {
+      context.value.effective_role = role
+      assert.equal(state.showPromotionEligibility.value, false)
+    }
+    context.value.effective_role = 'owner'
+    data.value.available_actions.push('change_role')
+    assert.equal(state.showPromotionEligibility.value, false)
+    assert.equal(state.canChangeRole.value, true)
   } finally {
     scope.stop()
   }

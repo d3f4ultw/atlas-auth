@@ -158,23 +158,32 @@ export async function ensureProfile(
 export async function ensurePreferences(
   authUserId: string,
 ): Promise<UserPreferences> {
-  // 1. Try to find existing preferences.
+  // Insert first so concurrent first access is serialized by the unique key.
+  const created = await query<UserPreferences>(
+    `INSERT INTO user_preferences (auth_user_id, theme, timezone)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (auth_user_id) DO NOTHING
+     RETURNING *`,
+    [authUserId, 'system', 'auto'],
+  )
+
+  if (created.rows.length > 0) {
+    return created.rows[0]!
+  }
+
+  // Read the winning row in a separate statement with a fresh snapshot.
   const existing = await query<UserPreferences>(
     `SELECT * FROM user_preferences WHERE auth_user_id = $1`,
     [authUserId],
   )
 
-  if (existing.rows.length > 0) {
-    return existing.rows[0]!
+  const preferences = existing.rows[0]
+  if (!preferences) {
+    throw createError({
+      statusCode: 503,
+      statusMessage: BffErrorCode.WEB_DB_ERROR,
+    })
   }
 
-  // 2. No preferences yet — insert with explicit defaults.
-  const created = await query<UserPreferences>(
-    `INSERT INTO user_preferences (auth_user_id, theme, timezone)
-     VALUES ($1, $2, $3)
-     RETURNING *`,
-    [authUserId, 'system', 'auto'],
-  )
-
-  return created.rows[0]!
+  return preferences
 }

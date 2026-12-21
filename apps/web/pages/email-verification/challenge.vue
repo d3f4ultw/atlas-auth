@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { clearAuthMe } from '~/composables/useAuthMe'
-import { resolvePostAuthRoute } from '~/utils/post-auth-route'
+import { resolveRequestedPostAuthRoute } from '~/utils/post-auth-route'
 
 import type { VerifyEmailResponse, ResendEmailResponse } from '~/composables/useWebAuth'
 
@@ -34,7 +34,6 @@ const {
 } = useWebAuth()
 const { refresh: refreshAuth } = useAuth()
 const runtimeConfig = useRuntimeConfig()
-const postAuthRoute = resolvePostAuthRoute(runtimeConfig.public.postAuthRoute)
 const { t } = useI18n()
 const route = useRoute()
 
@@ -498,7 +497,10 @@ async function onSubmit() {
       // `nuxt.config.ts`, so this explicit refresh is required.
       await refreshAuth()
 
-      await navigateTo(postAuthRoute)
+      await navigateTo(resolveRequestedPostAuthRoute(
+        route.query.codeSent === '1' ? undefined : route.query.returnTo,
+        runtimeConfig.public.postAuthRoute,
+      ))
       return
     }
 

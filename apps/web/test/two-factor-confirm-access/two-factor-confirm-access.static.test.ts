@@ -286,8 +286,8 @@ test('sensitive callback keeps its fixed management destination separate from or
   const ordinary = readRepoSource('apps/web/server/api/bff/auth/oauth/google/callback.get.ts')
 
   assert.match(callback, /redirect\('\/profile\/authentication\/two-factor', 'two_factor', 'authserver_success', true\)/)
-  assert.doesNotMatch(callback, /resolvePostAuthRoute|postAuthRoute|DEFAULT_POST_AUTH_ROUTE|['"]\/dashboard['"]|finalizeBffSession/)
-  assert.match(ordinary, /resolvePostAuthRoute/)
+  assert.doesNotMatch(callback, /resolve(?:Requested)?PostAuthRoute|postAuthRoute|DEFAULT_POST_AUTH_ROUTE|['"]\/dashboard['"]|finalizeBffSession/)
+  assert.match(ordinary, /resolveRequestedPostAuthRoute\(returnTo, runtimeConfig\.public\.postAuthRoute\)/)
   assert.match(ordinary, /sendRedirect\(event, postAuthRoute, 302\)/)
 })
 

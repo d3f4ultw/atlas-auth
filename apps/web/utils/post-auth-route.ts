@@ -1,4 +1,37 @@
+import { isAdminUuid } from './admin-id'
+
 export const DEFAULT_POST_AUTH_ROUTE = '/dashboard'
+const RETURN_ROUTES = new Set([
+  '/dashboard', '/profile/settings', '/profile/sessions', '/profile/authentication',
+  '/profile/password', '/admin/users', '/admin/audit',
+])
+const returnAliases: ReadonlyMap<string, string> = new Map([
+  ['/settings', '/profile/settings'],
+  ['/sessions', '/profile/sessions'],
+  ['/security', '/profile/authentication'],
+  ['/admin', '/admin/users'],
+])
+
+export function resolveReturnPath(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null
+
+  const pathname = returnAliases.get(value) ?? value
+  if (RETURN_ROUTES.has(pathname)) return pathname
+
+  const userDetailPrefix = '/admin/users/'
+  return pathname.startsWith(userDetailPrefix) && isAdminUuid(pathname.slice(userDetailPrefix.length))
+    ? pathname
+    : null
+}
+
+export function loginReturnLocation(path: string) {
+  const returnTo = resolveReturnPath(path)
+  return { path: '/login', query: returnTo ? { returnTo } : {} }
+}
+
+export function resolveRequestedPostAuthRoute(value: unknown, configured: unknown): string {
+  return resolveReturnPath(value) ?? resolvePostAuthRoute(configured)
+}
 
 const INTERNAL_ORIGIN = 'https://post-auth-route.invalid'
 const ENCODED_LINE_BREAK_PATTERN = /%0a|%0d/i

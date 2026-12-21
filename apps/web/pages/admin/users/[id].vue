@@ -70,6 +70,17 @@ const roleChangeAvailable = computed(() => user?.data.value?.available_actions.i
 const canChangeRole = computed(() => administrativeActionsReady.value && roleChangeAvailable.value
   && adminContext.value?.effective_role === 'owner'
   && adminContext.value.available_operations.includes('change_role'))
+const showPromotionEligibility = computed(() => {
+  const target = user?.data.value
+  return administrativeActionsReady.value
+    && !revalidationInterrupted.value
+    && !user?.error.value
+    && target?.user_id === userId
+    && target.assigned_role === 'user'
+    && !target.available_actions.includes('change_role')
+    && adminContext.value?.effective_role === 'owner'
+    && adminContext.value.available_operations.includes('change_role')
+})
 const accountStateActions = computed(() => user?.data.value
   ? getAdminAccountStateActions(user.data.value, user.data.value.available_actions)
   : [])
@@ -339,6 +350,9 @@ function statusLabel(status: 'active' | 'pending_verification' | 'disabled' | 'l
           <dt class="text-sm text-[var(--color-foreground-muted)]">{{ t('admin.users.columns.role') }}</dt>
           <dd data-testid="admin-user-detail-role" class="text-sm text-[var(--color-foreground)]">
             {{ roleLabel(user.data.value.assigned_role) }}
+            <p v-if="showPromotionEligibility" class="mt-2 max-w-prose font-normal text-[var(--color-foreground-muted)]">
+              {{ t('admin.users.detail.promotionEligibility') }}
+            </p>
           </dd>
           <template v-if="roleChangeAvailable">
             <dt class="text-sm text-[var(--color-foreground-muted)]">{{ t('admin.users.detail.roleActions') }}</dt>

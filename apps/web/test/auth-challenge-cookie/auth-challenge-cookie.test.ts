@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { resolveAuthChallengeCookieName } from '../../server/utils/auth-challenge-cookie'
+import { hasValidChallengeCookieConfiguration, resolveAuthChallengeCookieName } from '../../server/utils/auth-challenge-cookie'
 import {
   extractFunctionBody,
   makeFakeEvent,
@@ -263,4 +263,14 @@ test('invalid configuration fails before any cookie operation', () => {
   assert.deepEqual(harness.setCalls, [])
   assert.deepEqual(harness.getCalls, [])
   assert.deepEqual(harness.deleteCalls, [])
+})
+
+test('challenge readiness validates both configured namespaces and the longest derived name', () => {
+  assert.equal(hasValidChallengeCookieConfiguration('challenge', 'sensitive'), true)
+  assert.equal(hasValidChallengeCookieConfiguration(undefined, 'sensitive'), false)
+  assert.equal(hasValidChallengeCookieConfiguration('challenge', undefined), false)
+  assert.equal(hasValidChallengeCookieConfiguration('bad name', 'sensitive'), false)
+  assert.equal(hasValidChallengeCookieConfiguration('challenge', 'bad;name'), false)
+  assert.equal(hasValidChallengeCookieConfiguration('challenge', 'a'.repeat(237)), true)
+  assert.equal(hasValidChallengeCookieConfiguration('challenge', 'a'.repeat(238)), false)
 })

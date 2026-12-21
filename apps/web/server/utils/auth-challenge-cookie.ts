@@ -14,3 +14,24 @@ export function resolveAuthChallengeCookieName(value: unknown): string | undefin
 
   return HTTP_COOKIE_TOKEN_PATTERN.test(value) ? value : undefined
 }
+
+const sensitiveCookieSuffixes = {
+  mutation: '',
+  access: '.access',
+  passwordUpdate: '.password-update',
+  googleProof: '.google-proof',
+  googleTransaction: '.google-transaction',
+} as const
+
+export function resolveSensitiveCookieName(value: unknown, kind: keyof typeof sensitiveCookieSuffixes) {
+  const base = resolveAuthChallengeCookieName(value)
+  return base && resolveAuthChallengeCookieName(base + sensitiveCookieSuffixes[kind])
+}
+
+export function hasValidChallengeCookieConfiguration(challenge: unknown, sensitive: unknown): boolean {
+  const base = resolveAuthChallengeCookieName(sensitive)
+  return Boolean(base && resolveAuthChallengeCookieName(challenge)
+    && Object.values(sensitiveCookieSuffixes).every(suffix =>
+      resolveAuthChallengeCookieName(base + suffix),
+    ))
+}
