@@ -1,6 +1,7 @@
 import { createError, type H3Event } from 'h3'
 import { AuthErrorCode } from './auth-client'
 import { buildAuthServerHeaders } from './auth-client-headers'
+import { fetchAuthServer } from './authserver-transport'
 import { buildAuthServerUrl, clearBffSession, requireSession, type AuthSession } from './authserver'
 import { getCanonicalClientIp } from './client-ip-request'
 import {
@@ -149,7 +150,7 @@ async function requestRust<T>(
   const url = buildAuthServerUrl(request.path)
   let response: Response
   try {
-    response = await fetch(url, {
+    response = await fetchAuthServer(url, {
       method: request.method,
       headers,
       body: JSON.stringify(body),

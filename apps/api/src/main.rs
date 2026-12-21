@@ -21,6 +21,8 @@ use api::{
     build_app, common::email::DynEmailSender, common::redis, config::AppConfig, db, AppState,
 };
 
+mod transport;
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         match tokio::signal::ctrl_c().await {
@@ -78,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         .validate_production()
         .context("production secret validation failed")?;
     let bind_addr = config.bind_addr();
+    let tls_config = transport::load_tls_config(&config.app_env).await?;
 
     tracing::info!(
         env = %config.app_env,
@@ -227,11 +230,9 @@ async fn main() -> anyhow::Result<()> {
     );
     tokio::spawn(api::modules::registration::worker_loop(state.clone()));
     let app = build_app(state.clone());
-
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
-
     let local_addr = listener
         .local_addr()
         .context("listener has no local address")?;
@@ -243,17 +244,37 @@ async fn main() -> anyhow::Result<()> {
         mail_shutdown_rx,
     ));
 
-    let shutdown_mail = mail_shutdown.clone();
-    let serve_result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        let _ = shutdown_mail.send(true);
-    })
-    .await
-    .context("axum::serve terminated unexpectedly");
+    let serve_result = if let Some(tls_config) = tls_config {
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        let shutdown_mail = mail_shutdown.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = shutdown_mail.send(true);
+            shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(50)));
+        });
+        let std_listener = listener
+            .into_std()
+            .context("failed to prepare the TLS listener")?;
+        axum_server::from_tcp_rustls(std_listener, tls_config)
+            .context("failed to configure the TLS listener")?
+            .handle(handle)
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+            .context("TLS API server terminated unexpectedly")
+    } else {
+        let shutdown_mail = mail_shutdown.clone();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_mail.send(true);
+        })
+        .await
+        .context("axum::serve terminated unexpectedly")
+    };
 
     let _ = mail_shutdown.send(true);
     match tokio::time::timeout(std::time::Duration::from_secs(55), &mut mail_worker).await {

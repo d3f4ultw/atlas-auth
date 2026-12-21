@@ -5,6 +5,7 @@ import {
 import { adminReadChecks, isAdminUuid } from './admin-read-contract'
 import { AuthErrorCode, callAuthServer } from './auth-client'
 import { buildAuthServerHeaders } from './auth-client-headers'
+import { fetchAuthServer } from './authserver-transport'
 import { buildAuthServerUrl, clearBffSession, requireSession } from './authserver'
 import { getCanonicalClientIp } from './client-ip-request'
 import { getH3ErrorMessage } from './errors'
@@ -137,7 +138,7 @@ async function requestRead(event: H3Event, path: string, read: Read, token: stri
     }
   }
 
-  const response = await fetch(buildAuthServerUrl(path), {
+  const response = await fetchAuthServer(buildAuthServerUrl(path), {
     headers: buildAuthServerHeaders({ token }, getCanonicalClientIp(event).value),
     cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
   })

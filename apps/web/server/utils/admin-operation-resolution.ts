@@ -1,6 +1,7 @@
 import { createError, type H3Event } from 'h3'
 import { AuthErrorCode, callAuthServer } from './auth-client'
 import { buildAuthServerHeaders } from './auth-client-headers'
+import { fetchAuthServer } from './authserver-transport'
 import { buildAuthServerUrl, clearBffSession, requireSession, type AuthSession } from './authserver'
 import { getCanonicalClientIp } from './client-ip-request'
 import { isUserObject } from './auth-validators'
@@ -44,7 +45,7 @@ export async function resolveAdminOperation(event: H3Event, operationId: string)
       const clientIp = getCanonicalClientIp(event)
       let response: Response
       try {
-        response = await fetch(buildAuthServerUrl(`/admin/operations/${operationId}/resolve?version=2`), {
+        response = await fetchAuthServer(buildAuthServerUrl(`/admin/operations/${operationId}/resolve?version=2`), {
           method: 'POST',
           headers: buildAuthServerHeaders({ token }, clientIp.value),
           cache: 'no-store',

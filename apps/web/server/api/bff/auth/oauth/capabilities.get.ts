@@ -1,6 +1,7 @@
 import { AuthErrorCode, callAuthServer } from '~/server/utils/auth-client'
 import { isOAuthCapabilities, type OAuthCapabilities } from '~/server/utils/auth-validators'
 import { getAuthServerBaseUrl } from '~/server/utils/authserver'
+import { fetchAuthServer } from '~/server/utils/authserver-transport'
 import { isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { getH3ErrorMessage } from '~/server/utils/errors'
 
@@ -41,7 +42,7 @@ export default defineEventHandler(async (event) => {
 async function fetchCapabilitiesWithoutClientIp(): Promise<{ google_oauth_enabled: boolean }> {
   try {
     const url = `${getAuthServerBaseUrl()}/auth/oauth/capabilities`
-    const response = await fetch(url, {
+    const response = await fetchAuthServer(url, {
       headers: { Accept: 'application/json' },
     })
 

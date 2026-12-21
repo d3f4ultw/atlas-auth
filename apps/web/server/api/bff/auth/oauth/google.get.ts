@@ -1,5 +1,6 @@
 import { sendRedirect } from 'h3'
 import { buildAuthServerUrl } from '~/server/utils/authserver'
+import { fetchAuthServer } from '~/server/utils/authserver-transport'
 import { buildAuthServerHeaders } from '~/server/utils/auth-client-headers'
 import { getCanonicalClientIp, isClientIpBoundaryError } from '~/server/utils/client-ip-request'
 import { BffErrorCode, getH3ErrorMessage, sendBffError } from '~/server/utils/errors'
@@ -14,10 +15,9 @@ import {
  * `/auth/oauth/google` handler, which — when Google OAuth is enabled —
  * replies with a 302 to Google's consent screen.
  *
- * We deliberately do NOT use `callAuthServer` here because that helper
- * JSON-parses responses and follows redirects. Instead we use a plain
- * `fetch` with `redirect: 'manual'`, then forward the upstream Location
- * header straight to the browser via `sendRedirect`. The browser
+ * This route keeps its OAuth-specific response handling while using the
+ * verified AuthServer transport. Its manual response lets the BFF forward the
+ * upstream Location header to the browser with `sendRedirect`. The browser
  * itself talks to Google from this point on.
  *
  * On any non-rate-limit failure (OAuth disabled → AuthServer 4xx JSON, network error,
@@ -34,7 +34,7 @@ export default defineEventHandler(async (event) => {
         [OAUTH_BROWSER_PROOF_HEADER]: browserProof,
       },
     }, clientIp.value)
-    const response = await fetch(buildAuthServerUrl('/auth/oauth/google'), {
+    const response = await fetchAuthServer(buildAuthServerUrl('/auth/oauth/google'), {
       headers,
       redirect: 'manual',
     })
